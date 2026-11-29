@@ -445,7 +445,9 @@ function downloadBlob(blob: Blob, filename: string): void {
  */
 export default function ApiWorkspacePage() {
   const router = useRouter();
-  const { project, isLoadingProject, refreshProject, refreshProjects } = useProject();
+  const {
+    project, isLoadingProject, refreshProject, refreshProjects, applyGenerationEligibility,
+  } = useProject();
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -780,51 +782,17 @@ export default function ApiWorkspacePage() {
     }
   };
 
-  /** Persist whether one request may be used for generation. */
-  const toggleEligible = async (saved: SavedRequest, next: boolean) => {
-    if (!project || !saved.collection_id) return;
-    try {
-      await api.put(
-        '/api/v1/projects/' + project.id + '/collections/' + saved.collection_id
-        + '/requests/' + saved.id,
-        { include_for_generation: next, include: next },
-      );
-      await refreshProject();
-      setFlash({
-        tone: 'ok',
-        text: next ? 'Request enabled for generation.' : 'Request excluded from generation.',
-      });
-    } catch (reason) {
-      fail(reason);
-    }
+  /** Update one request's browser-local generation eligibility immediately. */
+  const toggleEligible = (saved: SavedRequest, next: boolean) => {
+    if (!project) return;
+    applyGenerationEligibility([saved.id], next);
   };
 
-  /** Enable or exclude every request in one collection, then sync its order. */
-  const toggleCollection = async (collection: Collection, next: boolean) => {
+  /** Enable or exclude every request in a collection using browser-local state. */
+  const toggleCollection = (collection: Collection, next: boolean) => {
     if (!project) return;
-    setBusy(true);
-    try {
-      for (const request of collection.requests || []) {
-        await api.put(
-          '/api/v1/projects/' + project.id + '/collections/' + collection.id
-          + '/requests/' + request.id,
-          { include_for_generation: next, include: next },
-        );
-      }
-      const order = next && collection.requests
-        ? collection.requests.map((request) => request.id)
-        : [];
-      if (order.length) {
-        await api.put('/api/v1/projects/' + project.id + '/generation-order', { request_ids: order });
-      }
-      await refreshProject();
-      await refreshProjects();
-      setFlash({ tone: 'ok', text: next ? 'Collection enabled for generation.' : 'Collection excluded from generation.' });
-    } catch (reason) {
-      fail(reason);
-    } finally {
-      setBusy(false);
-    }
+    const requestIds = (collection.requests || []).map((request) => request.id);
+    applyGenerationEligibility(requestIds, next);
   };
 
   /** Delete the project and reset the workspace. */
@@ -1073,7 +1041,12 @@ export default function ApiWorkspacePage() {
         actions={
           <>
             <Badge tone="neutral">{String(totalSaved)} saved</Badge>
-            <Badge tone={eligibleCount > 0 ? 'accent' : 'neutral'}>{String(eligibleCount)} eligible</Badge>
+            <Badge
+              tone={eligibleCount > 0 ? 'accent' : 'neutral'}
+              title="Generation eligibility is saved in this browser for this project."
+            >
+              {String(eligibleCount)} eligible
+            </Badge>
             <Button
               small
               tone="primary"

@@ -13,6 +13,7 @@ import csv
 import copy
 import difflib
 import io
+import logging
 import os
 import re
 import time
@@ -23,13 +24,14 @@ import requests
 from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.schemas import (
     AuthLoginRequest,
     AuthRefreshRequest,
+    CollectionGenerationEligibilityRequest,
     CurlParseRequest,
     ApiRequest,
     HttpAssertionExecutionRequest,
@@ -55,6 +57,7 @@ from app.schemas import (
     ProjectKnowledgeSubmissionRequest,
     ProjectKnowledgeReviewRequest,
     ProjectKnowledgeQuestionAnswerRequest,
+    TestCaseGenerationJobRequest,
 )
 from app.auth import (
     ACCESS_TTL_SECONDS,
@@ -80,6 +83,8 @@ from app.executor import execute_test_case, execute_flow_test_case, evaluate_req
 # Load environment variables from .env file
 load_dotenv()
 from app.storage import Database
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -398,13 +403,16 @@ def _extract_knowledge_submission(project_id: str, submission: dict, model: str 
 
 
 def _generate_or_raise(generator, **kwargs):
-    """Run an LLM generator and expose malformed output as a useful API error."""
+    """Run generation, log failures, and expose them as useful API errors."""
     try:
         return generator(**kwargs)
-    except (ValueError, RuntimeError) as exc:
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Test-case generation failed inside %s", getattr(generator, "__name__", "generator"))
         raise HTTPException(
             status_code=502,
-            detail=f"LLM returned invalid test-case data: {exc}",
+            detail=f"Test-case generation failed: {exc}",
         ) from exc
 
 
@@ -494,29 +502,42 @@ def _record_generation_activity(
     record = getattr(database, "record_generation_activity", None)
     if not callable(record):
         return None
-    return record(project_id, {
-        "mode": mode,
-        "business_requirements": business_requirements or "",
-        "run_business_requirements": business_requirements or "",
-        "effective_generation_context": effective_generation_context or "",
-        "project_brief_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
-        "knowledge_hub_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
-        "endpoints": [{
-            "id": item.get("id"), "name": item.get("name", ""),
-            "method": item.get("method", "GET"), "url": item.get("url", ""),
-        } for item in endpoints],
-        "endpoint_snapshot": endpoint_snapshot,
-        "prompt": trace.get("prompt", ""),
-        "llm_response": trace.get("llm_response", ""),
-        "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
-        "clarification_questions": trace.get("clarification_questions", []),
-        "coverage_summary": coverage_summary,
-        "status": status,
-        "error": error or "",
-        "generated_case_ids": [str(item.get("id")) for item in (test_cases or []) if item.get("id")],
-        "project_chat_context": project_chat_context or {},
-        "knowledge_context": copy.deepcopy(knowledge_context or (project_brief_context or {}).get("knowledge_context") or {}),
-    })
+    try:
+        activity = record(project_id, {
+            "mode": mode,
+            "business_requirements": business_requirements or "",
+            "run_business_requirements": business_requirements or "",
+            "effective_generation_context": effective_generation_context or "",
+            "project_brief_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
+            "knowledge_hub_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
+            "endpoints": [{
+                "id": item.get("id"), "name": item.get("name", ""),
+                "method": item.get("method", "GET"), "url": item.get("url", ""),
+            } for item in endpoints],
+            "endpoint_snapshot": endpoint_snapshot,
+            "prompt": trace.get("prompt", ""),
+            "llm_response": trace.get("llm_response", ""),
+            "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
+            "clarification_questions": trace.get("clarification_questions", []),
+            "coverage_summary": coverage_summary,
+            "status": status,
+            "error": error or "",
+            "generated_case_ids": [str(item.get("id")) for item in (test_cases or []) if item.get("id")],
+            "project_chat_context": project_chat_context or {},
+            "knowledge_context": copy.deepcopy(knowledge_context or (project_brief_context or {}).get("knowledge_context") or {}),
+        })
+    except Exception:
+        logger.exception(
+            "Could not persist generation activity project=%s mode=%s status=%s",
+            project_id, mode, status,
+        )
+        raise
+    logger.info(
+        "Generation activity saved project=%s activity=%s mode=%s status=%s",
+        project_id, (activity or {}).get("id", "unavailable"), mode, status,
+    )
+    return activity
 
 
 def _finalize_coverage_summary(test_cases: list[dict] | None, trace: dict) -> dict:
@@ -1321,6 +1342,45 @@ def _knowledge_page_sections(content: str) -> dict[str, str]:
     return {name: "\n".join(lines).strip() for name, lines in sections.items() if "\n".join(lines).strip()}
 
 
+def _preserve_knowledge_page(
+    current: str, draft: str, force_preserve: bool = False,
+) -> tuple[str, bool]:
+    """Keep the complete saved page when a model returns an addendum-like draft.
+
+    @param current: Complete previously saved Markdown page.
+    @param draft: Proposed consolidated Markdown from the model.
+    @param force_preserve: Preserve the baseline when it was too large to send in full.
+    @returns: Final draft and whether prior content had to be retained verbatim.
+    """
+    current = current.strip()
+    draft = draft.strip()
+    if not current or current in draft:
+        return draft, False
+
+    old_sections = _knowledge_page_sections(current)
+    new_sections = _knowledge_page_sections(draft)
+    old_headings = set(old_sections) - {"Introduction"}
+    missing_headings = old_headings - set(new_sections)
+    severe_shrink = len(current) >= 160 and len(draft) < len(current) * 0.8
+    missing_content = sum(len(old_sections[name]) for name in missing_headings)
+    dropped_sections = (
+        bool(missing_headings)
+        and missing_content >= max(300, len(current) * 0.2)
+        and len(draft) < len(current) * 0.95
+    )
+    if not (force_preserve or severe_shrink or dropped_sections):
+        return draft, False
+
+    # The model's output is retained as the newest update, while the exact prior
+    # Markdown remains in the new immutable version for review and generation.
+    consolidated = (
+        current
+        + "\n\n## Latest discussion update\n\n"
+        + draft
+    )
+    return consolidated, True
+
+
 @app.post("/api/v1/projects/{project_id}/chat/threads/{thread_id}/knowledge-draft")
 def draft_knowledge_hub_update(
     project_id: str, thread_id: str, request: KnowledgeHubDraftRequest,
@@ -1347,16 +1407,36 @@ def draft_knowledge_hub_update(
     drafts, page_runs = [], []
     for scope_id in ids:
         page = page_by_id[scope_id]
-        current = str(page.get("current_content") or "")[-24000:]
+        current = str(page.get("current_content") or "").strip()
         label = f"{page.get('scope_type')} · {page.get('name')}"
+        current_budget = max(0, budget - min(8000, budget // 5))
+        prior_truncated = len(current) > current_budget
+        if prior_truncated:
+            half_budget = current_budget // 2
+            current_for_prompt = (
+                current[:half_budget]
+                + "\n\n[Middle of saved page omitted from model context; the application retains the full page.]\n\n"
+                + current[-half_budget:]
+            )
+        else:
+            current_for_prompt = current
+        remaining_budget = max(0, budget - len(current_for_prompt))
+        summary_budget = min(10000, remaining_budget // 4)
+        summary_for_prompt = summary[-summary_budget:] if summary_budget else ""
+        transcript_budget = max(0, remaining_budget - len(summary_for_prompt))
+        transcript_for_prompt = transcript[-transcript_budget:] if transcript_budget else ""
         prompt = (
-            "Prepare a proposed update to this one versioned Knowledge Hub page using the saved discussion. "
-            "Return only complete Markdown content for the page. Preserve current settled information unless "
-            "the discussion clearly changes it. Distinguish confirmed rules from inference. Include uncertain "
-            "or conflicting details only in a clearly labeled 'Open questions' section; do not resolve them by "
-            "guessing. Do not invent product behavior.\n\n"
-            f"Destination page: {label}\n\nCurrent saved page:\n{current or '(empty)'}\n\n"
-            f"Conversation summary:\n{summary or '(none)'}\n\nConversation transcript:\n{transcript or '(empty)'}"
+            "Update this versioned Knowledge Hub page as a complete, consolidated source of truth. Return the "
+            "entire page in Markdown, not just the latest conversation, a summary, or question-and-answer notes. "
+            "Carry forward every still-valid rule, condition, threshold, example, workflow step, integration, "
+            "and edge case from the current page. Do not compress lists of values or omit details just to be "
+            "concise. Incorporate answered questions into the relevant existing sections. Put only unresolved "
+            "or genuinely conflicting items under a clearly labeled 'Open questions' heading. Replace prior "
+            "information only when the discussion clearly supersedes it; do not guess or invent behavior.\n\n"
+            f"Destination page: {label}\n\nCurrent saved page (preserve all still-valid details):\n"
+            f"{current_for_prompt or '(empty)'}\n\n"
+            f"Conversation summary:\n{summary_for_prompt or '(none)'}\n\n"
+            f"Recent saved conversation:\n{transcript_for_prompt or '(empty)'}"
         )
         prompt_messages = [
             {"role": "system", "content": "You carefully maintain user-reviewed product knowledge. Draft; never save."},
@@ -1364,10 +1444,15 @@ def draft_knowledge_hub_update(
         ]
         try:
             completion = openrouter_chat(
-                prompt_messages, thread.get("model"), max_tokens=5000, return_details=True,
+                prompt_messages, thread.get("model"), max_tokens=8000, return_details=True,
             )
             draft = str(completion.get("content") or "") if isinstance(completion, dict) else str(completion or "")
             provider_metadata = completion.get("provider_metadata", {}) if isinstance(completion, dict) else {}
+            if provider_metadata.get("finish_reason") in {"length", "max_tokens"}:
+                raise ValueError(
+                    "The model stopped at its output-token limit. Increase "
+                    "API_AGENT_LLM_MAX_OUTPUT_TOKENS and prepare the update again."
+                )
         except Exception as exc:
             page_runs.append({
                 "scope_id": scope_id, "scope_name": page.get("name"),
@@ -1391,18 +1476,26 @@ def draft_knowledge_hub_update(
                 "error": "The model returned an empty draft.", "pages": page_runs,
             })
             raise HTTPException(status_code=502, detail=f"The model returned an empty draft for {label}.")
-        diffs = _diff_knowledge_page_content(current, str(draft))
+        consolidated_draft, prior_content_retained = _preserve_knowledge_page(
+            current, str(draft), force_preserve=prior_truncated,
+        )
+        diffs = _diff_knowledge_page_content(current, consolidated_draft)
         page_run = {
             "scope_id": scope_id, "scope_name": page.get("name"),
             "scope_type": page.get("scope_type"), "current_content": current,
             "prompt_messages": prompt_messages, "raw_response": str(draft).strip(),
+            "consolidated_draft": consolidated_draft,
+            "prior_content_retained": prior_content_retained,
+            "prior_content_truncated_in_prompt": prior_truncated,
             "provider_metadata": provider_metadata,
         }
         page_runs.append(page_run)
         drafts.append({
             "scope_id": scope_id, "scope_name": page.get("name"),
             "scope_type": page.get("scope_type"), "current_version_number": page.get("current_version_number"),
-            "current_content": current, "draft": str(draft).strip(), "section_diffs": diffs,
+            "current_content": current, "draft": consolidated_draft, "section_diffs": diffs,
+            "prior_content_retained": prior_content_retained,
+            "prior_content_truncated_in_prompt": prior_truncated,
             "provider_metadata": provider_metadata,
         })
     event = database.record_knowledge_hub_event(project_id, "hub_draft_prepared", {
@@ -1928,6 +2021,7 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "endpoint_snapshot": endpoint_snapshot,
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
             "status": "succeeded", "error": "", "generated_case_ids": [item["id"] for item in generated],
             "revision_id": revision_id, "revision_label": revision["label"],
             "source_activity_id": request.source_activity_id, "source_case_ids": baseline_ids,
@@ -1946,10 +2040,10 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "clarification_questions": trace.get("clarification_questions", []),
             "coverage_summary": coverage_summary,
         }
-    except HTTPException:
-        raise
     except Exception as exc:
-        database.record_generation_activity(project_id, {
+        logger.exception("Release revision failed project=%s", project_id)
+        failure_text = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        failed_activity = database.record_generation_activity(project_id, {
             "mode": "Release revision", "business_requirements": cumulative_requirements,
             "run_business_requirements": request.release_notes,
             "effective_generation_context": "\n\n".join(
@@ -1965,10 +2059,17 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "endpoint_snapshot": endpoint_snapshot,
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
-            "status": "failed", "error": str(exc), "generated_case_ids": [],
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
+            "status": "failed", "error": failure_text, "generated_case_ids": [],
             "source_activity_id": request.source_activity_id,
         })
-        raise HTTPException(status_code=502, detail=f"Could not generate complete release suite: {exc}") from exc
+        logger.error(
+            "Generation activity saved project=%s activity=%s mode=Release revision status=failed",
+            project_id, (failed_activity or {}).get("id", "unavailable"),
+        )
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail=f"Could not generate complete release suite: {failure_text}") from exc
 
 
 @app.post("/api/v1/projects/{project_id}/generation-activity/follow-up")
@@ -2129,6 +2230,7 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             "endpoint_snapshot": _project_endpoint_snapshot(project),
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
             "status": "succeeded", "error": "",
             "generated_case_ids": [case["id"] for case in refined],
             "clarification_questions": trace.get("clarification_questions", []),
@@ -2171,19 +2273,26 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             "revision": revision,
             "archived_case_ids": activity_payload["archived_case_ids"],
         }
-    except HTTPException:
-        raise
     except Exception as exc:
-        database.record_generation_activity(project_id, {
-            "mode": source.get("mode", "Generation"), "status": "failed", "error": str(exc),
+        logger.exception("Generation clarification failed project=%s source_activity=%s", project_id, request.source_activity_id)
+        failure_text = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        failed_activity = database.record_generation_activity(project_id, {
+            "mode": source.get("mode", "Generation"), "status": "failed", "error": failure_text,
             "follow_up_of": request.source_activity_id,
             "questions_answered": source.get("clarification_questions", []),
             "clarification_answers": answers, "prompt": trace.get("prompt", ""),
             "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
             "generated_case_ids": [],
         })
-        raise HTTPException(status_code=502, detail=f"Could not refine generated cases: {exc}") from exc
+        logger.error(
+            "Generation activity saved project=%s activity=%s mode=%s status=failed",
+            project_id, (failed_activity or {}).get("id", "unavailable"), source.get("mode", "Generation"),
+        )
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail=f"Could not refine generated cases: {failure_text}") from exc
 
 
 @app.get("/api/v1/projects/{project_id}/test-cases/{test_case_id}/history")
@@ -2511,6 +2620,20 @@ def update_collection_request(project_id: str, collection_id: str, request_id: s
     if saved is None or saved.get("collection_id") != collection_id:
         raise HTTPException(status_code=404, detail="Request not found")
     return saved
+
+
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/generation-eligibility")
+def set_collection_generation_eligibility(
+    project_id: str, collection_id: str,
+    request: CollectionGenerationEligibilityRequest,
+) -> dict:
+    """Atomically include or exclude all requests in a collection from generation."""
+    result = database.set_collection_generation_eligibility(
+        project_id, collection_id, request.enabled,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Collection not found in this project.")
+    return result
 
 
 @app.delete("/api/v1/projects/{project_id}/collections/{collection_id}/requests/{request_id}")
@@ -2974,6 +3097,10 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
         )
         collection_id = str(request.case_collection_id or GENERAL_CASE_COLLECTION_ID)
         collection_name = str(request.case_collection_name or "").strip() or GENERAL_CASE_COLLECTION_NAME
+        if project_id:
+            collection = database.get_or_create_general_case_collection(project_id, collection_name)
+            if collection:
+                collection_id = collection["id"]
         for case in test_cases:
             case["case_kind"] = "general"
             case["case_collection_id"] = collection_id
@@ -2994,13 +3121,17 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
     supplied_endpoints = request.endpoints or (
         [request.parsed_curl] if request.parsed_curl is not None else []
     )
+    if request.endpoint_ids and not project_id:
+        raise HTTPException(status_code=422, detail="A project is required to resolve saved endpoint IDs.")
+    if request.endpoint_ids and not supplied_endpoints:
+        supplied_endpoints = [{} for _ in request.endpoint_ids]
     if not supplied_endpoints:
         raise HTTPException(status_code=400, detail="Provide at least one endpoint to generate tests.")
     if request.endpoints and len(supplied_endpoints) > 1 and any(not item.get("id") for item in supplied_endpoints):
         raise HTTPException(status_code=422, detail="Each endpoint in a batch must include its saved endpoint ID.")
 
     should_load_project = bool(
-        request.project_id or request.source_endpoint_id or request.example_test_case_ids
+        request.project_id or request.source_endpoint_id or request.example_test_case_ids or request.endpoint_ids
         or any(item.get("id") for item in supplied_endpoints)
     )
     project = database.get_project(project_id) if project_id and should_load_project else None
@@ -3011,6 +3142,17 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
         str(item.get("id")): item
         for item in (project or {}).get("endpoints", []) if item.get("id") is not None
     }
+    if request.endpoint_ids:
+        if len(set(request.endpoint_ids)) != len(request.endpoint_ids):
+            raise HTTPException(status_code=422, detail="Endpoint IDs must be unique.")
+        missing_ids = [endpoint_id for endpoint_id in request.endpoint_ids if endpoint_id not in saved_endpoints_by_id]
+        if missing_ids:
+            raise HTTPException(
+                status_code=404,
+                detail="Saved endpoint(s) not found in project: " + ", ".join(missing_ids),
+            )
+        supplied_endpoints = [saved_endpoints_by_id[endpoint_id] for endpoint_id in request.endpoint_ids]
+
     endpoints = []
     for item in supplied_endpoints:
         source_id = item.get("id") or request.source_endpoint_id
@@ -3030,7 +3172,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
     }
     trace = {}
     generation_args["trace"] = trace
-    if request.endpoints:
+    if request.endpoints or request.endpoint_ids:
         generation_args["endpoints"] = endpoints
     else:
         generation_args["parsed_curl"] = endpoints[0]
@@ -3203,18 +3345,24 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
     effective_context = _compose_generation_requirements(request.business_requirements, brief_context)
     examples = _load_generation_examples(project_id, request.example_test_case_ids, project)
     endpoint_ids = request.endpoint_ids
-    endpoints_data = [_effective_request(item) for item in request.endpoints]
-
-    # Use full endpoint data if provided, otherwise look up from project
-    if endpoints_data:
-        ordered = endpoints_data
+    if endpoint_ids:
+        if len(set(endpoint_ids)) != len(endpoint_ids):
+            raise HTTPException(status_code=422, detail="Endpoint IDs must be unique.")
+        endpoints_by_id = {
+            str(endpoint.get("id")): endpoint
+            for endpoint in project.get("endpoints", [])
+            if endpoint.get("id") is not None
+        }
+        missing_ids = [endpoint_id for endpoint_id in endpoint_ids if endpoint_id not in endpoints_by_id]
+        if missing_ids:
+            raise HTTPException(
+                status_code=404,
+                detail="Saved endpoint(s) not found in project: " + ", ".join(missing_ids),
+            )
+        ordered = [_effective_request(endpoints_by_id[endpoint_id]) for endpoint_id in endpoint_ids]
     else:
-        endpoints = [ep for ep in project["endpoints"] if ep["id"] in endpoint_ids]
-        ordered = []
-        for eid in endpoint_ids:
-            ep = next((e for e in endpoints if e["id"] == eid), None)
-            if ep:
-                ordered.append(_effective_request(ep))
+        # Compatibility with older clients that submit endpoint definitions.
+        ordered = [_effective_request(item) for item in request.endpoints]
 
     if not ordered:
         raise HTTPException(status_code=400, detail="No valid endpoints found. Please add and save endpoints to the project first, or select at least one endpoint.")
@@ -3262,6 +3410,68 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
         effective_generation_context=effective_context,
     )
     return {"test_cases": test_cases, "clarification_questions": trace.get("clarification_questions", []), "coverage_summary": trace.get("coverage_summary"), "activity": activity}
+
+
+def _run_test_case_generation_job(project_id: str, job_id: str) -> None:
+    """Run persisted generation work and store either the complete response or error."""
+    database.update_test_case_generation_job(project_id, job_id, "running")
+    payload = database.get_test_case_generation_job_payload(project_id, job_id)
+    if not isinstance(payload, dict):
+        database.update_test_case_generation_job(project_id, job_id, "failed", error="Generation job payload is unavailable.")
+        return
+    mode = payload.get("mode")
+    body = payload.get("payload", {})
+    try:
+        if mode == "Flow":
+            body["project_id"] = project_id
+            response = generate_flow_test_cases_project(
+                project_id, FlowGenerateRequest.model_validate(body),
+            )
+        else:
+            body["project_id"] = project_id
+            body["mode"] = mode
+            response = generate_test_cases_endpoint(TestCaseGenerateRequest.model_validate(body))
+        database.update_test_case_generation_job(project_id, job_id, "succeeded", result=response)
+        logger.info("Generation job completed project_id=%s job_id=%s mode=%s", project_id, job_id, mode)
+    except HTTPException as exc:
+        message = str(exc.detail)
+        database.update_test_case_generation_job(project_id, job_id, "failed", error=message)
+        logger.exception("Generation job failed project_id=%s job_id=%s mode=%s", project_id, job_id, mode)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        database.update_test_case_generation_job(project_id, job_id, "failed", error=message)
+        logger.exception("Unexpected generation job failure project_id=%s job_id=%s mode=%s", project_id, job_id, mode)
+
+
+@app.post("/api/v1/projects/{project_id}/test-case-generation-jobs", status_code=202)
+def start_test_case_generation_job(
+    project_id: str, request: TestCaseGenerationJobRequest, background_tasks: BackgroundTasks,
+) -> dict:
+    """Queue project generation so browser/proxy request timeouts cannot lose its response."""
+    if database.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    body = dict(request.payload)
+    if request.mode == "Flow":
+        normalized = FlowGenerateRequest.model_validate(body).model_dump()
+    else:
+        body["mode"] = request.mode
+        normalized = TestCaseGenerateRequest.model_validate(body).model_dump()
+    job = database.create_test_case_generation_job(project_id, request.mode, {
+        "mode": request.mode, "payload": normalized,
+    })
+    if job is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    background_tasks.add_task(_run_test_case_generation_job, project_id, job["id"])
+    return job
+
+
+@app.get("/api/v1/projects/{project_id}/test-case-generation-jobs/{job_id}")
+def get_test_case_generation_job(project_id: str, job_id: str) -> dict:
+    """Poll one project-owned generation job for completion or a clear error."""
+    job = database.get_test_case_generation_job(project_id, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Generation job not found")
+    return job
 
 
 @app.post("/api/v1/projects/{project_id}/test-cases/save")

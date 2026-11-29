@@ -2,6 +2,7 @@ import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 
 import { clearAuthCookies, rotateSession, setAuthCookies } from '@/lib/server-auth';
+import { clearLegacyStreamlitCookies } from '../legacy-cookies';
 
 /** Verify the active session, rotating credentials once when required. */
 export async function GET(): Promise<Response> {
@@ -24,10 +25,12 @@ export async function GET(): Promise<Response> {
   if (!response.ok) {
     const failed = NextResponse.json({ authenticated: false }, { status: 401 });
     clearAuthCookies(failed);
+    clearLegacyStreamlitCookies(failed, jar.getAll().map((cookie) => cookie.name));
     return failed;
   }
   const identity = await response.json();
   const success = NextResponse.json({ authenticated: true, ...identity });
   if (pair) setAuthCookies(success, pair);
+  clearLegacyStreamlitCookies(success, jar.getAll().map((cookie) => cookie.name));
   return success;
 }

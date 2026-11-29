@@ -134,6 +134,16 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_generation_activity_project_time
                     ON generation_activity(project_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS test_case_generation_jobs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_generation_jobs_project_updated
+                    ON test_case_generation_jobs(project_id, updated_at DESC);
                 CREATE TABLE IF NOT EXISTS project_chat_threads (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1073,6 +1083,95 @@ class Database:
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
             return item
 
+    def set_collection_generation_eligibility(
+        self, project_id: str, collection_id: str, enabled: bool,
+    ) -> dict | None:
+        """Bulk-update a collection's eligibility and reconcile project order atomically.
+
+        @param project_id: Project that owns the collection.
+        @param collection_id: Collection whose requests will be changed.
+        @param enabled: Whether the collection's requests may be generated.
+        @returns: Updated request IDs, counts, and canonical project request order;
+            None when the collection does not belong to the project.
+        """
+        now = _now()
+        with self.session() as connection:
+            collection = _execute(
+                connection,
+                "SELECT id FROM collections WHERE project_id=? AND id=?",
+                (project_id, collection_id),
+            ).fetchone()
+            if not collection:
+                return None
+
+            # Payloads are JSON objects stored as text. PostgreSQL updates every
+            # request in one statement while this session keeps the whole change atomic.
+            _execute(
+                connection,
+                "UPDATE endpoints SET payload_json="
+                "jsonb_set(jsonb_set(payload_json::jsonb, '{include_for_generation}', "
+                "to_jsonb(?::boolean), TRUE), '{include}', to_jsonb(?::boolean), TRUE) "
+                "WHERE project_id=? AND collection_id=?",
+                (enabled, enabled, project_id, collection_id),
+            )
+
+            project = _execute(
+                connection,
+                "SELECT generation_order_json FROM projects WHERE id=?",
+                (project_id,),
+            ).fetchone()
+            if not project:
+                return None
+            try:
+                saved_order = json.loads(project["generation_order_json"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                saved_order = []
+            if not isinstance(saved_order, list):
+                saved_order = []
+
+            rows = _execute(
+                connection,
+                "SELECT e.id,e.collection_id,e.payload_json FROM endpoints e "
+                "LEFT JOIN collections c ON c.id=e.collection_id "
+                "WHERE e.project_id=? ORDER BY COALESCE(c.ordinal,0),e.ordinal,e.id",
+                (project_id,),
+            ).fetchall()
+            request_ids = [str(row["id"]) for row in rows if row["collection_id"] == collection_id]
+            eligible_ids: set[str] = set()
+            for row in rows:
+                payload = self._decode(row["payload_json"])
+                if bool(payload.get("include_for_generation", payload.get("include", False))):
+                    eligible_ids.add(str(row["id"]))
+            canonical_order: list[str] = []
+            for request_id in saved_order:
+                request_id = str(request_id)
+                if request_id in eligible_ids and request_id not in canonical_order:
+                    canonical_order.append(request_id)
+            canonical_order.extend(
+                str(row["id"])
+                for row in rows
+                if str(row["id"]) in eligible_ids and str(row["id"]) not in canonical_order
+            )
+            _execute(
+                connection,
+                "UPDATE projects SET generation_order_json=?,updated_at=? WHERE id=?",
+                (json.dumps(canonical_order, ensure_ascii=False, separators=(",", ":")), now, project_id),
+            )
+            _execute(
+                connection,
+                "UPDATE collections SET updated_at=? WHERE project_id=? AND id=?",
+                (now, project_id, collection_id),
+            )
+
+        return {
+            "collection_id": collection_id,
+            "enabled": enabled,
+            "request_ids": request_ids,
+            "request_count": len(request_ids),
+            "enabled_count": len(request_ids) if enabled else 0,
+            "generation_order_ids": canonical_order,
+        }
+
     def delete_request(self, project_id: str, request_id: str) -> bool:
         """Delete a saved request and compact its collection's ordering."""
         with self.session() as connection:
@@ -1821,6 +1920,88 @@ class Database:
                 (activity_id, project_id, created_at, self._encode(payload)),
             )
         return payload
+
+    def create_test_case_generation_job(self, project_id: str, mode: str, payload: dict) -> dict | None:
+        """Persist a queued generation job before model processing begins."""
+        now = _now()
+        job = {
+            "id": str(uuid.uuid4()), "project_id": project_id, "mode": mode,
+            "status": "queued", "result": None, "error": None,
+            "created_at": now, "updated_at": now,
+        }
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            _execute(connection,
+                "INSERT INTO test_case_generation_jobs(id,project_id,status,payload_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (job["id"], project_id, job["status"], self._encode({**job, "payload": payload}), now, now),
+            )
+        return job
+
+    def update_test_case_generation_job(
+        self, project_id: str, job_id: str, status: str, *, result: dict | None = None,
+        error: str | None = None,
+    ) -> dict | None:
+        """Update a job state and its eventual response or readable error."""
+        now = _now()
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
+                (project_id, job_id),
+            ).fetchone()
+            if row is None:
+                return None
+            job = self._decode(row["payload_json"])
+            job.update({"status": status, "result": result, "error": error, "updated_at": now})
+            _execute(connection,
+                "UPDATE test_case_generation_jobs SET status=?,payload_json=?,updated_at=? "
+                "WHERE project_id=? AND id=?",
+                (status, self._encode(job), now, project_id, job_id),
+            )
+        return {key: value for key, value in job.items() if key != "payload"}
+
+    def get_test_case_generation_job(self, project_id: str, job_id: str) -> dict | None:
+        """Fetch a generation job without exposing its submitted payload."""
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
+                (project_id, job_id),
+            ).fetchone()
+        if row is None:
+            return None
+        job = self._decode(row["payload_json"])
+        return {key: value for key, value in job.items() if key != "payload"}
+
+    def get_test_case_generation_job_payload(self, project_id: str, job_id: str) -> dict | None:
+        """Return the stored worker payload for a job owned by this project."""
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
+                (project_id, job_id),
+            ).fetchone()
+        job = self._decode(row["payload_json"]) if row else None
+        return job.get("payload") if isinstance(job, dict) else None
+
+    def get_or_create_general_case_collection(self, project_id: str, name: str) -> dict | None:
+        """Resolve a named General scenario group or create a distinct group."""
+        clean_name = str(name or "").strip() or "General scenarios"
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            row = _execute(connection,
+                "SELECT id,name,created_at FROM general_case_collections "
+                "WHERE project_id=? AND LOWER(name)=LOWER(?) ORDER BY created_at,id LIMIT 1",
+                (project_id, clean_name),
+            ).fetchone()
+            if row:
+                return dict(row)
+            item = {"id": str(uuid.uuid4()), "name": clean_name, "created_at": _now()}
+            _execute(connection,
+                "INSERT INTO general_case_collections(project_id,id,name,created_at) VALUES(?,?,?,?)",
+                (project_id, item["id"], item["name"], item["created_at"]),
+            )
+        return item
 
     def create_chat_thread(self, project_id: str, title: str, model: str) -> dict | None:
         """Create a persistent project chat thread."""

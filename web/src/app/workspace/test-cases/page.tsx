@@ -95,6 +95,15 @@ export default function TestCasesPage() {
   const eligibleEndpoints = endpoints.filter((item) => item.include_for_generation ?? item.include ?? false);
   const eligibleEndpointIds = eligibleEndpoints.map((item) => item.id);
   const collections = project?.collections || [];
+  const generalCollections = (() => {
+    const byId = new Map<string, { id: string; name: string }>();
+    (project?.general_case_collections || []).forEach((item) => byId.set(item.id, item));
+    (savedCases || []).filter((item) => item.case_kind === 'general').forEach((item) => {
+      const id = item.case_collection_id || '__general_scenarios__';
+      byId.set(id, { id, name: item.case_collection_name || 'General scenarios' });
+    });
+    return [...byId.values()].sort((left, right) => left.name.localeCompare(right.name));
+  })();
   const revisions = project?.test_case_revisions || [];
   const order = project?.generation_order_ids || [];
   const runs = project?.test_runs || [];
@@ -194,8 +203,12 @@ export default function TestCasesPage() {
     if (revisionFilter === 'latest' && item.superseded_by_activity_id) return false;
     if (revisionFilter !== 'latest' && revisionFilter !== 'all'
       && item.revision_id !== revisionFilter) return false;
-    if (collectionFilter !== 'All'
-      && (item.case_collection_id || '__general__') !== collectionFilter) return false;
+    if (collectionFilter.startsWith('general:')) {
+      if (item.case_kind !== 'general' || (item.case_collection_id || '__general_scenarios__') !== collectionFilter.slice(8)) return false;
+    } else if (collectionFilter === '__general__') {
+      if (item.case_kind !== 'general') return false;
+    } else if (collectionFilter !== 'All'
+      && (item.case_collection_id || '') !== collectionFilter) return false;
     if (statusFilter !== 'All' && (statuses[item.id] || 'not_run') !== statusFilter) return false;
     return true;
   });
@@ -288,27 +301,19 @@ export default function TestCasesPage() {
     setNote('Generating with the configured providers.');
     setFlash(null);
     try {
-      // The backend authors cases for one request per call, so single mode loops
-      // over the selection instead of silently generating for the first request.
-      const batches = mode === 'Single'
-        ? selectedEndpoints.map((endpoint) => [endpoint])
-        : [selectedEndpoints];
-      let count = 0;
-      for (const batch of batches) {
-        const response = await generateCases({
-          mode,
-          endpoints: batch,
-          exampleIds,
-          requirements,
-          projectId,
-          threadId: threadId || null,
-          briefScopeIds: briefIds,
-          coverage,
-          generalCollectionId: mode === 'General' ? '__general_scenarios__' : null,
-          generalCollectionName: mode === 'General' ? generalName : null,
-        });
-        count += mergeResponse(response);
-      }
+      const response = await generateCases({
+        mode,
+        endpoints: selectedEndpoints,
+        exampleIds,
+        requirements,
+        projectId,
+        threadId: threadId || null,
+        briefScopeIds: briefIds,
+        coverage,
+        generalCollectionId: null,
+        generalCollectionName: mode === 'General' ? generalName : null,
+      });
+      const count = mergeResponse(response);
       setPhase(count ? 'done' : 'error');
       setNote(count
         ? 'Generated ' + String(count) + ' case(s).'
@@ -885,7 +890,11 @@ export default function TestCasesPage() {
                 onChange={(event) => setCollectionFilter(event.target.value)}
               >
                 <option value="All">All collections</option>
-                <option value="__general__">General scenarios</option>
+                {generalCollections.map((collection) => (
+                  <option key={'general:' + collection.id} value={'general:' + collection.id}>
+                    {'General · ' + collection.name}
+                  </option>
+                ))}
                 {collections.map((collection) => (
                   <option key={collection.id} value={collection.id}>{collection.name}</option>
                 ))}

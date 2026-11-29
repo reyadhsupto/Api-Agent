@@ -21,7 +21,8 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 ### API Workspace
 
 - The workspace has temporary request tabs, cURL parsing, request editing, response inspection, saved collections, and repeatable assertions.
-- Collections and requests are searchable, collections collapse independently, and request/collection generation eligibility is persisted.
+- Collections and requests are searchable and collections collapse independently. Request and collection generation eligibility is stored in browser `localStorage` per project, so checkbox changes are immediate and do not call the backend.
+- When generation starts, the frontend sends selected saved endpoint IDs. The backend validates project ownership and loads the latest saved endpoint definitions in selection order. Existing database eligibility seeds a browser's initial selection; newly discovered endpoints follow their saved eligibility default.
 - Import supports OpenAPI/Swagger, Postman, Markdown, TXT, PDF, DOCX, and public documentation URLs. Relative URLs require a base URL during review. New imports start excluded from generation.
 - **Discover dependencies** analyzes saved imported contract groups, shows response-to-request evidence and candidate paths, and can generate flows from selected paths.
 
@@ -30,7 +31,9 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 - Single cases are independent by default. Distinct boundary values and expected outcomes remain separate cases. Flow cases are reserved for real request dependencies or user journeys.
 - Generation supports Single, Flow, General, contract-discovered Flow, and release revisions. General cases contain manual steps and no HTTP request/assertion/mapping payload; they are grouped into named General collections.
 - Newly generated cases and flows receive UUIDs; existing/manual IDs remain stable.
+- Workspace generation is submitted once as a persisted project job, then the UI polls short status requests until the saved result is ready. Single mode sends the entire selected endpoint batch in one generation action. General cases are grouped by their named General collection, and the existing Collections filter exposes each group.
 - Clarification follow-ups create linked generation activities. Successful non-revision follow-ups supersede the previous active cases while retaining their records and execution history. Revision outputs remain separate revisions.
+- Generation traces capture the prompt before provider calls and retain raw model output or provider error bodies plus provider-attempt details on failure. Failed actions are saved to Generation Activity and logged with project/activity IDs and status.
 - Release revisions use current saved endpoints and cases, retain prior requirement context, accept new requirement changes, and let users mark selected cases **Keep unchanged**.
 - Execution stores the exact case/flow snapshot. Flaky status uses the latest ten outcomes and requires at least three with both passes and non-passes. General outcomes are recorded manually; a failed mark can include an optional failure reason.
 - CSV export contains one row per case and serializes flow/manual steps in ordered JSON cells.
@@ -39,7 +42,7 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - Project Chat stores multiple project-scoped threads. Chat turns save messages and do not trigger extraction automatically.
 - Knowledge Hub pages have project, feature, or microservice scope and immutable versions. Features may link multiple shared microservice pages.
-- Users explicitly prepare a Hub update from a conversation, review and edit each page draft, inspect diffs, and save selected versions together. Restoring a version creates a new version.
+- Users explicitly prepare a Hub update from a conversation. Every version is a consolidated page: the drafting prompt requires carrying forward settled details, and the backend retains the complete previous page if a model returns an addendum-like or materially incomplete draft. The review UI flags this fallback so users can merge updates and remove superseded details before saving. Restoring a version creates a new version.
 - Generation always includes the project page, and includes selected feature pages plus their linked microservices. Run-specific Business requirements remain distinct and do not modify Hub content.
 - Activity records retain the Hub version snapshots, requirements, prompt, response, provider/model metadata, and source links used by generation.
 
@@ -59,13 +62,15 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 ## Authentication and providers
 
 - Authentication is one configured local account using `AUTH_USERNAME`, `AUTH_PASSWORD`, and `AUTH_JWT_SECRET`. Access tokens last 15 minutes; opaque refresh credentials rotate and are stored hashed in PostgreSQL.
+- Next.js keeps its current access and refresh credentials in HttpOnly cookies. Session checks and logout expire legacy cookies whose names start with Streamlit's cookie prefix; LLM provider API keys remain server-side in environment configuration.
 - Model calls use `LLM_PROVIDER_ORDER`, defaulting to AMD Token Lab, OpenRouter, Groq, Cohere, then Hugging Face. Providers without keys are skipped. API failures advance to the next provider; malformed generated content is returned as an application error without another provider call.
-- AMD uses `AMD_API_KEY` and `AMD_MODEL`; provider/model metadata is retained in chats and activities. LLM-backed browser requests use a 20-minute timeout.
+- AMD uses `AMD_API_KEY` and `AMD_MODEL`; provider/model metadata is retained in chats and activities. Ordinary frontend API requests use a 60-second timeout. Project test generation uses persisted background jobs so model latency does not hold an HTTP request open; the frontend polls for status and retrieves the saved response when complete.
 
 ## UI decisions
 
 - Dark is the first-visit theme; light/dark preference and collapsed sidebar state persist across reloads.
 - Keep project navigation collapsible, collection/request lists compact, and long outputs in independent scroll areas.
 - The sidebar **Project flow** information action explains each workspace page and the usual request-to-generation-to-review workflow; keep it usable in both expanded and collapsed navigation modes.
+- Success and error notices use a shared top-right toast with a three-second lifetime; hovering, focusing, or pressing pauses its timer, and users can dismiss it directly. Knowledge Hub page editing and rendered Markdown preview share one tabbed panel.
 - Keep run-specific inputs distinct from durable project knowledge. Do not save knowledge without explicit review and user action.
 - Use concise tables and drill-down activity detail rather than putting full prompts and responses in list rows.

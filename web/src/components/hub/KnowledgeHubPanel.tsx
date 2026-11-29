@@ -140,7 +140,7 @@ export default function KnowledgeHubPanel({
     setOpenScopeId(scope.id);
     setTab('current');
     setEditText(null);
-    setPreviewEdit(false);
+    setPreviewEdit(true);
     setCompareDiffs(null);
     setCompareFrom('');
     setCompareTo('');
@@ -160,7 +160,7 @@ export default function KnowledgeHubPanel({
     try {
       await saveBriefVersion(projectId, activePage.id, content, sourceThreadId || null);
       setEditText(null);
-      setPreviewEdit(false);
+      setPreviewEdit(true);
       await load();
       await loadVersions(activePage.id);
       setTab('current');
@@ -594,6 +594,16 @@ export default function KnowledgeHubPanel({
                     </span>
                   </div>
                   <div className="p-2">
+                    {page.prior_content_retained ? (
+                      <Notice tone="warn">
+                        The model draft looked incomplete, so the full saved page was kept and its response was added under “Latest discussion update.” Review for duplicates or superseded details before saving.
+                      </Notice>
+                    ) : null}
+                    {page.prior_content_truncated_in_prompt ? (
+                      <Notice tone="warn">
+                        This saved page exceeded the model context limit. The full saved content is retained in this draft; review whether the latest discussion changes any omitted details.
+                      </Notice>
+                    ) : null}
                     <DiffView sections={page.section_diffs || []} />
                   </div>
                   {draftInclude[page.scope_id] ? (
@@ -639,7 +649,7 @@ export default function KnowledgeHubPanel({
           <Button small onClick={() => setOpenScopeId(null)}>Close</Button>
         ) : (
           <>
-            <Button small disabled={busy} onClick={() => { setEditText(null); setPreviewEdit(false); }}>
+            <Button small disabled={busy} onClick={() => { setEditText(null); setPreviewEdit(true); }}>
               Cancel
             </Button>
             <Button
@@ -684,19 +694,31 @@ export default function KnowledgeHubPanel({
 
             {tab === 'current' ? (
               <div className="flex flex-col gap-2">
-                {editText === null ? (
-                  <>
-                    <div className="flex flex-wrap items-center gap-1.5">
+                <div className="overflow-hidden rounded-md border border-line bg-panel-alt">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-2 py-1.5">
+                    <div className="flex items-center gap-1" role="tablist" aria-label="Knowledge page content view">
                       <Button
                         small
                         icon="edit"
-                        onClick={() => setEditText(String(activePage.current_content || ''))}
-                      >
-                        Edit content
-                      </Button>
-                      <Button small icon="clock" onClick={() => setTab('history')}>
-                        View history
-                      </Button>
+                        tone={!previewEdit ? 'secondary' : 'ghost'}
+                        role="tab"
+                        aria-selected={!previewEdit}
+                        onClick={() => {
+                          if (editText === null) setEditText(String(activePage.current_content || ''));
+                          setPreviewEdit(false);
+                        }}
+                      >Edit</Button>
+                      <Button
+                        small
+                        icon="eye"
+                        tone={previewEdit ? 'secondary' : 'ghost'}
+                        role="tab"
+                        aria-selected={previewEdit}
+                        onClick={() => setPreviewEdit(true)}
+                      >Preview</Button>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <Button small icon="clock" onClick={() => setTab('history')}>History</Button>
                       <Button
                         small
                         icon="sparkles"
@@ -705,20 +727,36 @@ export default function KnowledgeHubPanel({
                           setDraftScopeIds([activePage.id]);
                           setDraftOpen(true);
                         }}
-                      >
-                        Draft from chat
-                      </Button>
+                      >Draft from chat</Button>
                     </div>
-
-                    {activePage.current_content ? (
-                      <div className="rounded-md border border-line bg-panel-alt p-2.5">
-                        <Markdown content={String(activePage.current_content)} />
+                  </div>
+                  {previewEdit ? (
+                    activePage.current_content || editText ? (
+                      <div className="aa-scroll max-h-[54vh] overflow-y-auto p-3">
+                        <Markdown content={editText ?? String(activePage.current_content || '')} />
                       </div>
                     ) : (
-                      <Notice tone="warn">
-                        This page is empty. Add reviewed facts before generated tests rely on it.
-                      </Notice>
-                    )}
+                      <div className="p-3">
+                        <Notice tone="warn">
+                          This page is empty. Add reviewed facts before generated tests rely on it.
+                        </Notice>
+                      </div>
+                    )
+                  ) : (
+                    <div className="p-2">
+                      <Textarea
+                        rows={18}
+                        value={editText ?? String(activePage.current_content || '')}
+                        aria-label="Knowledge page Markdown editor"
+                        className="max-h-[54vh] min-h-[20rem] resize-y font-mono text-[11.5px]"
+                        onChange={(event) => setEditText(event.target.value)}
+                      />
+                      <p className="mt-1 text-right text-[9.5px] text-text-mute">
+                        {String((editText ?? String(activePage.current_content || '')).length) + ' characters'}
+                      </p>
+                    </div>
+                  )}
+                </div>
 
                     {activePage.scope_type === 'feature' && services.length > 0 ? (
                       <div className="rounded-md border border-line bg-panel-alt p-2.5">
@@ -755,48 +793,6 @@ export default function KnowledgeHubPanel({
                         </Button>
                       </div>
                     ) : null}
-                  </>
-                ) : (
-                  <div className="flex flex-col gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        small
-                        tone={previewEdit ? 'ghost' : 'secondary'}
-                        aria-pressed={!previewEdit}
-                        onClick={() => setPreviewEdit(false)}
-                      >
-                        Write
-                      </Button>
-                      <Button
-                        small
-                        tone={previewEdit ? 'secondary' : 'ghost'}
-                        aria-pressed={previewEdit}
-                        onClick={() => setPreviewEdit(true)}
-                      >
-                        Preview
-                      </Button>
-                      <span className="ml-auto font-mono text-[9.5px] text-text-mute">
-                        {String(editText.length) + ' chars'}
-                      </span>
-                    </div>
-                    {previewEdit ? (
-                      <div className="aa-scroll max-h-[46vh] overflow-y-auto rounded-md border border-line bg-panel-alt p-2.5">
-                        <Markdown content={editText} />
-                      </div>
-                    ) : (
-                      <Textarea
-                        rows={16}
-                        value={editText}
-                        aria-label="Brief content"
-                        className="font-mono text-[11.5px]"
-                        onChange={(event) => setEditText(event.target.value)}
-                      />
-                    )}
-                    <p className="text-[10px] text-text-mute">
-                      Saving appends an immutable version. Older versions stay restorable from History.
-                    </p>
-                  </div>
-                )}
               </div>
             ) : null}
 

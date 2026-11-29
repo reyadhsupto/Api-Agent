@@ -190,8 +190,8 @@ export default function ActivityDetail({
               The model stopped at its token limit, so this response is truncated.
             </Notice>
           )}
-          {summary.error ? <Notice tone="bad">{String(summary.error)}</Notice> : null}
-          {merged.error ? <Notice tone="bad">{String(merged.error)}</Notice> : null}
+          {summary.error ? <Notice tone="bad" inline>{String(summary.error)}</Notice> : null}
+          {merged.error ? <Notice tone="bad" inline>{String(merged.error)}</Notice> : null}
         </div>
       ) : null}
 

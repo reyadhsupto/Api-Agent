@@ -29,8 +29,15 @@ class CurlParseRequest(BaseModel):
     curl: str
 
 
+class CollectionGenerationEligibilityRequest(BaseModel):
+    """Set generation eligibility for every saved request in one collection."""
+
+    enabled: bool
+
+
 class TestCaseGenerateRequest(BaseModel):
     parsed_curl: Optional[dict] = None
+    endpoint_ids: list[str] = Field(default_factory=list)
     endpoints: list[dict] = Field(default_factory=list)
     business_requirements: Optional[str] = None
     project_id: Optional[str] = None
@@ -186,6 +193,13 @@ class FlowGenerateRequest(BaseModel):
     project_chat_brief: Optional[str] = None
     project_brief_scope_ids: list[str] = Field(default_factory=list)
     knowledge_coverage: Literal["changed", "full"] = "changed"
+
+
+class TestCaseGenerationJobRequest(BaseModel):
+    """Envelope for a durable, project-scoped background generation job."""
+
+    mode: Literal["Single", "General", "Flow"]
+    payload: dict
 
 
 class TestCaseRevisionRequest(BaseModel):

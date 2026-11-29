@@ -3064,6 +3064,67 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/collections/{collection_id}/generation-eligibility": {
+      "put": {
+        "summary": "Set Collection Generation Eligibility",
+        "description": "Atomically include or exclude all requests in a collection from generation.",
+        "operationId": "set_collection_generation_eligibility_api_v1_projects__project_id__collections__collection_id__generation_eligibility_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CollectionGenerationEligibilityRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Set Collection Generation Eligibility Api V1 Projects  Project Id  Collections  Collection Id  Generation Eligibility Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/collections/{collection_id}/export": {
       "get": {
         "summary": "Export Collection",
@@ -4312,6 +4373,109 @@
           }
         }
       }
+    },
+    "/api/v1/projects/{project_id}/test-case-generation-jobs": {
+      "post": {
+        "summary": "Start Test Case Generation Job",
+        "description": "Queue project test generation and return a durable job identifier.",
+        "operationId": "start_test_case_generation_job_api_v1_projects__project_id__test_case_generation_jobs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestCaseGenerationJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Generation job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Generation Job"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-case-generation-jobs/{job_id}": {
+      "get": {
+        "summary": "Get Test Case Generation Job",
+        "description": "Poll a project-owned job for completion and its generation response.",
+        "operationId": "get_test_case_generation_job_api_v1_projects__project_id__test_case_generation_jobs__job_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Generation job state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Generation Job"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4428,6 +4592,20 @@
           "file"
         ],
         "title": "Body_preview_contract_upload_api_v1_contracts_upload_preview_post"
+      },
+      "CollectionGenerationEligibilityRequest": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "title": "CollectionGenerationEligibilityRequest",
+        "description": "Set generation eligibility for every saved request in one collection."
       },
       "ContractImportRequest": {
         "properties": {
@@ -5219,6 +5397,13 @@
             ],
             "title": "Parsed Curl"
           },
+          "endpoint_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Endpoint Ids"
+          },
           "endpoints": {
             "items": {
               "additionalProperties": true,
@@ -5462,6 +5647,30 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "TestCaseGenerationJobRequest": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "Single",
+              "General",
+              "Flow"
+            ],
+            "title": "Mode"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": true,
+            "title": "Payload"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "payload"
+        ],
+        "title": "TestCaseGenerationJobRequest"
       }
     }
   }

@@ -172,6 +172,7 @@ export interface Project {
   created_at?: string;
   updated_at?: string;
   collections?: Collection[];
+  general_case_collections?: Array<{ id: string; name: string; created_at?: string }>;
   endpoints?: SavedRequest[];
   test_cases?: TestCase[];
   test_runs?: TestRun[];
@@ -412,6 +413,8 @@ export interface HubDraftPage {
   current_content?: string;
   draft: string;
   section_diffs?: SectionDiff[];
+  prior_content_retained?: boolean;
+  prior_content_truncated_in_prompt?: boolean;
   provider_metadata?: Record<string, unknown>;
   [key: string]: unknown;
 }
