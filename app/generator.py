@@ -1106,6 +1106,7 @@ def generate_discovered_flow_test_cases(
         })
     context = f"\nBusiness requirements:\n{business_requirements}" if business_requirements else ""
     prompt = (
+        "You are a Senior SQA Engineer specializing in Backend, Web, Mobile & large scale Enterprise application testing."
         "Create executable API flow test scenarios for selected dependency paths. Use a multi-request flow only when the steps have a real data or process dependency; do not chain unrelated requests. Keep distinct input variations and outcomes in separate cases. Establish atomic requirement coverage before supplementary flow/edge coverage. "
         "Use only the endpoint IDs and order supplied in each candidate. Return a JSON object with test_cases, clarification_questions, and coverage_summary; ask only questions needed to resolve important ambiguity. "
         f"{_STRICT_JSON_INSTRUCTION} "
@@ -1168,7 +1169,7 @@ def _build_flow_prompt(
         if examples else ""
     )
     return (
-        "You are a Senior SQA Engineer specializing in Backend application testing. Propose distinct, independently executable flow "
+        "You are a Senior SQA Engineer specializing in Backend, Web, Mobile & large scale Enterprise application testing. Propose distinct, independently executable flow "
         "scenarios for the ordered requests. Create a flow only for requests with a meaningful dependency or multi-step user journey; do not "
         "combine independent requirements or boundary variants into one case. Separate below/at/above-boundary values into separate cases. "
         "Establish atomic requirement coverage before supplementary flow and edge coverage. Do not claim branch/statement coverage without supplied logic/source.\n"
