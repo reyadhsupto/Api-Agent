@@ -138,7 +138,7 @@ Use `make docker-up` for subsequent starts with the built images; it skips image
 
 To permanently erase this Compose project's PostgreSQL data and start with the current schema, run `make docker-db-reset` in an interactive terminal and type `RESET` when prompted. This removes all saved projects and their requests, cases, run history, chat, Knowledge Hub pages, and generation activity. It rebuilds and starts the stack; backend initialization creates the tables and built-in Default Project with its project-wide page. It does not target a local process configured with `DATABASE_URL` or an external PostgreSQL volume. See the [full context and database guide](docs/persistent_context.md) for how context is stored and used.
 
-If a host port is already in use, set `POSTGRES_PORT` or `BACKEND_PORT` in `.env`. For local app processes, keep the port in `DATABASE_URL` aligned with `POSTGRES_PORT`.
+If a host port is already in use, set `POSTGRES_PORT` or `BACKEND_PORT` in `.env`. For local app processes, keep the port in `DATABASE_URL` aligned with `POSTGRES_PORT`. Docker uses the local Compose database by default. To point the Docker backend at Neon instead, set `DATABASE_URL_DOCKER` in `.env` to Neon's full connection string (prefer the pooled hostname ending in `-pooler` and include `sslmode=require`), then recreate the backend with `docker compose up -d --force-recreate backend`. The host-run backend continues using `DATABASE_URL`; never put the Neon URL in frontend environment variables.
 
 ## How to use the workspace
 

@@ -1,0 +1,190 @@
+// Same-origin API client. Next.js Route Handlers forward calls with the
+// server-held HttpOnly JWT session, so browser code never handles bearer tokens.
+
+/** Timeout for ordinary metadata calls. */
+export const REQUEST_TIMEOUT_MS = 60000;
+/** Timeout for routes that may wait on a language-model provider. */
+export const LLM_TIMEOUT_MS = 1200000;
+
+/** HTTP failure carrying the decoded FastAPI detail. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+
+  /**
+   * @param status - HTTP status, or 0 for transport and timeout failures.
+   * @param message - Readable message safe to render.
+   * @param detail - Raw FastAPI detail payload, when one was returned.
+   */
+  constructor(status: number, message: string, detail: unknown = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+/**
+ * Read one property from an unknown value without a cast.
+ *
+ * @param value - Value to inspect.
+ * @param field - Property name.
+ * @returns The property value, or undefined.
+ */
+function readField(value: unknown, field: string): unknown {
+  if (value && typeof value === 'object') {
+    return (value as Record<string, unknown>)[field];
+  }
+  return undefined;
+}
+
+/**
+ * Turn a FastAPI error detail into one readable sentence.
+ *
+ * @param detail - String, validation-error array, or arbitrary object.
+ * @returns Message for the UI, or null when the detail is not usable.
+ */
+export function messageFromDetail(detail: unknown): string | null {
+  if (typeof detail === 'string') {
+    return detail.trim() || null;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail.map((item) => {
+      const location = readField(item, 'loc');
+      const text = readField(item, 'msg');
+      const path = Array.isArray(location) ? location.join('.') : '';
+      if (path && text) return path + ': ' + text;
+      return String(text ?? path ?? '');
+    }).filter(Boolean);
+    if (parts.length) return parts.join('; ');
+  }
+  return null;
+}
+
+/** Options accepted by every request helper. */
+export interface RequestOptions {
+  method?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/**
+ * Send one request and decode its response.
+ *
+ * @param endpoint - Backend path, for example /api/v1/projects.
+ * @param options - Method, body, headers, abort signal, and timeout.
+ * @returns Decoded JSON, or null for an empty body.
+ * @throws ApiError For timeouts, network faults, and non-2xx responses.
+ */
+export async function apiRequest<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
+  const {
+    method = 'GET',
+    body,
+    headers = {},
+    signal,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  } = options;
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => {
+    controller.abort(new DOMException('The request timed out.', 'TimeoutError'));
+  }, timeoutMs);
+
+  const forwardAbort = () => controller.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) forwardAbort();
+    else signal.addEventListener('abort', forwardAbort, { once: true });
+  }
+
+  const requestHeaders: Record<string, string> = { ...headers };
+  const init: RequestInit = {
+    method,
+    headers: requestHeaders,
+    signal: controller.signal,
+    cache: 'no-store',
+  };
+
+  if (body !== undefined) {
+    if (body instanceof FormData) {
+      init.body = body;
+    } else {
+      requestHeaders['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+  }
+
+  try {
+    const response = await fetch(endpoint, init);
+    const text = await response.text();
+    let payload: unknown = null;
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = text;
+      }
+    }
+
+    if (!response.ok) {
+      const detail = readField(payload, 'detail');
+      const message = messageFromDetail(detail)
+        || messageFromDetail(payload)
+        || 'Request failed (' + response.status + ')';
+      throw new ApiError(response.status, message, detail ?? payload);
+    }
+
+    return payload as T;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (error instanceof DOMException) {
+      throw new ApiError(
+        0,
+        'The request did not finish within ' + Math.round(timeoutMs / 1000) + 's.',
+        error,
+      );
+    }
+    throw new ApiError(0, error instanceof Error ? error.message : 'Network request failed.', error);
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener('abort', forwardAbort);
+  }
+}
+
+/**
+ * Fetch a file response and keep the server-provided name.
+ *
+ * @param endpoint - Path that streams a file, such as the CSV export.
+ * @param fallbackName - Filename used when Content-Disposition is missing.
+ * @returns The blob and the filename to give the download anchor.
+ */
+export async function apiDownload(
+  endpoint: string,
+  fallbackName: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch(endpoint, { cache: 'no-store' });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new ApiError(response.status, text || 'Download failed (' + response.status + ')', text);
+  }
+  const disposition = response.headers.get('content-disposition') || '';
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return { blob: await response.blob(), filename: match ? match[1] : fallbackName };
+}
+
+/** Convenience wrappers around apiRequest. */
+export const api = {
+  get: <T>(endpoint: string, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>
+    apiRequest<T>(endpoint, { ...options, method: 'GET' }),
+
+  post: <T>(endpoint: string, body: unknown, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>
+    apiRequest<T>(endpoint, { ...options, method: 'POST', body }),
+
+  put: <T>(endpoint: string, body: unknown, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>
+    apiRequest<T>(endpoint, { ...options, method: 'PUT', body }),
+
+  delete: <T>(endpoint: string, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>
+    apiRequest<T>(endpoint, { ...options, method: 'DELETE' }),
+};
+
