@@ -15,6 +15,9 @@ import { showToast } from '@/components/ui/toast';
 import { useProject } from '@/context/ProjectContext';
 import { ApiError, LLM_TIMEOUT_MS, api, apiDownload } from '@/lib/api';
 import { buildCurlCommand } from '@/lib/curl';
+import {
+  evaluateClientAssertions, resolveProjectVariables, sendBrowserRequest,
+} from '@/lib/http-client';
 import { formatBytes, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
 import type {
   ApiRequest, Assertions, Collection, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
@@ -594,6 +597,7 @@ export default function ApiWorkspacePage() {
   const [saveRespName, setSaveRespName] = useState('');
   const [promptSaveFirstOpen, setPromptSaveFirstOpen] = useState(false);
   const [savedResponses, setSavedResponses] = useState<EndpointResponse[]>([]);
+  const [sendMode, setSendMode] = useState<'direct' | 'proxy'>('direct');
 
   useEffect(() => {
     if (!project?.id || !active?.savedId) {
@@ -681,16 +685,28 @@ export default function ApiWorkspacePage() {
     });
   };
 
-  /** Send the active draft through the backend proxy. */
+  /** Send the active draft directly via browser fetch(), falling back to backend proxy on CORS blocks. */
   const send = async () => {
     if (!active) return;
     update({ busy: true });
+    const reqPayload = buildRequest(active, project?.id);
     try {
-      const result = await api.post<HttpResult>(
-        '/api/v1/http/send',
-        buildRequest(active, project?.id),
-        { timeoutMs: LLM_TIMEOUT_MS },
-      );
+      let result: HttpResult;
+      if (sendMode === 'direct') {
+        try {
+          const vars = resolveProjectVariables(project, active.collectionId);
+          result = await sendBrowserRequest(reqPayload, vars);
+        } catch (err) {
+          if (err instanceof TypeError) {
+            result = await api.post<HttpResult>('/api/v1/http/send', reqPayload, { timeoutMs: LLM_TIMEOUT_MS });
+            showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success');
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        result = await api.post<HttpResult>('/api/v1/http/send', reqPayload, { timeoutMs: LLM_TIMEOUT_MS });
+      }
       update({ response: result, busy: false });
       setFlash({ tone: result.status < 400 ? 'ok' : 'bad', text: 'Response ' + String(result.status) + ' in ' + formatLatency(result.elapsed_ms) });
     } catch (reason) {
@@ -708,12 +724,33 @@ export default function ApiWorkspacePage() {
       return;
     }
     update({ busy: true });
+    const reqPayload = buildRequest(active, project?.id);
     try {
-      const result = await api.post<HttpResult>(
-        '/api/v1/http/execute-assertions',
-        { request: buildRequest(active, project?.id), assertions: checks },
-        { timeoutMs: LLM_TIMEOUT_MS },
-      );
+      let result: HttpResult;
+      if (sendMode === 'direct') {
+        try {
+          const vars = resolveProjectVariables(project, active.collectionId);
+          const rawResult = await sendBrowserRequest(reqPayload, vars);
+          result = evaluateClientAssertions(rawResult, checks);
+        } catch (err) {
+          if (err instanceof TypeError) {
+            result = await api.post<HttpResult>(
+              '/api/v1/http/execute-assertions',
+              { request: reqPayload, assertions: checks },
+              { timeoutMs: LLM_TIMEOUT_MS },
+            );
+            showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success');
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        result = await api.post<HttpResult>(
+          '/api/v1/http/execute-assertions',
+          { request: reqPayload, assertions: checks },
+          { timeoutMs: LLM_TIMEOUT_MS },
+        );
+      }
       update({ response: result, busy: false });
       const passed = result.assertion_results?.filter((item) => item.passed).length ?? 0;
       setFlash({ tone: result.assertions_passed ? 'ok' : 'bad', text: String(passed) + ' of ' + String(checks.length) + ' checks passed.' });
@@ -1657,6 +1694,16 @@ export default function ApiWorkspacePage() {
                     >
                       Copy as cURL
                     </Button>
+                    <Select
+                      value={sendMode}
+                      aria-label="Send mode"
+                      title="Direct uses browser fetch() with zero backend hop (falls back to proxy on CORS errors)."
+                      className="h-7 w-28 text-[11px]"
+                      onChange={(event) => setSendMode(event.target.value as 'direct' | 'proxy')}
+                    >
+                      <option value="direct">Direct (Browser)</option>
+                      <option value="proxy">Backend Proxy</option>
+                    </Select>
                     <span className="ml-auto text-[10.5px] font-semibold text-text-mute">
                       {active.busy ? 'Working' : active.dirty ? 'Unsaved changes' : 'Saved'}
                     </span>
