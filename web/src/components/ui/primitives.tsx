@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import Icon, { type IconName } from './Icon';
+import { showToast } from './toast';
 
 /** Join class names, dropping falsy entries. */
 export function cx(...parts: Array<string | false | null | undefined>): string {
@@ -204,15 +205,18 @@ export function Badge({
   tone = 'neutral',
   dot = true,
   className,
+  title,
   children,
 }: {
   tone?: BadgeTone;
   dot?: boolean;
   className?: string;
+  title?: string;
   children: React.ReactNode;
 }) {
   return (
     <span
+      title={title}
       className={cx(
         'inline-flex items-center gap-1.5 rounded-pill border border-chip-line bg-chip-fill px-2 py-0.5',
         'text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text',
@@ -332,10 +336,25 @@ const NOTICE_TONE = {
 export function Notice({
   tone = 'info',
   children,
+  inline = false,
 }: {
   tone?: keyof typeof NOTICE_TONE;
   children: React.ReactNode;
+  /** Keep status content in place instead of converting it to a global toast. */
+  inline?: boolean;
 }) {
+  const message = React.Children.toArray(children)
+    .map((child) => typeof child === 'string' || typeof child === 'number' ? String(child) : '')
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+  const transient = !inline && (tone === 'ok' || tone === 'bad');
+
+  useEffect(() => {
+    if (transient && message) showToast(message, tone === 'ok' ? 'success' : 'error');
+  }, [message, tone, transient]);
+
+  if (transient) return null;
   return <div className={cx('rounded-md border px-3 py-2 text-[12px]', NOTICE_TONE[tone])}>{children}</div>;
 }
 

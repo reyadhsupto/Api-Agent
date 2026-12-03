@@ -235,6 +235,12 @@ export default function TestCaseCard({
         {isGeneral ? <Badge tone="warn">general</Badge> : null}
         {flag ? <Badge tone="warn">flaky</Badge> : null}
         {saveState === 'dirty' ? <Badge tone="neutral">unsaved</Badge> : null}
+        {(testCase.technique_tags || []).map((tag) => (
+          <Badge key={`tech-${tag}`} tone="accent" dot={false}>{tag}</Badge>
+        ))}
+        {(testCase.requirement_refs || []).map((reqRef) => (
+          <Badge key={`req-${reqRef}`} tone="neutral" dot={false}>{reqRef}</Badge>
+        ))}
         <span className="ml-auto flex items-center gap-1.5">
           {visibleLatestStatus ? (
             <span className="sr-only">Latest execution: {visibleLatestStatus}</span>

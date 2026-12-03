@@ -32,6 +32,11 @@ export interface Body_preview_contract_upload_api_v1_contracts_upload_preview_po
   base_url?: string;
 }
 
+/** Set generation eligibility for every saved request in one collection. */
+export interface CollectionGenerationEligibilityRequest {
+  enabled: boolean;
+}
+
 /** Reviewed requests and destination collection for an atomic import. Attributes: collection_id: Project collection receiving the requests. endpoints: Reviewed endpoint records selected for persistence. */
 export interface ContractImportRequest {
   collection_id: string;
@@ -204,6 +209,7 @@ export interface ProjectKnowledgeSubmissionRequest {
 
 export interface TestCaseGenerateRequest {
   parsed_curl?: Record<string, unknown> | null;
+  endpoint_ids?: string[];
   endpoints?: Record<string, unknown>[];
   business_requirements?: string | null;
   project_id?: string | null;
@@ -216,6 +222,12 @@ export interface TestCaseGenerateRequest {
   project_chat_brief?: string | null;
   project_brief_scope_ids?: string[];
   knowledge_coverage?: "changed" | "full";
+}
+
+/** Project-scoped background generation request. */
+export interface TestCaseGenerationJobRequest {
+  mode: "Single" | "General" | "Flow";
+  payload: Record<string, unknown>;
 }
 
 /** Inputs for generating a complete new release revision from saved cases. */

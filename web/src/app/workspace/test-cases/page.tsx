@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
+import Icon from '@/components/ui/Icon';
 import TestCaseCard from '@/components/test-cases/TestCaseCard';
 import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
 import RevisionDialog from '@/components/test-cases/RevisionDialog';
@@ -95,6 +96,15 @@ export default function TestCasesPage() {
   const eligibleEndpoints = endpoints.filter((item) => item.include_for_generation ?? item.include ?? false);
   const eligibleEndpointIds = eligibleEndpoints.map((item) => item.id);
   const collections = project?.collections || [];
+  const generalCollections = (() => {
+    const byId = new Map<string, { id: string; name: string }>();
+    (project?.general_case_collections || []).forEach((item) => byId.set(item.id, item));
+    (savedCases || []).filter((item) => item.case_kind === 'general').forEach((item) => {
+      const id = item.case_collection_id || '__general_scenarios__';
+      byId.set(id, { id, name: item.case_collection_name || 'General scenarios' });
+    });
+    return [...byId.values()].sort((left, right) => left.name.localeCompare(right.name));
+  })();
   const revisions = project?.test_case_revisions || [];
   const order = project?.generation_order_ids || [];
   const runs = project?.test_runs || [];
@@ -143,9 +153,14 @@ export default function TestCasesPage() {
    *
    * @param created - Cases produced by the revision.
    */
-  const afterRevision = useCallback(async (created: TestCase[]): Promise<void> => {
+  const afterRevision = useCallback(async (response: GenerationResponse): Promise<void> => {
     await refreshProject();
+    const created = response.test_cases || [];
     setGenerated((prev) => [...prev, ...created.filter((item) => !prev.some((row) => row.id === item.id))]);
+    setQuestions(response.clarification_questions || []);
+    setSummary(response.coverage_summary || null);
+    setActivityId(response.activity?.id || null);
+    setAnswers({});
     setRevisionFilter('all');
     setFlash('Created a release revision with ' + String(created.length) + ' case(s).');
   }, [refreshProject]);
@@ -194,8 +209,12 @@ export default function TestCasesPage() {
     if (revisionFilter === 'latest' && item.superseded_by_activity_id) return false;
     if (revisionFilter !== 'latest' && revisionFilter !== 'all'
       && item.revision_id !== revisionFilter) return false;
-    if (collectionFilter !== 'All'
-      && (item.case_collection_id || '__general__') !== collectionFilter) return false;
+    if (collectionFilter.startsWith('general:')) {
+      if (item.case_kind !== 'general' || (item.case_collection_id || '__general_scenarios__') !== collectionFilter.slice(8)) return false;
+    } else if (collectionFilter === '__general__') {
+      if (item.case_kind !== 'general') return false;
+    } else if (collectionFilter !== 'All'
+      && (item.case_collection_id || '') !== collectionFilter) return false;
     if (statusFilter !== 'All' && (statuses[item.id] || 'not_run') !== statusFilter) return false;
     return true;
   });
@@ -288,27 +307,19 @@ export default function TestCasesPage() {
     setNote('Generating with the configured providers.');
     setFlash(null);
     try {
-      // The backend authors cases for one request per call, so single mode loops
-      // over the selection instead of silently generating for the first request.
-      const batches = mode === 'Single'
-        ? selectedEndpoints.map((endpoint) => [endpoint])
-        : [selectedEndpoints];
-      let count = 0;
-      for (const batch of batches) {
-        const response = await generateCases({
-          mode,
-          endpoints: batch,
-          exampleIds,
-          requirements,
-          projectId,
-          threadId: threadId || null,
-          briefScopeIds: briefIds,
-          coverage,
-          generalCollectionId: mode === 'General' ? '__general_scenarios__' : null,
-          generalCollectionName: mode === 'General' ? generalName : null,
-        });
-        count += mergeResponse(response);
-      }
+      const response = await generateCases({
+        mode,
+        endpoints: selectedEndpoints,
+        exampleIds,
+        requirements,
+        projectId,
+        threadId: threadId || null,
+        briefScopeIds: briefIds,
+        coverage,
+        generalCollectionId: null,
+        generalCollectionName: mode === 'General' ? generalName : null,
+      });
+      const count = mergeResponse(response);
       setPhase(count ? 'done' : 'error');
       setNote(count
         ? 'Generated ' + String(count) + ' case(s).'
@@ -739,74 +750,104 @@ export default function TestCasesPage() {
 
           {summary ? (
             <Card className="p-3">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[12.5px] font-bold text-text">Coverage</h2>
-                <Badge tone="neutral">
-                  {String((summary.requirements || []).length)} requirement(s)
-                </Badge>
-              </div>
-              <div className="mt-2 flex flex-col gap-1">
-                {(summary.requirements || []).map((item, index) => (
-                  <div key={String(index)} className="flex items-start gap-1.5 text-[11px]">
-                    <Badge tone={item.covered ? 'ok' : 'warn'}>
-                      {item.covered ? 'covered' : 'gap'}
-                    </Badge>
-                    <span className="min-w-0 text-text-dim">
-                      {item.requirement || item.requirement_id || 'Requirement'}
-                    </span>
-                  </div>
-                ))}
-                {(summary.unsupported_claims || []).map((claim, index) => (
-                  <p key={String(index)} className="aa-wrap-anywhere text-[10.5px] text-warn">
-                    Unsupported claim: {claim}
-                  </p>
-                ))}
-                {summary.note ? (
-                  <p className="aa-wrap-anywhere text-[10.5px] text-text-mute">{summary.note}</p>
-                ) : null}
-              </div>
+              <details open>
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
+                  <span className="flex items-center gap-1.5 text-[12.5px] font-bold text-text">
+                    <Icon name="chevronDown" size={13} />
+                    Requirement coverage
+                  </span>
+                  <Badge tone="neutral">
+                    {String((summary.requirements || []).length)} requirement(s)
+                  </Badge>
+                </summary>
+                <div className="mt-2.5 flex flex-col gap-1.5">
+                  {(summary.requirements || []).map((item, index) => {
+                    const statusRaw = String(item.status || (item.covered ? 'covered' : 'gap')).toLowerCase();
+                    const isCovered = item.covered === true || statusRaw === 'covered';
+                    const tone = isCovered ? 'ok' : statusRaw === 'partial' ? 'info' : 'warn';
+                    const refLabel = item.ref || item.requirement_id;
+                    const reqText = item.statement || item.requirement || item.description || refLabel || 'Requirement';
+                    return (
+                      <div key={String(index)} className="rounded-md border border-line-soft bg-panel-alt px-2.5 py-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone={tone}>{statusRaw}</Badge>
+                          {refLabel ? (
+                            <span className="font-mono text-[10px] font-semibold text-text-mute">{refLabel}</span>
+                          ) : null}
+                          <span className="min-w-0 font-medium text-text">{reqText}</span>
+                        </div>
+                        {item.note ? (
+                          <p className="mt-1 aa-wrap-anywhere text-[10.5px] text-text-dim">
+                            <span className="font-semibold text-text-mute">{isCovered ? 'Evidence: ' : 'Gap: '}</span>
+                            {item.note}
+                          </p>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                  {([...(summary.unsupported_coverage || []), ...(summary.unsupported_claims || [])]).map((claim, index) => (
+                    <p key={String(index)} className="aa-wrap-anywhere text-[10.5px] text-warn">
+                      Unsupported coverage claim: {claim}
+                    </p>
+                  ))}
+                  {summary.note ? (
+                    <p className="aa-wrap-anywhere text-[10.5px] text-text-mute">{summary.note}</p>
+                  ) : null}
+                </div>
+              </details>
             </Card>
           ) : null}
 
           {questions.length > 0 ? (
             <Card className="p-3">
-              <h2 className="text-[12.5px] font-bold text-text">Clarifications</h2>
-              <p className="mt-1 text-[10.5px] text-text-mute">
-                Answer what you know, then refine the suite with the same providers.
-              </p>
-              <div className="mt-2 flex flex-col gap-2">
-                {questions.map((item, index) => {
-                  const key = item.id || 'question_' + String(index);
-                  return (
-                    <div key={key} className="flex flex-col gap-1">
-                      <span className="text-[11.5px] text-text">
-                        {item.question || item.text || 'Question'}
-                      </span>
-                      {item.why ? (
-                        <span className="text-[10px] text-text-mute">{item.why}</span>
-                      ) : null}
-                      <Input
-                        value={answers[key] || ''}
-                        aria-label={'Answer to ' + key}
-                        placeholder="Your answer"
-                        className="h-8"
-                        onChange={(event) => setAnswers({ ...answers, [key]: event.target.value })}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-              <Button
-                small
-                tone="primary"
-                icon="send"
-                loading={phase === 'running'}
-                className="mt-2 self-start"
-                disabled={phase === 'running'}
-                onClick={() => void submitAnswers()}
-              >
-                {phase === 'running' ? 'Refining…' : 'Refine suite'}
-              </Button>
+              <details open>
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
+                  <span className="flex items-center gap-1.5 text-[12.5px] font-bold text-text">
+                    <Icon name="chevronDown" size={13} />
+                    Clarifications
+                  </span>
+                  <Badge tone="warn">{questions.length} question(s)</Badge>
+                </summary>
+                <p className="mt-1.5 text-[10.5px] text-text-mute">
+                  Answer what you know, then refine the suite with the same providers.
+                </p>
+                <div className="mt-2 flex flex-col gap-2">
+                  {questions.map((item, index) => {
+                    const isText = typeof item === 'string';
+                    const key = (!isText && item.id) ? item.id : 'question_' + String(index);
+                    const questionText = isText ? item : (item.question || item.text || 'Question');
+                    const whyText = isText ? undefined : item.why;
+                    return (
+                      <div key={key} className="flex flex-col gap-1">
+                        <span className="text-[11.5px] font-medium text-text">
+                          {questionText}
+                        </span>
+                        {whyText ? (
+                          <span className="text-[10px] text-text-mute">{whyText}</span>
+                        ) : null}
+                        <Input
+                          value={answers[key] || ''}
+                          aria-label={'Answer to ' + key}
+                          placeholder="Your answer"
+                          className="h-8"
+                          onChange={(event) => setAnswers({ ...answers, [key]: event.target.value })}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+                <Button
+                  small
+                  tone="primary"
+                  icon="send"
+                  loading={phase === 'running'}
+                  className="mt-2 self-start"
+                  disabled={phase === 'running'}
+                  onClick={() => void submitAnswers()}
+                >
+                  {phase === 'running' ? 'Refining…' : 'Refine suite'}
+                </Button>
+              </details>
             </Card>
           ) : null}
 
@@ -885,7 +926,11 @@ export default function TestCasesPage() {
                 onChange={(event) => setCollectionFilter(event.target.value)}
               >
                 <option value="All">All collections</option>
-                <option value="__general__">General scenarios</option>
+                {generalCollections.map((collection) => (
+                  <option key={'general:' + collection.id} value={'general:' + collection.id}>
+                    {'General · ' + collection.name}
+                  </option>
+                ))}
                 {collections.map((collection) => (
                   <option key={collection.id} value={collection.id}>{collection.name}</option>
                 ))}

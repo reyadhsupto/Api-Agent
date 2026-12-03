@@ -1,4 +1,4 @@
-"""Small single-account JWT and rotating refresh-token helpers."""
+"""JWT, password-hashing, and rotating refresh-token helpers for RBAC auth."""
 
 import base64
 import hashlib
@@ -22,7 +22,7 @@ def _decode(value: str) -> bytes:
 
 
 def configured_credentials() -> tuple[str, str, bytes]:
-    """Read the single-account credentials and signing secret or fail closed."""
+    """Read the bootstrap super-admin credentials and signing secret or fail closed."""
     username = os.getenv("AUTH_USERNAME", "").strip()
     password = os.getenv("AUTH_PASSWORD", "")
     secret = os.getenv("AUTH_JWT_SECRET", "")
@@ -33,29 +33,61 @@ def configured_credentials() -> tuple[str, str, bytes]:
     return username, password, secret.encode("utf-8")
 
 
+def hash_password(password: str) -> str:
+    """Hash a password using scrypt with a random 16-byte salt."""
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
+    return f"scrypt${_encode(salt)}${_encode(derived)}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored scrypt hash in constant time."""
+    try:
+        scheme, salt_b64, hash_b64 = stored_hash.split("$")
+        if scheme != "scrypt":
+            return False
+        salt = _decode(salt_b64)
+        expected = _decode(hash_b64)
+        derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
+        return hmac.compare_digest(derived, expected)
+    except (ValueError, TypeError):
+        return False
+
+
 def verify_credentials(username: str, password: str) -> bool:
-    """Compare submitted credentials to the locally configured account."""
+    """Compare submitted credentials to the locally configured bootstrap account."""
     expected_user, expected_password, _ = configured_credentials()
     return hmac.compare_digest(username.encode(), expected_user.encode()) and hmac.compare_digest(
         password.encode(), expected_password.encode()
     )
 
 
-def create_access_token(username: str) -> tuple[str, int]:
-    """Create a signed HS256 JWT and return its expiration timestamp."""
+def create_access_token(
+    username: str,
+    user_id: str = "",
+    role: str = "super_admin",
+) -> tuple[str, int]:
+    """Create a signed HS256 JWT with user identity and role claims."""
     _, _, secret = configured_credentials()
     now = int(time.time())
     header = _encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
-    payload = _encode(json.dumps({"sub": username, "iat": now, "exp": now + ACCESS_TTL_SECONDS}, separators=(",", ":")).encode())
+    payload_obj = {
+        "sub": username,
+        "uid": user_id,
+        "role": role,
+        "iat": now,
+        "exp": now + ACCESS_TTL_SECONDS,
+    }
+    payload = _encode(json.dumps(payload_obj, separators=(",", ":")).encode())
     signing_input = f"{header}.{payload}".encode()
     signature = _encode(hmac.new(secret, signing_input, hashlib.sha256).digest())
     return f"{header}.{payload}.{signature}", now + ACCESS_TTL_SECONDS
 
 
-def validate_access_token(token: str) -> str | None:
-    """Verify signature and expiry, returning the account name when valid."""
+def validate_access_token_claims(token: str) -> dict | None:
+    """Verify signature and expiry, returning decoded claims dict when valid."""
     try:
-        expected_username, _, secret = configured_credentials()
+        _, _, secret = configured_credentials()
         header, payload, signature = token.split(".")
         header_data = json.loads(_decode(header))
         if not isinstance(header_data, dict) or header_data.get("alg") != "HS256":
@@ -67,15 +99,26 @@ def validate_access_token(token: str) -> str | None:
         if not isinstance(decoded, dict):
             return None
         now = int(time.time())
+        sub = str(decoded.get("sub") or "").strip()
         if (
             int(decoded.get("exp", 0)) <= now
             or int(decoded.get("iat", now + 1)) > now
-            or not hmac.compare_digest(str(decoded.get("sub") or ""), expected_username)
+            or not sub
         ):
             return None
-        return str(decoded.get("sub") or "") or None
+        return {
+            "username": sub,
+            "user_id": str(decoded.get("uid") or ""),
+            "role": str(decoded.get("role") or ""),
+        }
     except (RuntimeError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
         return None
+
+
+def validate_access_token(token: str) -> str | None:
+    """Verify signature and expiry, returning the account name when valid."""
+    claims = validate_access_token_claims(token)
+    return claims["username"] if claims else None
 
 
 def new_refresh_token() -> str:

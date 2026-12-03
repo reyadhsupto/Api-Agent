@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 
 import { ProjectProvider } from '@/context/ProjectContext';
 import { THEME_BOOT_SCRIPT, ThemeProvider } from '@/lib/theme';
+import ToastViewport from '@/components/ui/ToastViewport';
 
 import './globals.css';
 
@@ -26,7 +27,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body className="min-h-screen bg-canvas text-text antialiased">
         <ThemeProvider>
-          <ProjectProvider>{children}</ProjectProvider>
+          <ProjectProvider>
+            {children}
+            <ToastViewport />
+          </ProjectProvider>
         </ThemeProvider>
       </body>
     </html>

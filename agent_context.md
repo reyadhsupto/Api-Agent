@@ -20,17 +20,22 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 ### API Workspace
 
-- The workspace has temporary request tabs, cURL parsing, request editing, response inspection, saved collections, and repeatable assertions.
-- Collections and requests are searchable, collections collapse independently, and request/collection generation eligibility is persisted.
-- Import supports OpenAPI/Swagger, Postman, Markdown, TXT, PDF, DOCX, and public documentation URLs. Relative URLs require a base URL during review. New imports start excluded from generation.
+- The workspace has temporary request tabs (reorderable horizontally via drag-and-drop), an **Add requests** empty state when no tab is open, cURL parsing, **Copy as cURL** (playground & endpoint menu), request editing, saved collections with nested folders (`project > collection > folder > endpoints`) and drag-and-drop moves, collection & active environment `{{variable}}` interpolation, saved endpoint responses, JSON/XML collapsible breakpoint inspection (**Pretty**) plus beautified **Raw** output, and repeatable assertions.
+- Collections and requests are searchable and collections collapse independently. Request and collection generation eligibility is stored in browser `localStorage` per project, so checkbox changes are immediate and do not call the backend.
+- When generation starts, the frontend sends selected saved endpoint IDs. The backend validates project ownership and loads the latest saved endpoint definitions in selection order. Existing database eligibility seeds a browser's initial selection; newly discovered endpoints follow their saved eligibility default.
+- Import supports OpenAPI/Swagger, Postman, Markdown, TXT, PDF, DOCX, and public documentation URLs. Relative URLs require a base URL during review. New imports start excluded from generation, and collection imports are logged in Generation Activity.
 - **Discover dependencies** analyzes saved imported contract groups, shows response-to-request evidence and candidate paths, and can generate flows from selected paths.
 
 ### Test Cases
 
 - Single cases are independent by default. Distinct boundary values and expected outcomes remain separate cases. Flow cases are reserved for real request dependencies or user journeys.
 - Generation supports Single, Flow, General, contract-discovered Flow, and release revisions. General cases contain manual steps and no HTTP request/assertion/mapping payload; they are grouped into named General collections.
-- Newly generated cases and flows receive UUIDs; existing/manual IDs remain stable.
+- Newly generated cases and flows receive UUIDs and abbreviated project case numbers (e.g., `HD_TC_001` for Hybrid Dispatch); existing/manual IDs remain stable.
+- Run-specific business requirements are deduplicated into the `business_requirements` table and referenced by `business_requirement_id` on test cases.
+- Workspace generation, release revisions, and clarification follow-ups (`Revision`, `FollowUp`) are submitted as persisted project jobs (`test_case_generation_jobs`), then the UI polls short status requests until the saved result is ready. Single mode sends the entire selected endpoint batch in one generation action. General cases are grouped by their named General collection, and the existing Collections filter exposes each group.
+- Clarification questions and requirement coverage (with gap details) are displayed in collapsible sections after generation and revision, and test case cards display `technique_tags` and `requirement_refs` badges.
 - Clarification follow-ups create linked generation activities. Successful non-revision follow-ups supersede the previous active cases while retaining their records and execution history. Revision outputs remain separate revisions.
+- Generation traces capture the prompt before provider calls and retain raw model output or provider error bodies plus provider-attempt details on failure. Failed actions are saved to Generation Activity and logged with project/activity IDs and status.
 - Release revisions use current saved endpoints and cases, retain prior requirement context, accept new requirement changes, and let users mark selected cases **Keep unchanged**.
 - Execution stores the exact case/flow snapshot. Flaky status uses the latest ten outcomes and requires at least three with both passes and non-passes. General outcomes are recorded manually; a failed mark can include an optional failure reason.
 - CSV export contains one row per case and serializes flow/manual steps in ordered JSON cells.
@@ -39,7 +44,7 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - Project Chat stores multiple project-scoped threads. Chat turns save messages and do not trigger extraction automatically.
 - Knowledge Hub pages have project, feature, or microservice scope and immutable versions. Features may link multiple shared microservice pages.
-- Users explicitly prepare a Hub update from a conversation, review and edit each page draft, inspect diffs, and save selected versions together. Restoring a version creates a new version.
+- Users explicitly prepare a Hub update from a conversation. Every version is a consolidated page: the drafting prompt requires carrying forward settled details, and the backend retains the complete previous page if a model returns an addendum-like or materially incomplete draft. The review UI flags this fallback so users can merge updates and remove superseded details before saving. Restoring a version creates a new version.
 - Generation always includes the project page, and includes selected feature pages plus their linked microservices. Run-specific Business requirements remain distinct and do not modify Hub content.
 - Activity records retain the Hub version snapshots, requirements, prompt, response, provider/model metadata, and source links used by generation.
 
@@ -56,16 +61,20 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 - `make docker-db-reset` removes the local Compose database only after the user types `RESET`.
 - `make check-web`, `make build-web`, `make check-types`, and `make check-tokens` cover the main frontend and generated-contract checks.
 
-## Authentication and providers
+## Authentication, RBAC, and providers
 
-- Authentication is one configured local account using `AUTH_USERNAME`, `AUTH_PASSWORD`, and `AUTH_JWT_SECRET`. Access tokens last 15 minutes; opaque refresh credentials rotate and are stored hashed in PostgreSQL.
+- `AUTH_USERNAME`, `AUTH_PASSWORD`, and `AUTH_JWT_SECRET` bootstrap the initial `super_admin` user in PostgreSQL (`users` table with scrypt-hashed passwords). Super Admins can manage users and assign project-level ACL roles (`owner`, `editor`, `viewer` in `project_members`) from `/workspace/admin` (visible in the sidebar for `super_admin`). All authenticated users have a top-right header **User Avatar** menu (open on hover or click) with **Profile & Permissions** (`/workspace/profile`), **Change Password** (`/workspace/change-password`), and **Sign out**. Access tokens include `uid` and `role` claims and last 15 minutes; opaque refresh credentials rotate and are stored hashed in PostgreSQL.
+- Super Admins can also upload or paste standalone HTML pages into PostgreSQL (`static_html_pages`) with serial ordering, title, sidebar icon, and multi-project ACL association; users see and can open only the tools associated with projects they have access to.
+- PostgreSQL connection pooling is configurable via `DATABASE_POOLING=true/false` (`DATABASE_POOL_MIN_SIZE`, `DATABASE_POOL_MAX_SIZE`). All backend and DB timestamps are stored in UTC ISO-8601 (`Z`) and rendered in local browser time in the UI.
+- Next.js keeps its current access and refresh credentials in HttpOnly cookies. Session checks and logout expire legacy cookies whose names start with Streamlit's cookie prefix; LLM provider API keys remain server-side in environment configuration.
 - Model calls use `LLM_PROVIDER_ORDER`, defaulting to AMD Token Lab, OpenRouter, Groq, Cohere, then Hugging Face. Providers without keys are skipped. API failures advance to the next provider; malformed generated content is returned as an application error without another provider call.
-- AMD uses `AMD_API_KEY` and `AMD_MODEL`; provider/model metadata is retained in chats and activities. LLM-backed browser requests use a 20-minute timeout.
+- AMD uses `AMD_API_KEY` and `AMD_MODEL`; provider/model metadata is retained in chats and activities. Ordinary frontend API requests use a 60-second timeout. Project test generation uses persisted background jobs so model latency does not hold an HTTP request open; the frontend polls for status and retrieves the saved response when complete.
 
 ## UI decisions
 
 - Dark is the first-visit theme; light/dark preference and collapsed sidebar state persist across reloads.
 - Keep project navigation collapsible, collection/request lists compact, and long outputs in independent scroll areas.
 - The sidebar **Project flow** information action explains each workspace page and the usual request-to-generation-to-review workflow; keep it usable in both expanded and collapsed navigation modes.
+- Success and error notices use a shared top-right toast with a three-second lifetime; hovering, focusing, or pressing pauses its timer, and users can dismiss it directly. Knowledge Hub page editing and rendered Markdown preview share one tabbed panel.
 - Keep run-specific inputs distinct from durable project knowledge. Do not save knowledge without explicit review and user action.
 - Use concise tables and drill-down activity detail rather than putting full prompts and responses in list rows.

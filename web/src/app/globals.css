@@ -66,6 +66,26 @@ samp {
   word-break: break-word;
 }
 
+@keyframes aa-toast-in {
+  from { opacity: 0; transform: translateY(-6px) scale(.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes aa-toast-life {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+.aa-toast-progress {
+  animation: aa-toast-life 3s linear forwards;
+}
+
+.aa-toast:hover .aa-toast-progress,
+.aa-toast:focus-within .aa-toast-progress,
+.aa-toast:active .aa-toast-progress {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

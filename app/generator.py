@@ -65,7 +65,6 @@ def generate_test_cases(
     generated_text = _call_llm_with_fallback(prompt, trace)
     if trace is not None:
         trace.update({"prompt": prompt, "llm_response": generated_text})
-    print("llm response:", generated_text)
     cases, questions = _parse_generation_output(generated_text, trace=trace)
     if trace is not None:
         trace["clarification_questions"] = questions
@@ -630,25 +629,43 @@ def _call_provider(provider: str, messages: list[dict], api_key: str, max_tokens
 
 
 def _chat_completion(
-    messages: list[dict], max_tokens: int | None = None,
+    messages: list[dict], max_tokens: int | None = None, trace: dict | None = None,
 ) -> dict:
     """Try configured providers in order and return text plus provider metadata."""
     output_limit = min(max_tokens or _output_token_limit(), _output_token_limit())
     errors = []
+    attempts = []
+    if trace is not None:
+        trace["provider_attempts"] = attempts
     for provider in _configured_provider_order():
         api_key = _provider_api_key(provider)
         if not api_key:
             continue
         try:
-            return _call_provider(provider, messages, api_key, output_limit)
+            result = _call_provider(provider, messages, api_key, output_limit)
+            attempts.append({
+                "provider": provider,
+                "model": result["provider_metadata"].get("model"),
+                "status": "succeeded",
+            })
+            return result
         except Exception as exc:
             response = getattr(exc, "response", None)
             status_code = getattr(response, "status_code", None)
+            raw_response = getattr(response, "text", "") if response is not None else ""
             status = f", HTTP {status_code}" if status_code else ""
             logger.warning(
                 "LLM provider %s failed%s (%s); checking configured fallbacks",
                 provider, status, type(exc).__name__,
             )
+            attempts.append({
+                "provider": provider,
+                "model": _provider_model(provider) or None,
+                "status": "failed",
+                "http_status": status_code,
+                "error": str(exc),
+                "raw_response": raw_response,
+            })
             errors.append(f"{provider}: {exc}")
     if errors:
         raise RuntimeError("All configured LLM providers failed. " + " | ".join(errors))
@@ -668,9 +685,23 @@ def _call_llm_with_fallback(prompt: str, trace: dict | None = None) -> str:
     Raises:
         RuntimeError: If configuration is invalid or all configured providers fail.
     """
-    result = _chat_completion([{"role": "user", "content": prompt}])
+    if trace is not None:
+        trace["prompt"] = prompt
+    try:
+        result = _chat_completion([{"role": "user", "content": prompt}], trace=trace)
+    except Exception as exc:
+        if trace is not None:
+            attempts = trace.get("provider_attempts", [])
+            raw_responses = [
+                f"[{item.get('provider', 'provider')}] {item.get('raw_response')}"
+                for item in attempts
+                if isinstance(item, dict) and item.get("raw_response")
+            ]
+            trace["llm_response"] = "\n\n".join(raw_responses) or str(exc)
+        raise
     if trace is not None:
         trace["provider_metadata"] = result["provider_metadata"]
+        trace["llm_response"] = result["content"]
     return result["content"]
 
 
@@ -754,7 +785,6 @@ def _openrouter_call(prompt: str, api_key: str, url: str) -> str:
     }
     response = requests.post(url, headers=headers, json=payload, timeout=LLM_HTTP_TIMEOUT_SECONDS)
     response.raise_for_status()
-    print(response.json()["choices"][0]["message"]["content"])
     return response.json()["choices"][0]["message"]["content"]
 
 
@@ -1076,6 +1106,7 @@ def generate_discovered_flow_test_cases(
         })
     context = f"\nBusiness requirements:\n{business_requirements}" if business_requirements else ""
     prompt = (
+        "You are a Senior SQA Engineer specializing in Backend, Web, Mobile & large scale Enterprise application testing."
         "Create executable API flow test scenarios for selected dependency paths. Use a multi-request flow only when the steps have a real data or process dependency; do not chain unrelated requests. Keep distinct input variations and outcomes in separate cases. Establish atomic requirement coverage before supplementary flow/edge coverage. "
         "Use only the endpoint IDs and order supplied in each candidate. Return a JSON object with test_cases, clarification_questions, and coverage_summary; ask only questions needed to resolve important ambiguity. "
         f"{_STRICT_JSON_INSTRUCTION} "
@@ -1138,7 +1169,7 @@ def _build_flow_prompt(
         if examples else ""
     )
     return (
-        "You are a Senior SQA Engineer specializing in Backend application testing. Propose distinct, independently executable flow "
+        "You are a Senior SQA Engineer specializing in Backend, Web, Mobile & large scale Enterprise application testing. Propose distinct, independently executable flow "
         "scenarios for the ordered requests. Create a flow only for requests with a meaningful dependency or multi-step user journey; do not "
         "combine independent requirements or boundary variants into one case. Separate below/at/above-boundary values into separate cases. "
         "Establish atomic requirement coverage before supplementary flow and edge coverage. Do not claim branch/statement coverage without supplied logic/source.\n"

@@ -13,6 +13,7 @@ import csv
 import copy
 import difflib
 import io
+import logging
 import os
 import re
 import time
@@ -20,16 +21,18 @@ import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 import requests
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.schemas import (
     AuthLoginRequest,
     AuthRefreshRequest,
+    CollectionGenerationEligibilityRequest,
     CurlParseRequest,
     ApiRequest,
     HttpAssertionExecutionRequest,
@@ -55,15 +58,20 @@ from app.schemas import (
     ProjectKnowledgeSubmissionRequest,
     ProjectKnowledgeReviewRequest,
     ProjectKnowledgeQuestionAnswerRequest,
+    TestCaseGenerationJobRequest,
 )
 from app.auth import (
     ACCESS_TTL_SECONDS,
+    configured_credentials,
     create_access_token,
+    hash_password,
     new_refresh_token,
     refresh_expiry,
     refresh_token_hash,
     validate_access_token,
+    validate_access_token_claims,
     verify_credentials,
+    verify_password,
 )
 from app.parser import parse_curl
 from app.generator import (
@@ -76,10 +84,17 @@ from app.contracts import (
     fetch_public_document,
     parse_contract_document,
 )
-from app.executor import execute_test_case, execute_flow_test_case, evaluate_request_assertions
+from app.executor import (
+    execute_test_case,
+    execute_flow_test_case,
+    evaluate_request_assertions,
+    interpolate_request,
+)
 # Load environment variables from .env file
 load_dotenv()
 from app.storage import Database
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -398,13 +413,16 @@ def _extract_knowledge_submission(project_id: str, submission: dict, model: str 
 
 
 def _generate_or_raise(generator, **kwargs):
-    """Run an LLM generator and expose malformed output as a useful API error."""
+    """Run generation, log failures, and expose them as useful API errors."""
     try:
         return generator(**kwargs)
-    except (ValueError, RuntimeError) as exc:
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Test-case generation failed inside %s", getattr(generator, "__name__", "generator"))
         raise HTTPException(
             status_code=502,
-            detail=f"LLM returned invalid test-case data: {exc}",
+            detail=f"Test-case generation failed: {exc}",
         ) from exc
 
 
@@ -494,29 +512,42 @@ def _record_generation_activity(
     record = getattr(database, "record_generation_activity", None)
     if not callable(record):
         return None
-    return record(project_id, {
-        "mode": mode,
-        "business_requirements": business_requirements or "",
-        "run_business_requirements": business_requirements or "",
-        "effective_generation_context": effective_generation_context or "",
-        "project_brief_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
-        "knowledge_hub_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
-        "endpoints": [{
-            "id": item.get("id"), "name": item.get("name", ""),
-            "method": item.get("method", "GET"), "url": item.get("url", ""),
-        } for item in endpoints],
-        "endpoint_snapshot": endpoint_snapshot,
-        "prompt": trace.get("prompt", ""),
-        "llm_response": trace.get("llm_response", ""),
-        "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
-        "clarification_questions": trace.get("clarification_questions", []),
-        "coverage_summary": coverage_summary,
-        "status": status,
-        "error": error or "",
-        "generated_case_ids": [str(item.get("id")) for item in (test_cases or []) if item.get("id")],
-        "project_chat_context": project_chat_context or {},
-        "knowledge_context": copy.deepcopy(knowledge_context or (project_brief_context or {}).get("knowledge_context") or {}),
-    })
+    try:
+        activity = record(project_id, {
+            "mode": mode,
+            "business_requirements": business_requirements or "",
+            "run_business_requirements": business_requirements or "",
+            "effective_generation_context": effective_generation_context or "",
+            "project_brief_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
+            "knowledge_hub_context": project_brief_context or {"thread_id": None, "briefs": [], "versions": []},
+            "endpoints": [{
+                "id": item.get("id"), "name": item.get("name", ""),
+                "method": item.get("method", "GET"), "url": item.get("url", ""),
+            } for item in endpoints],
+            "endpoint_snapshot": endpoint_snapshot,
+            "prompt": trace.get("prompt", ""),
+            "llm_response": trace.get("llm_response", ""),
+            "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
+            "clarification_questions": trace.get("clarification_questions", []),
+            "coverage_summary": coverage_summary,
+            "status": status,
+            "error": error or "",
+            "generated_case_ids": [str(item.get("id")) for item in (test_cases or []) if item.get("id")],
+            "project_chat_context": project_chat_context or {},
+            "knowledge_context": copy.deepcopy(knowledge_context or (project_brief_context or {}).get("knowledge_context") or {}),
+        })
+    except Exception:
+        logger.exception(
+            "Could not persist generation activity project=%s mode=%s status=%s",
+            project_id, mode, status,
+        )
+        raise
+    logger.info(
+        "Generation activity saved project=%s activity=%s mode=%s status=%s",
+        project_id, (activity or {}).get("id", "unavailable"), mode, status,
+    )
+    return activity
 
 
 def _finalize_coverage_summary(test_cases: list[dict] | None, trace: dict) -> dict:
@@ -735,7 +766,7 @@ def _postman_collection(collection: dict) -> dict:
 
 
 def _assign_test_case_ids(project_id: str, test_cases: list[dict]) -> None:
-    """Replace model-provided IDs with unique UUIDs for newly generated cases."""
+    """Replace model-provided IDs with unique UUIDs and assign abbreviated case numbers."""
     seen = set()
     for test_case in test_cases:
         while True:
@@ -744,6 +775,7 @@ def _assign_test_case_ids(project_id: str, test_cases: list[dict]) -> None:
                 break
         test_case["id"] = test_case_id
         seen.add(test_case_id)
+    _assign_case_numbers(project_id, test_cases)
 
 
 def _ensure_response_schema_defaults(test_cases: list[dict]) -> None:
@@ -777,21 +809,112 @@ def _ensure_response_schema_defaults(test_cases: list[dict]) -> None:
             )
 
 
+def _project_abbreviation(project_name: str) -> str:
+    """Derive a short uppercase abbreviation from a project name (e.g. 'Hybrid Dispatch' -> 'HD')."""
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", str(project_name or "").strip()) if w]
+    if not words:
+        return "TC"
+    if len(words) == 1:
+        return words[0][:3].upper()
+    return "".join(w[0].upper() for w in words[:4])
+
+
+def _assign_case_numbers(project_id: str | None, test_cases: list[dict]) -> list[dict]:
+    """Prefix generated test case names with <ABBR>_TC_<NNN> if not already numbered."""
+    if not project_id or not test_cases:
+        return test_cases
+    project = database.get_project(project_id)
+    if not project:
+        return test_cases
+    abbr = _project_abbreviation(project.get("name", ""))
+    pattern = re.compile(rf"^{re.escape(abbr)}_TC_(\d+)\b", re.IGNORECASE)
+    any_tc_pattern = re.compile(r"^[A-Z0-9]{1,6}_TC_\d+\b")
+    max_num = 0
+    for existing in project.get("test_cases", []):
+        name = str(existing.get("name") or "")
+        m = pattern.match(name)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    for tc in test_cases:
+        name = str(tc.get("name") or "").strip()
+        if any_tc_pattern.match(name):
+            m = pattern.match(name)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+            continue
+        max_num += 1
+        prefix = f"{abbr}_TC_{max_num:03d}"
+        tc["case_number"] = prefix
+        tc["name"] = f"{prefix}: {name}" if name else prefix
+    return test_cases
+
+
+def _validate_outbound_url(url: str) -> None:
+    """Reject non-HTTP(S) schemes and cloud metadata endpoints to prevent SSRF."""
+    parsed = urlsplit(str(url or "").strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise HTTPException(status_code=422, detail="Only http:// and https:// URLs are allowed.")
+    host = (parsed.hostname or "").lower()
+    if host in {"169.254.169.254", "metadata.google.internal", "metadata.goog"}:
+        raise HTTPException(status_code=422, detail="Requests to cloud metadata endpoints are blocked.")
+
+
+def _resolve_project_variables(project_id: str | None, collection_id: str | None = None) -> dict[str, str]:
+    """Merge collection variables and active environment variables for a project."""
+    if not project_id:
+        return {}
+    project = database.get_project(project_id)
+    if not project:
+        return {}
+    merged: dict[str, str] = {}
+    if collection_id:
+        col = next((c for c in project.get("collections", []) if c.get("id") == collection_id), None)
+        if col:
+            for row in col.get("variables", []):
+                if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
+                    merged[str(row["key"]).strip()] = str(row.get("value") or "")
+    for env in project.get("environments", []):
+        if env.get("is_active"):
+            for row in env.get("variables", []):
+                if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
+                    merged[str(row["key"]).strip()] = str(row.get("value") or "")
+            break
+    return merged
+
+
 def _attach_generation_requirements(
     test_cases: list[dict], business_requirements: str | None,
     project_brief_context: dict | None = None,
     effective_generation_context: str | None = None,
     knowledge_context: dict | None = None,
+    project_id: str | None = None,
 ) -> None:
-    """Store run-specific requirements and durable brief-version links on cases."""
+    """Store run-specific requirements in business_requirements table and link ID on cases."""
     requirements = business_requirements or ""
+    effective = effective_generation_context or requirements
     brief_versions = [{key: item.get(key) for key in (
         "scope_id", "scope_type", "scope_name", "version_id", "version_number",
     )} for item in (project_brief_context or {}).get("versions", [])]
+    req_id: str | None = None
+    if project_id and (requirements or effective):
+        upsert = getattr(database, "upsert_business_requirement", None)
+        if callable(upsert):
+            req_id = upsert(
+                project_id,
+                content=requirements,
+                run_requirements=requirements,
+                effective_context=effective,
+            )
     for test_case in test_cases:
-        test_case["business_requirements"] = requirements
-        test_case["run_business_requirements"] = requirements
-        test_case["generation_requirements"] = effective_generation_context or requirements
+        if req_id:
+            test_case["business_requirement_id"] = req_id
+            test_case.pop("business_requirements", None)
+            test_case.pop("run_business_requirements", None)
+            test_case.pop("generation_requirements", None)
+        else:
+            test_case["business_requirements"] = requirements
+            test_case["run_business_requirements"] = requirements
+            test_case["generation_requirements"] = effective
         test_case["project_brief_versions"] = copy.deepcopy(brief_versions)
         test_case["knowledge_hub_versions"] = copy.deepcopy(brief_versions)
         fact_context = knowledge_context or (project_brief_context or {}).get("knowledge_context") or {}
@@ -815,7 +938,21 @@ def _merge_revision_requirements(
     return combined
 
 
-app = FastAPI(title="Api-Agent", version="0.1.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Bootstrap the super_admin user on startup and close DB pool on shutdown."""
+    try:
+        username, password, _ = configured_credentials()
+        database.ensure_bootstrap_super_admin(username, hash_password(password))
+    except Exception as exc:  # pragma: no cover - startup resilience if DB not yet ready
+        logger.warning("Bootstrap super_admin skipped during startup: %s", exc)
+    yield
+    close_fn = getattr(database, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+app = FastAPI(title="Api-Agent", version="0.1.0", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -825,10 +962,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_ACL_ROLE_LEVEL = {"viewer": 1, "editor": 2, "owner": 3}
+_PROJECT_PATH_RE = re.compile(r"^/api/v1/projects/([^/]+)(?:/|$)")
+
+
+def _require_super_admin(request: Request) -> dict:
+    """Ensure the authenticated user holds the super_admin global role."""
+    user = getattr(request.state, "auth_user", None)
+    if not user or user.get("role") != "super_admin":
+        raise HTTPException(status_code=403, detail="Super admin privileges required.")
+    return user
+
 
 @app.middleware("http")
 async def require_project_api_auth(request: Request, call_next):
-    """Require a valid access token for all versioned routes except health/auth."""
+    """Require a valid JWT, enforce RBAC admin checks, and enforce project-level ACLs."""
     path = request.url.path
     auth_public = {
         "/api/v1/auth/login",
@@ -839,16 +987,49 @@ async def require_project_api_auth(request: Request, call_next):
     if path.startswith("/api/v1/") and path not in auth_public:
         authorization = request.headers.get("authorization", "")
         scheme, _, token = authorization.partition(" ")
-        username = validate_access_token(token) if scheme.lower() == "bearer" else None
-        if not username:
+        claims = validate_access_token_claims(token) if scheme.lower() == "bearer" else None
+        if not claims:
             return JSONResponse({"detail": "Authentication required or access token expired."}, status_code=401)
-        request.state.auth_username = username
+        if not claims.get("role") or not claims.get("user_id"):
+            user_rec = database.get_user_by_username(claims["username"])
+            if user_rec:
+                claims["user_id"] = user_rec["id"]
+                claims["role"] = user_rec["role"]
+            else:
+                try:
+                    boot_user, _, _ = configured_credentials()
+                    if claims["username"] == boot_user:
+                        claims["role"] = "super_admin"
+                except RuntimeError:
+                    pass
+            if not claims.get("role"):
+                claims["role"] = "user"
+        request.state.auth_username = claims["username"]
+        request.state.auth_user = claims
+        if path.startswith("/api/v1/admin/") and claims.get("role") != "super_admin":
+            return JSONResponse({"detail": "Super admin privileges required."}, status_code=403)
+        match = _PROJECT_PATH_RE.match(path)
+        if match:
+            project_id = match.group(1)
+            if project_id not in {"current"} and claims.get("role") != "super_admin":
+                user_id = claims.get("user_id") or ""
+                if not user_id:
+                    user_rec = database.get_user_by_username(claims["username"])
+                    user_id = user_rec["id"] if user_rec else ""
+                member_role = database.get_user_project_role(project_id, user_id) if user_id else None
+                if not member_role:
+                    return JSONResponse({"detail": "You do not have access to this project."}, status_code=403)
+                required = "viewer" if request.method in {"GET", "HEAD"} else "editor"
+                if path == f"/api/v1/projects/{project_id}" and request.method == "DELETE":
+                    required = "owner"
+                if _ACL_ROLE_LEVEL.get(member_role, 0) < _ACL_ROLE_LEVEL[required]:
+                    return JSONResponse({"detail": f"Project {required} access required."}, status_code=403)
     return await call_next(request)
 
 
-def _issue_auth_tokens(username: str) -> dict:
+def _issue_auth_tokens(username: str, user_id: str = "", role: str = "super_admin") -> dict:
     """Create access and refresh credentials and persist the refresh-token hash."""
-    access_token, access_expires_at = create_access_token(username)
+    access_token, access_expires_at = create_access_token(username, user_id=user_id, role=role)
     refresh_token = new_refresh_token()
     refresh_expires_at = refresh_expiry()
     database.store_refresh_token(refresh_token_hash(refresh_token), username, refresh_expires_at)
@@ -860,16 +1041,31 @@ def _issue_auth_tokens(username: str) -> dict:
         "refresh_token": refresh_token,
         "refresh_expires_at": refresh_expires_at,
         "username": username,
+        "user_id": user_id,
+        "role": role,
     }
 
 
 @app.post("/api/v1/auth/login")
 def auth_login(request: AuthLoginRequest) -> dict:
-    """Authenticate the configured local user and issue a token pair."""
+    """Authenticate a local or RBAC user and issue a token pair."""
     try:
-        if not verify_credentials(request.username, request.password):
+        username = request.username.strip()
+        user = database.get_user_by_username(username)
+        if user:
+            if not user.get("is_active", True):
+                raise HTTPException(status_code=403, detail="User account is disabled.")
+            if not verify_password(request.password, user["password_hash"]):
+                # Also allow bootstrap env password update for super_admin if env changed
+                if user.get("role") == "super_admin" and verify_credentials(username, request.password):
+                    database.update_user(user["id"], password_hash=hash_password(request.password))
+                else:
+                    raise HTTPException(status_code=401, detail="Invalid username or password.")
+            return _issue_auth_tokens(user["username"], user_id=user["id"], role=user["role"])
+        if not verify_credentials(username, request.password):
             raise HTTPException(status_code=401, detail="Invalid username or password.")
-        return _issue_auth_tokens(request.username.strip())
+        boot = database.ensure_bootstrap_super_admin(username, hash_password(request.password))
+        return _issue_auth_tokens(boot["username"], user_id=boot["id"], role=boot["role"])
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -955,7 +1151,12 @@ def auth_refresh(request: AuthRefreshRequest) -> dict:
     )
     if not username:
         raise HTTPException(status_code=401, detail="Refresh token is invalid, expired, or already used.")
-    access, access_expiry = create_access_token(username)
+    user = database.get_user_by_username(username)
+    if user and not user.get("is_active", True):
+        raise HTTPException(status_code=403, detail="User account is disabled.")
+    user_id = user["id"] if user else ""
+    role = user["role"] if user else "super_admin"
+    access, access_expiry = create_access_token(username, user_id=user_id, role=role)
     return {
         "access_token": access,
         "token_type": "bearer",
@@ -964,6 +1165,8 @@ def auth_refresh(request: AuthRefreshRequest) -> dict:
         "refresh_token": new_refresh,
         "refresh_expires_at": expiry,
         "username": username,
+        "user_id": user_id,
+        "role": role,
     }
 
 
@@ -977,11 +1180,367 @@ def auth_logout(request: AuthRefreshRequest) -> dict:
 
 @app.get("/api/v1/auth/me")
 def auth_me(request: Request) -> dict:
-    """Return the identity authenticated by the access-token middleware."""
-    username = getattr(request.state, "auth_username", None)
+    """Return the identity and RBAC role authenticated by the access-token middleware."""
+    user = getattr(request.state, "auth_user", None)
+    username = (user or {}).get("username") or getattr(request.state, "auth_username", None)
     if not username:
         raise HTTPException(status_code=401, detail="Authentication required.")
-    return {"username": username}
+    return {
+        "username": username,
+        "user_id": (user or {}).get("user_id", ""),
+        "role": (user or {}).get("role", "super_admin"),
+    }
+
+
+@app.post("/api/v1/auth/change-password")
+def auth_change_password(request: Request, body: dict) -> dict:
+    """Allow the authenticated user to change their own password."""
+    user_claims = getattr(request.state, "auth_user", None) or {}
+    username = user_claims.get("username") or getattr(request.state, "auth_username", None)
+    if not username:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    current_password = str(body.get("current_password") or "")
+    new_password = str(body.get("new_password") or "")
+    confirm_password = str(body.get("confirm_password") or "")
+    if not current_password or not new_password or not confirm_password:
+        raise HTTPException(status_code=422, detail="Current password, new password, and confirmation are required.")
+    if new_password != confirm_password:
+        raise HTTPException(status_code=422, detail="New password and confirmation do not match.")
+    if len(new_password) < 6:
+        raise HTTPException(status_code=422, detail="New password must be at least 6 characters.")
+
+    user = database.get_user_by_username(username)
+    if user:
+        if not verify_password(current_password, user["password_hash"]):
+            raise HTTPException(status_code=401, detail="Current password is incorrect.")
+        database.update_user(user["id"], password_hash=hash_password(new_password))
+        return {"changed": True}
+
+    if not verify_credentials(username, current_password):
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+    database.ensure_bootstrap_super_admin(username, hash_password(new_password))
+    return {"changed": True}
+
+
+@app.get("/api/v1/auth/profile")
+def auth_profile(request: Request) -> dict:
+    """Return profile details, RBAC capabilities, and project-level ACL permissions."""
+    user_claims = getattr(request.state, "auth_user", None) or {}
+    username = user_claims.get("username") or getattr(request.state, "auth_username", None)
+    if not username:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    user = database.get_user_by_username(username)
+    role = (user or {}).get("role") or user_claims.get("role") or "user"
+    user_id = (user or {}).get("id") or user_claims.get("user_id") or ""
+    is_super = role == "super_admin"
+    projects = database.list_projects_for_user(user_id, is_super)
+    project_permissions = [
+        {
+            "project_id": p["id"],
+            "project_name": p["name"],
+            "role": "super_admin (full access)" if is_super else p.get("member_role", "viewer"),
+        }
+        for p in projects
+    ]
+    return {
+        "user_id": user_id,
+        "username": username,
+        "role": role,
+        "is_active": bool((user or {}).get("is_active", True)),
+        "created_at": (user or {}).get("created_at"),
+        "updated_at": (user or {}).get("updated_at"),
+        "capabilities": {
+            "manage_users": is_super,
+            "manage_project_acls": is_super,
+            "manage_static_tools": is_super,
+            "create_projects": True,
+        },
+        "project_permissions": project_permissions,
+    }
+
+
+# --- Admin RBAC & Project ACL Endpoints ---
+
+@app.get("/api/v1/admin/users")
+def admin_list_users(request: Request) -> list[dict]:
+    """List all registered users (super_admin only)."""
+    _require_super_admin(request)
+    return database.list_users()
+
+
+@app.post("/api/v1/admin/users", status_code=201)
+def admin_create_user(request: Request, body: dict) -> dict:
+    """Create a new user with a hashed password and global role (super_admin only)."""
+    _require_super_admin(request)
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    role = str(body.get("role") or "user").strip()
+    if not username or len(password) < 6:
+        raise HTTPException(status_code=422, detail="Username and a password of at least 6 characters are required.")
+    try:
+        return database.create_user(username, hash_password(password), role=role)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.put("/api/v1/admin/users/{user_id}")
+def admin_update_user(request: Request, user_id: str, body: dict) -> dict:
+    """Update a user's role, active status, or password (super_admin only)."""
+    _require_super_admin(request)
+    password = body.get("password")
+    pw_hash = hash_password(str(password)) if isinstance(password, str) and password else None
+    updated = database.update_user(
+        user_id,
+        role=body.get("role"),
+        is_active=body.get("is_active"),
+        password_hash=pw_hash,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return updated
+
+
+@app.delete("/api/v1/admin/users/{user_id}")
+def admin_delete_user(request: Request, user_id: str) -> dict:
+    """Delete a user account (super_admin only)."""
+    current = _require_super_admin(request)
+    if current.get("user_id") == user_id:
+        raise HTTPException(status_code=422, detail="Cannot delete your own active super_admin account.")
+    if not database.delete_user(user_id):
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"deleted": True}
+
+
+@app.get("/api/v1/admin/projects/{project_id}/members")
+def admin_list_project_members(request: Request, project_id: str) -> list[dict]:
+    """List ACL members for a project (super_admin only)."""
+    _require_super_admin(request)
+    members = database.list_project_members(project_id)
+    if members is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return members
+
+
+@app.put("/api/v1/admin/projects/{project_id}/members")
+def admin_set_project_member(request: Request, project_id: str, body: dict) -> dict:
+    """Assign or update a user's ACL role on a project (super_admin only)."""
+    _require_super_admin(request)
+    user_id = str(body.get("user_id") or "").strip()
+    role = str(body.get("role") or "editor").strip()
+    if not user_id:
+        raise HTTPException(status_code=422, detail="user_id is required.")
+    member = database.set_project_member(project_id, user_id, role)
+    if not member:
+        raise HTTPException(status_code=404, detail="Project or user not found.")
+    return member
+
+
+@app.delete("/api/v1/admin/projects/{project_id}/members/{user_id}")
+def admin_remove_project_member(request: Request, project_id: str, user_id: str) -> dict:
+    """Revoke a user's access to a project (super_admin only)."""
+    _require_super_admin(request)
+    if not database.remove_project_member(project_id, user_id):
+        raise HTTPException(status_code=404, detail="Membership not found.")
+    return {"deleted": True}
+
+
+# --- Static HTML Pages Mounted as Sidebar Menus ---
+
+def _static_pages_root() -> str:
+    """Resolve and ensure the configured directory for user-mounted static HTML pages."""
+    configured = os.getenv("STATIC_PAGES_DIR", "static_pages").strip() or "static_pages"
+    return os.path.realpath(configured)
+
+
+def _discover_static_pages(project_id: str | None = None, include_disabled: bool = False) -> list[dict]:
+    """Discover *.html files in STATIC_PAGES_DIR, merged with optional manifest.json and project tags."""
+    root = _static_pages_root()
+    if not os.path.isdir(root):
+        return []
+    manifest_path = os.path.join(root, "manifest.json")
+    manifest: dict[str, dict] = {}
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+            if isinstance(raw, list):
+                for entry in raw:
+                    if isinstance(entry, dict) and entry.get("file"):
+                        manifest[str(entry["file"])] = entry
+            elif isinstance(raw, dict):
+                manifest = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+    pages = []
+    for filename in sorted(os.listdir(root)):
+        if not filename.lower().endswith(".html"):
+            continue
+        meta = manifest.get(filename, {})
+        enabled = meta.get("enabled") is not False
+        if not include_disabled and not enabled:
+            continue
+        raw_pids = meta.get("project_ids")
+        project_ids = [str(p) for p in raw_pids] if isinstance(raw_pids, list) else []
+        if project_id and project_ids and project_id not in project_ids:
+            continue
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", filename.rsplit(".", 1)[0]).strip("-").lower()
+        if not slug:
+            continue
+        default_title = slug.replace("-", " ").replace("_", " ").title()
+        pages.append({
+            "slug": slug,
+            "filename": filename,
+            "title": str(meta.get("title") or default_title),
+            "hint": str(meta.get("hint") or "Custom static tool"),
+            "icon": str(meta.get("icon") or "file"),
+            "order": int(meta.get("order", 100)),
+            "enabled": enabled,
+            "project_ids": project_ids,
+        })
+    pages.sort(key=lambda item: (item["order"], item["title"].lower()))
+    return pages
+
+
+@app.get("/api/v1/static-pages")
+def list_static_pages(request: Request, project_id: str | None = Query(default=None)) -> list[dict]:
+    """Return DB-backed and filesystem static HTML pages visible to the current user."""
+    user = getattr(request.state, "auth_user", None) or {}
+    is_super = user.get("role") == "super_admin"
+    user_id = user.get("user_id") or ""
+    allowed_project_ids: set[str] | None = None
+    if not is_super:
+        allowed_project_ids = {
+            p["id"] for p in database.list_projects_for_user(user_id, False)
+        }
+        if project_id and project_id not in allowed_project_ids:
+            raise HTTPException(status_code=403, detail="You do not have access to this project.")
+
+    db_pages = database.list_static_html_pages(project_id=project_id, include_disabled=False, include_html=False)
+    fs_pages = _discover_static_pages(project_id=project_id)
+    seen_slugs = {p["slug"] for p in db_pages}
+    combined = list(db_pages)
+    for fp in fs_pages:
+        if fp["slug"] not in seen_slugs:
+            combined.append(fp)
+
+    if allowed_project_ids is not None:
+        combined = [
+            p for p in combined
+            if not p.get("project_ids") or any(pid in allowed_project_ids for pid in p["project_ids"])
+        ]
+    combined.sort(key=lambda item: (int(item.get("serial_order", item.get("order", 100))), str(item.get("title", "")).lower()))
+    return combined
+
+
+@app.get("/api/v1/admin/static-pages")
+def admin_list_static_pages(request: Request) -> list[dict]:
+    """List all DB-backed static HTML pages with HTML content and project tags (super_admin only)."""
+    _require_super_admin(request)
+    return database.list_static_html_pages(include_disabled=True, include_html=True)
+
+
+@app.post("/api/v1/admin/static-pages", status_code=201)
+def admin_create_static_page(request: Request, body: dict) -> dict:
+    """Create a DB-backed static HTML page (from pasted HTML or uploaded file content)."""
+    _require_super_admin(request)
+    title = str(body.get("title") or "").strip()
+    slug = str(body.get("slug") or title).strip()
+    html_content = str(body.get("html_content") or "")
+    if not title or not html_content.strip():
+        raise HTTPException(status_code=422, detail="Title and HTML content are required.")
+    try:
+        return database.save_static_html_page(
+            slug=slug,
+            title=title,
+            html_content=html_content,
+            hint=str(body.get("hint") or ""),
+            icon=str(body.get("icon") or "file"),
+            serial_order=int(body.get("serial_order", 100)),
+            project_ids=body.get("project_ids") if isinstance(body.get("project_ids"), list) else [],
+            enabled=body.get("enabled") is not False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.put("/api/v1/admin/static-pages/{page_id}")
+def admin_update_static_page(request: Request, page_id: str, body: dict) -> dict:
+    """Update a DB-backed static HTML page."""
+    _require_super_admin(request)
+    title = str(body.get("title") or "").strip()
+    slug = str(body.get("slug") or title).strip()
+    html_content = str(body.get("html_content") or "")
+    if not title or not html_content.strip():
+        raise HTTPException(status_code=422, detail="Title and HTML content are required.")
+    try:
+        return database.save_static_html_page(
+            slug=slug,
+            title=title,
+            html_content=html_content,
+            hint=str(body.get("hint") or ""),
+            icon=str(body.get("icon") or "file"),
+            serial_order=int(body.get("serial_order", 100)),
+            project_ids=body.get("project_ids") if isinstance(body.get("project_ids"), list) else [],
+            enabled=body.get("enabled") is not False,
+            page_id=page_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/api/v1/admin/static-pages/{page_id}")
+def admin_delete_static_page(request: Request, page_id: str) -> dict:
+    """Delete a DB-backed static HTML page (super_admin only)."""
+    _require_super_admin(request)
+    if not database.delete_static_html_page(page_id):
+        raise HTTPException(status_code=404, detail="Static page not found.")
+    return {"deleted": True}
+
+
+@app.get("/api/v1/static-pages/{slug}")
+def get_static_page(request: Request, slug: str) -> HTMLResponse:
+    """Serve one static HTML page from DB (or filesystem fallback) with project ACL enforcement."""
+    user = getattr(request.state, "auth_user", None) or {}
+    is_super = user.get("role") == "super_admin"
+    user_id = user.get("user_id") or ""
+
+    db_page = database.get_static_html_page(slug)
+    if db_page:
+        if not db_page.get("enabled", True) and not is_super:
+            raise HTTPException(status_code=404, detail="Static page not found.")
+        pids = db_page.get("project_ids") or []
+        if pids and not is_super:
+            allowed = {p["id"] for p in database.list_projects_for_user(user_id, False)}
+            if not any(pid in allowed for pid in pids):
+                raise HTTPException(status_code=403, detail="You do not have access to this page.")
+        return HTMLResponse(
+            content=db_page["html_content"],
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    pages = _discover_static_pages()
+    match = next((p for p in pages if p["slug"] == slug), None)
+    if not match:
+        raise HTTPException(status_code=404, detail="Static page not found.")
+    pids = match.get("project_ids") or []
+    if pids and not is_super:
+        allowed = {p["id"] for p in database.list_projects_for_user(user_id, False)}
+        if not any(pid in allowed for pid in pids):
+            raise HTTPException(status_code=403, detail="You do not have access to this page.")
+    root = _static_pages_root()
+    target = os.path.realpath(os.path.join(root, match["filename"]))
+    if not target.startswith(root + os.sep) or not os.path.isfile(target):
+        raise HTTPException(status_code=403, detail="Invalid static page path.")
+    with open(target, "r", encoding="utf-8") as handle:
+        html = handle.read()
+    return HTMLResponse(
+        content=html,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/health")
@@ -1321,6 +1880,45 @@ def _knowledge_page_sections(content: str) -> dict[str, str]:
     return {name: "\n".join(lines).strip() for name, lines in sections.items() if "\n".join(lines).strip()}
 
 
+def _preserve_knowledge_page(
+    current: str, draft: str, force_preserve: bool = False,
+) -> tuple[str, bool]:
+    """Keep the complete saved page when a model returns an addendum-like draft.
+
+    @param current: Complete previously saved Markdown page.
+    @param draft: Proposed consolidated Markdown from the model.
+    @param force_preserve: Preserve the baseline when it was too large to send in full.
+    @returns: Final draft and whether prior content had to be retained verbatim.
+    """
+    current = current.strip()
+    draft = draft.strip()
+    if not current or current in draft:
+        return draft, False
+
+    old_sections = _knowledge_page_sections(current)
+    new_sections = _knowledge_page_sections(draft)
+    old_headings = set(old_sections) - {"Introduction"}
+    missing_headings = old_headings - set(new_sections)
+    severe_shrink = len(current) >= 160 and len(draft) < len(current) * 0.8
+    missing_content = sum(len(old_sections[name]) for name in missing_headings)
+    dropped_sections = (
+        bool(missing_headings)
+        and missing_content >= max(300, len(current) * 0.2)
+        and len(draft) < len(current) * 0.95
+    )
+    if not (force_preserve or severe_shrink or dropped_sections):
+        return draft, False
+
+    # The model's output is retained as the newest update, while the exact prior
+    # Markdown remains in the new immutable version for review and generation.
+    consolidated = (
+        current
+        + "\n\n## Latest discussion update\n\n"
+        + draft
+    )
+    return consolidated, True
+
+
 @app.post("/api/v1/projects/{project_id}/chat/threads/{thread_id}/knowledge-draft")
 def draft_knowledge_hub_update(
     project_id: str, thread_id: str, request: KnowledgeHubDraftRequest,
@@ -1347,16 +1945,36 @@ def draft_knowledge_hub_update(
     drafts, page_runs = [], []
     for scope_id in ids:
         page = page_by_id[scope_id]
-        current = str(page.get("current_content") or "")[-24000:]
+        current = str(page.get("current_content") or "").strip()
         label = f"{page.get('scope_type')} · {page.get('name')}"
+        current_budget = max(0, budget - min(8000, budget // 5))
+        prior_truncated = len(current) > current_budget
+        if prior_truncated:
+            half_budget = current_budget // 2
+            current_for_prompt = (
+                current[:half_budget]
+                + "\n\n[Middle of saved page omitted from model context; the application retains the full page.]\n\n"
+                + current[-half_budget:]
+            )
+        else:
+            current_for_prompt = current
+        remaining_budget = max(0, budget - len(current_for_prompt))
+        summary_budget = min(10000, remaining_budget // 4)
+        summary_for_prompt = summary[-summary_budget:] if summary_budget else ""
+        transcript_budget = max(0, remaining_budget - len(summary_for_prompt))
+        transcript_for_prompt = transcript[-transcript_budget:] if transcript_budget else ""
         prompt = (
-            "Prepare a proposed update to this one versioned Knowledge Hub page using the saved discussion. "
-            "Return only complete Markdown content for the page. Preserve current settled information unless "
-            "the discussion clearly changes it. Distinguish confirmed rules from inference. Include uncertain "
-            "or conflicting details only in a clearly labeled 'Open questions' section; do not resolve them by "
-            "guessing. Do not invent product behavior.\n\n"
-            f"Destination page: {label}\n\nCurrent saved page:\n{current or '(empty)'}\n\n"
-            f"Conversation summary:\n{summary or '(none)'}\n\nConversation transcript:\n{transcript or '(empty)'}"
+            "Update this versioned Knowledge Hub page as a complete, consolidated source of truth. Return the "
+            "entire page in Markdown, not just the latest conversation, a summary, or question-and-answer notes. "
+            "Carry forward every still-valid rule, condition, threshold, example, workflow step, integration, "
+            "and edge case from the current page. Do not compress lists of values or omit details just to be "
+            "concise. Incorporate answered questions into the relevant existing sections. Put only unresolved "
+            "or genuinely conflicting items under a clearly labeled 'Open questions' heading. Replace prior "
+            "information only when the discussion clearly supersedes it; do not guess or invent behavior.\n\n"
+            f"Destination page: {label}\n\nCurrent saved page (preserve all still-valid details):\n"
+            f"{current_for_prompt or '(empty)'}\n\n"
+            f"Conversation summary:\n{summary_for_prompt or '(none)'}\n\n"
+            f"Recent saved conversation:\n{transcript_for_prompt or '(empty)'}"
         )
         prompt_messages = [
             {"role": "system", "content": "You carefully maintain user-reviewed product knowledge. Draft; never save."},
@@ -1364,10 +1982,15 @@ def draft_knowledge_hub_update(
         ]
         try:
             completion = openrouter_chat(
-                prompt_messages, thread.get("model"), max_tokens=5000, return_details=True,
+                prompt_messages, thread.get("model"), max_tokens=8000, return_details=True,
             )
             draft = str(completion.get("content") or "") if isinstance(completion, dict) else str(completion or "")
             provider_metadata = completion.get("provider_metadata", {}) if isinstance(completion, dict) else {}
+            if provider_metadata.get("finish_reason") in {"length", "max_tokens"}:
+                raise ValueError(
+                    "The model stopped at its output-token limit. Increase "
+                    "API_AGENT_LLM_MAX_OUTPUT_TOKENS and prepare the update again."
+                )
         except Exception as exc:
             page_runs.append({
                 "scope_id": scope_id, "scope_name": page.get("name"),
@@ -1391,19 +2014,29 @@ def draft_knowledge_hub_update(
                 "error": "The model returned an empty draft.", "pages": page_runs,
             })
             raise HTTPException(status_code=502, detail=f"The model returned an empty draft for {label}.")
-        diffs = _diff_knowledge_page_content(current, str(draft))
+        consolidated_draft, prior_content_retained = _preserve_knowledge_page(
+            current, str(draft), force_preserve=prior_truncated,
+        )
+        diffs = _diff_knowledge_page_content(current, consolidated_draft)
         page_run = {
             "scope_id": scope_id, "scope_name": page.get("name"),
             "scope_type": page.get("scope_type"), "current_content": current,
             "prompt_messages": prompt_messages, "raw_response": str(draft).strip(),
+            "consolidated_draft": consolidated_draft,
+            "prior_content_retained": prior_content_retained,
+            "prior_content_truncated_in_prompt": prior_truncated,
             "provider_metadata": provider_metadata,
         }
         page_runs.append(page_run)
         drafts.append({
             "scope_id": scope_id, "scope_name": page.get("name"),
             "scope_type": page.get("scope_type"), "current_version_number": page.get("current_version_number"),
-            "current_content": current, "draft": str(draft).strip(), "section_diffs": diffs,
+            "current_content": current, "draft": consolidated_draft, "section_diffs": diffs,
+            "prior_content_retained": prior_content_retained,
+            "prior_content_truncated_in_prompt": prior_truncated,
             "provider_metadata": provider_metadata,
+            "prompt_messages": prompt_messages,
+            "raw_response": str(draft).strip(),
         })
     event = database.record_knowledge_hub_event(project_id, "hub_draft_prepared", {
         "source_thread_id": thread_id, "status": "succeeded", "pages": page_runs,
@@ -1928,6 +2561,7 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "endpoint_snapshot": endpoint_snapshot,
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
             "status": "succeeded", "error": "", "generated_case_ids": [item["id"] for item in generated],
             "revision_id": revision_id, "revision_label": revision["label"],
             "source_activity_id": request.source_activity_id, "source_case_ids": baseline_ids,
@@ -1946,10 +2580,10 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "clarification_questions": trace.get("clarification_questions", []),
             "coverage_summary": coverage_summary,
         }
-    except HTTPException:
-        raise
     except Exception as exc:
-        database.record_generation_activity(project_id, {
+        logger.exception("Release revision failed project=%s", project_id)
+        failure_text = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        failed_activity = database.record_generation_activity(project_id, {
             "mode": "Release revision", "business_requirements": cumulative_requirements,
             "run_business_requirements": request.release_notes,
             "effective_generation_context": "\n\n".join(
@@ -1965,10 +2599,17 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "endpoint_snapshot": endpoint_snapshot,
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
-            "status": "failed", "error": str(exc), "generated_case_ids": [],
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
+            "status": "failed", "error": failure_text, "generated_case_ids": [],
             "source_activity_id": request.source_activity_id,
         })
-        raise HTTPException(status_code=502, detail=f"Could not generate complete release suite: {exc}") from exc
+        logger.error(
+            "Generation activity saved project=%s activity=%s mode=Release revision status=failed",
+            project_id, (failed_activity or {}).get("id", "unavailable"),
+        )
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail=f"Could not generate complete release suite: {failure_text}") from exc
 
 
 @app.post("/api/v1/projects/{project_id}/generation-activity/follow-up")
@@ -2129,6 +2770,7 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             "endpoint_snapshot": _project_endpoint_snapshot(project),
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
             "status": "succeeded", "error": "",
             "generated_case_ids": [case["id"] for case in refined],
             "clarification_questions": trace.get("clarification_questions", []),
@@ -2171,19 +2813,26 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             "revision": revision,
             "archived_case_ids": activity_payload["archived_case_ids"],
         }
-    except HTTPException:
-        raise
     except Exception as exc:
-        database.record_generation_activity(project_id, {
-            "mode": source.get("mode", "Generation"), "status": "failed", "error": str(exc),
+        logger.exception("Generation clarification failed project=%s source_activity=%s", project_id, request.source_activity_id)
+        failure_text = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        failed_activity = database.record_generation_activity(project_id, {
+            "mode": source.get("mode", "Generation"), "status": "failed", "error": failure_text,
             "follow_up_of": request.source_activity_id,
             "questions_answered": source.get("clarification_questions", []),
             "clarification_answers": answers, "prompt": trace.get("prompt", ""),
             "llm_response": trace.get("llm_response", ""),
             "provider_metadata": copy.deepcopy(trace.get("provider_metadata") or {}),
+            "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
             "generated_case_ids": [],
         })
-        raise HTTPException(status_code=502, detail=f"Could not refine generated cases: {exc}") from exc
+        logger.error(
+            "Generation activity saved project=%s activity=%s mode=%s status=failed",
+            project_id, (failed_activity or {}).get("id", "unavailable"), source.get("mode", "Generation"),
+        )
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail=f"Could not refine generated cases: {failure_text}") from exc
 
 
 @app.get("/api/v1/projects/{project_id}/test-cases/{test_case_id}/history")
@@ -2203,31 +2852,34 @@ def get_test_case_history(project_id: str, test_case_id: str, limit: int = 100) 
 # --- Project Management ---
 
 @app.post("/api/v1/projects")
-def create_project(request: dict) -> dict:
+def create_project(request_body: dict, request: Request) -> dict:
     """
-    Create a new project with a name.
-
-    Args:
-        request (dict): Contains 'name' and optional 'description'.
-
-    Returns:
-        dict: The created project.
+    Create a new project with a name and grant the creator owner ACL.
     """
-    return database.create_project(
-        request.get("name", "Untitled Project"),
-        request.get("description", ""),
+    created = database.create_project(
+        request_body.get("name", "Untitled Project"),
+        request_body.get("description", ""),
     )
+    user = getattr(request.state, "auth_user", None)
+    if user and user.get("user_id"):
+        database.set_project_member(created["id"], user["user_id"], "owner")
+    return created
 
 
 @app.get("/api/v1/projects")
-def list_projects() -> list:
+def list_projects(request: Request) -> list:
     """
-    List all projects.
-
-    Returns:
-        list: List of project summaries.
+    List projects visible to the authenticated user.
     """
-    return database.list_projects()
+    user = getattr(request.state, "auth_user", None)
+    if not user:
+        return database.list_projects()
+    is_super = user.get("role") == "super_admin"
+    user_id = user.get("user_id") or ""
+    if not user_id and not is_super:
+        rec = database.get_user_by_username(user.get("username", ""))
+        user_id = rec["id"] if rec else ""
+    return database.list_projects_for_user(user_id, is_super)
 
 
 @app.get("/api/v1/projects/{project_id}")
@@ -2513,6 +3165,20 @@ def update_collection_request(project_id: str, collection_id: str, request_id: s
     return saved
 
 
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/generation-eligibility")
+def set_collection_generation_eligibility(
+    project_id: str, collection_id: str,
+    request: CollectionGenerationEligibilityRequest,
+) -> dict:
+    """Atomically include or exclude all requests in a collection from generation."""
+    result = database.set_collection_generation_eligibility(
+        project_id, collection_id, request.enabled,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Collection not found in this project.")
+    return result
+
+
 @app.delete("/api/v1/projects/{project_id}/collections/{collection_id}/requests/{request_id}")
 def delete_collection_request(project_id: str, collection_id: str, request_id: str) -> dict:
     """Delete a saved request from its collection."""
@@ -2532,6 +3198,139 @@ def export_collection(project_id: str, collection_id: str) -> dict:
     if collection is None:
         raise HTTPException(status_code=404, detail="Collection not found")
     return _postman_collection(collection)
+
+
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/variables")
+def update_collection_variables(project_id: str, collection_id: str, body: dict) -> dict:
+    """Replace Postman-style collection variables for one collection."""
+    variables = body.get("variables")
+    if not isinstance(variables, list):
+        raise HTTPException(status_code=422, detail="variables must be a list.")
+    updated = database.update_collection_variables(project_id, collection_id, variables)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return updated
+
+
+@app.get("/api/v1/projects/{project_id}/environments")
+def list_project_environments(project_id: str) -> list[dict]:
+    """List environments configured for one project."""
+    envs = database.list_environments(project_id)
+    if envs is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return envs
+
+
+@app.post("/api/v1/projects/{project_id}/environments", status_code=201)
+def create_project_environment(project_id: str, body: dict) -> dict:
+    """Create a new environment with variables inside a project."""
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Environment name is required.")
+    variables = body.get("variables") if isinstance(body.get("variables"), list) else []
+    env = database.create_environment(project_id, name, variables)
+    if not env:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return env
+
+
+@app.put("/api/v1/projects/{project_id}/environments/{env_id}")
+def update_project_environment(project_id: str, env_id: str, body: dict) -> dict:
+    """Update an environment's name and/or variables."""
+    env = database.update_environment(
+        project_id,
+        env_id,
+        name=body.get("name"),
+        variables=body.get("variables") if isinstance(body.get("variables"), list) else None,
+    )
+    if not env:
+        raise HTTPException(status_code=404, detail="Environment not found")
+    return env
+
+
+@app.delete("/api/v1/projects/{project_id}/environments/{env_id}")
+def delete_project_environment(project_id: str, env_id: str) -> dict:
+    """Delete an environment from a project."""
+    if not database.delete_environment(project_id, env_id):
+        raise HTTPException(status_code=404, detail="Environment not found")
+    return {"deleted": True}
+
+
+@app.post("/api/v1/projects/{project_id}/environments/{env_id}/activate")
+def activate_project_environment(project_id: str, env_id: str) -> dict:
+    """Activate one environment (pass 'none' to deactivate all)."""
+    target = None if env_id == "none" else env_id
+    if not database.activate_environment(project_id, target):
+        raise HTTPException(status_code=404, detail="Project or environment not found")
+    return {"active_environment_id": target}
+
+
+@app.post("/api/v1/projects/{project_id}/collections/{collection_id}/folders", status_code=201)
+def create_collection_folder(project_id: str, collection_id: str, body: dict) -> dict:
+    """Create a folder inside a collection."""
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Folder name is required.")
+    folder = database.create_folder(project_id, collection_id, name)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return folder
+
+
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/folders/{folder_id}")
+def update_collection_folder(project_id: str, collection_id: str, folder_id: str, body: dict) -> dict:
+    """Rename a folder inside a collection."""
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Folder name is required.")
+    folder = database.update_folder(project_id, collection_id, folder_id, name)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return folder
+
+
+@app.delete("/api/v1/projects/{project_id}/collections/{collection_id}/folders/{folder_id}")
+def delete_collection_folder(project_id: str, collection_id: str, folder_id: str) -> dict:
+    """Delete a folder and move its endpoints to the collection root."""
+    if not database.delete_folder(project_id, collection_id, folder_id):
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return {"deleted": True}
+
+
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/endpoints/{endpoint_id}/move")
+def move_collection_endpoint(project_id: str, collection_id: str, endpoint_id: str, body: dict) -> dict:
+    """Move an endpoint into a folder or back to the collection root (folder_id=null)."""
+    folder_id = body.get("folder_id")
+    updated = database.move_endpoint(project_id, collection_id, endpoint_id, folder_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+    return updated
+
+
+@app.get("/api/v1/projects/{project_id}/endpoints/{endpoint_id}/responses")
+def list_endpoint_responses(project_id: str, endpoint_id: str) -> list[dict]:
+    """List saved responses for a saved endpoint."""
+    rows = database.list_endpoint_responses(project_id, endpoint_id)
+    if rows is None:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+    return rows
+
+
+@app.post("/api/v1/projects/{project_id}/endpoints/{endpoint_id}/responses", status_code=201)
+def save_endpoint_response(project_id: str, endpoint_id: str, body: dict) -> dict:
+    """Save an HTTP response example for a saved endpoint."""
+    saved = database.save_endpoint_response(project_id, endpoint_id, body)
+    if not saved:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+    return saved
+
+
+@app.delete("/api/v1/projects/{project_id}/endpoints/{endpoint_id}/responses/{response_id}")
+def delete_endpoint_response(project_id: str, endpoint_id: str, response_id: str) -> dict:
+    """Delete one saved response for an endpoint."""
+    if not database.delete_endpoint_response(project_id, endpoint_id, response_id):
+        raise HTTPException(status_code=404, detail="Saved response not found")
+    return {"deleted": True}
 
 
 @app.post("/api/v1/contracts/preview")
@@ -2630,6 +3429,23 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
         item for item in graph["dependencies"]
         if item.get("from") in source_endpoint_ids and item.get("to") in source_endpoint_ids
     ]
+    collection = next((c for c in project.get("collections", []) if c.get("id") == request.collection_id), None)
+    record_activity = getattr(database, "record_generation_activity", None)
+    if callable(record_activity):
+        record_activity(project_id, {
+            "id": str(uuid.uuid4()),
+            "mode": "Collection Import",
+            "status": "succeeded",
+            "collection_id": request.collection_id,
+            "collection_name": collection.get("name") if collection else request.collection_id,
+            "source_id": source_id,
+            "imported_count": len(saved),
+            "endpoints": [{"id": ep.get("id"), "name": ep.get("name"), "method": ep.get("method"), "url": ep.get("url")} for ep in saved],
+            "endpoint_snapshot": [{"id": ep.get("id"), "name": ep.get("name"), "method": ep.get("method"), "url": ep.get("url")} for ep in saved],
+            "dependencies_count": len(dependencies),
+            "candidate_flows_count": len(candidates),
+            "generated_case_ids": [],
+        })
     return {"imported": saved, "source_id": source_id, "dependencies": dependencies, "candidate_flows": candidates}
 
 
@@ -2713,6 +3529,7 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
         raise HTTPException(status_code=502, detail="LLM returned no usable flow scenarios.")
     _attach_generation_requirements(
         test_cases, request.business_requirements, brief_context, effective_context,
+        project_id=project_id,
     )
     candidates_by_id = {item["id"]: item for item in candidates}
     endpoints_by_id = {item["id"]: _effective_request(item) for item in endpoints}
@@ -2762,21 +3579,24 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
 
 @app.post("/api/v1/http/send")
 def send_api_request(request: ApiRequest) -> dict:
-    """Send one ad hoc HTTP request and return response details without persistence."""
-    if not request.url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Enter an absolute http:// or https:// URL.")
-    method = request.method.upper()
+    """Send one ad hoc HTTP request with variable interpolation and return response details."""
+    variables = _resolve_project_variables(request.project_id, request.collection_id)
+    resolved = interpolate_request(request.model_dump(), variables)
+    url = str(resolved.get("url") or "")
+    _validate_outbound_url(url)
+    method = str(resolved.get("method") or "GET").upper()
     if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"}:
         raise HTTPException(status_code=400, detail="Unsupported HTTP method.")
     started = time.perf_counter()
     try:
+        body = resolved.get("body")
         response = requests.request(
             method,
-            request.url,
-            headers=request.headers,
-            params=request.query_params,
-            json=request.body if isinstance(request.body, (dict, list)) else None,
-            data=request.body if isinstance(request.body, str) else None,
+            url,
+            headers=resolved.get("headers") or {},
+            params=resolved.get("query_params") or {},
+            json=body if isinstance(body, (dict, list)) else None,
+            data=body if isinstance(body, str) else None,
             timeout=request.timeout_seconds,
         )
     except requests.RequestException as exc:
@@ -2792,33 +3612,26 @@ def send_api_request(request: ApiRequest) -> dict:
 
 @app.post("/api/v1/http/execute-assertions")
 def execute_http_assertions(request: HttpAssertionExecutionRequest) -> dict:
-    """Send one temporary HTTP request and evaluate supplied assertions.
-
-    Args:
-        request (HttpAssertionExecutionRequest): HTTP request and selected assertions.
-
-    Returns:
-        dict: Response metadata and per-assertion plus aggregate results.
-
-    Raises:
-        HTTPException: If the URL or method is invalid, or the request fails.
-    """
+    """Send one temporary HTTP request and evaluate supplied assertions."""
     api_request = request.request
-    if not api_request.url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Enter an absolute http:// or https:// URL.")
-    method = api_request.method.upper()
+    variables = _resolve_project_variables(api_request.project_id, api_request.collection_id)
+    resolved = interpolate_request(api_request.model_dump(), variables)
+    url = str(resolved.get("url") or "")
+    _validate_outbound_url(url)
+    method = str(resolved.get("method") or "GET").upper()
     if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"}:
         raise HTTPException(status_code=400, detail="Unsupported HTTP method.")
 
     started = time.perf_counter()
     try:
+        body = resolved.get("body")
         response = requests.request(
             method,
-            api_request.url,
-            headers=api_request.headers,
-            params=api_request.query_params,
-            json=api_request.body if isinstance(api_request.body, (dict, list)) else None,
-            data=api_request.body if isinstance(api_request.body, str) else None,
+            url,
+            headers=resolved.get("headers") or {},
+            params=resolved.get("query_params") or {},
+            json=body if isinstance(body, (dict, list)) else None,
+            data=body if isinstance(body, str) else None,
             timeout=api_request.timeout_seconds,
         )
     except requests.RequestException as exc:
@@ -2971,9 +3784,14 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
             raise
         _attach_generation_requirements(
             test_cases, request.business_requirements, brief_context, effective_context,
+            project_id=project_id,
         )
         collection_id = str(request.case_collection_id or GENERAL_CASE_COLLECTION_ID)
         collection_name = str(request.case_collection_name or "").strip() or GENERAL_CASE_COLLECTION_NAME
+        if project_id:
+            collection = database.get_or_create_general_case_collection(project_id, collection_name)
+            if collection:
+                collection_id = collection["id"]
         for case in test_cases:
             case["case_kind"] = "general"
             case["case_collection_id"] = collection_id
@@ -2994,13 +3812,17 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
     supplied_endpoints = request.endpoints or (
         [request.parsed_curl] if request.parsed_curl is not None else []
     )
+    if request.endpoint_ids and not project_id:
+        raise HTTPException(status_code=422, detail="A project is required to resolve saved endpoint IDs.")
+    if request.endpoint_ids and not supplied_endpoints:
+        supplied_endpoints = [{} for _ in request.endpoint_ids]
     if not supplied_endpoints:
         raise HTTPException(status_code=400, detail="Provide at least one endpoint to generate tests.")
     if request.endpoints and len(supplied_endpoints) > 1 and any(not item.get("id") for item in supplied_endpoints):
         raise HTTPException(status_code=422, detail="Each endpoint in a batch must include its saved endpoint ID.")
 
     should_load_project = bool(
-        request.project_id or request.source_endpoint_id or request.example_test_case_ids
+        request.project_id or request.source_endpoint_id or request.example_test_case_ids or request.endpoint_ids
         or any(item.get("id") for item in supplied_endpoints)
     )
     project = database.get_project(project_id) if project_id and should_load_project else None
@@ -3011,6 +3833,17 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
         str(item.get("id")): item
         for item in (project or {}).get("endpoints", []) if item.get("id") is not None
     }
+    if request.endpoint_ids:
+        if len(set(request.endpoint_ids)) != len(request.endpoint_ids):
+            raise HTTPException(status_code=422, detail="Endpoint IDs must be unique.")
+        missing_ids = [endpoint_id for endpoint_id in request.endpoint_ids if endpoint_id not in saved_endpoints_by_id]
+        if missing_ids:
+            raise HTTPException(
+                status_code=404,
+                detail="Saved endpoint(s) not found in project: " + ", ".join(missing_ids),
+            )
+        supplied_endpoints = [saved_endpoints_by_id[endpoint_id] for endpoint_id in request.endpoint_ids]
+
     endpoints = []
     for item in supplied_endpoints:
         source_id = item.get("id") or request.source_endpoint_id
@@ -3030,7 +3863,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
     }
     trace = {}
     generation_args["trace"] = trace
-    if request.endpoints:
+    if request.endpoints or request.endpoint_ids:
         generation_args["endpoints"] = endpoints
     else:
         generation_args["parsed_curl"] = endpoints[0]
@@ -3047,6 +3880,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
         raise
     _attach_generation_requirements(
         test_cases, request.business_requirements, brief_context, effective_context,
+        project_id=request.project_id,
     )
 
     endpoints_by_id = {
@@ -3152,6 +3986,7 @@ def generate_flow_test_cases_standalone(request: FlowGenerateRequest) -> dict:
         raise
     _attach_generation_requirements(
         test_cases, request.business_requirements, brief_context, effective_context,
+        project_id=project_id,
     )
     for tc in test_cases:
         if not tc.get("id"):
@@ -3203,18 +4038,24 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
     effective_context = _compose_generation_requirements(request.business_requirements, brief_context)
     examples = _load_generation_examples(project_id, request.example_test_case_ids, project)
     endpoint_ids = request.endpoint_ids
-    endpoints_data = [_effective_request(item) for item in request.endpoints]
-
-    # Use full endpoint data if provided, otherwise look up from project
-    if endpoints_data:
-        ordered = endpoints_data
+    if endpoint_ids:
+        if len(set(endpoint_ids)) != len(endpoint_ids):
+            raise HTTPException(status_code=422, detail="Endpoint IDs must be unique.")
+        endpoints_by_id = {
+            str(endpoint.get("id")): endpoint
+            for endpoint in project.get("endpoints", [])
+            if endpoint.get("id") is not None
+        }
+        missing_ids = [endpoint_id for endpoint_id in endpoint_ids if endpoint_id not in endpoints_by_id]
+        if missing_ids:
+            raise HTTPException(
+                status_code=404,
+                detail="Saved endpoint(s) not found in project: " + ", ".join(missing_ids),
+            )
+        ordered = [_effective_request(endpoints_by_id[endpoint_id]) for endpoint_id in endpoint_ids]
     else:
-        endpoints = [ep for ep in project["endpoints"] if ep["id"] in endpoint_ids]
-        ordered = []
-        for eid in endpoint_ids:
-            ep = next((e for e in endpoints if e["id"] == eid), None)
-            if ep:
-                ordered.append(_effective_request(ep))
+        # Compatibility with older clients that submit endpoint definitions.
+        ordered = [_effective_request(item) for item in request.endpoints]
 
     if not ordered:
         raise HTTPException(status_code=400, detail="No valid endpoints found. Please add and save endpoints to the project first, or select at least one endpoint.")
@@ -3239,6 +4080,7 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
         raise
     _attach_generation_requirements(
         test_cases, request.business_requirements, brief_context, effective_context,
+        project_id=project_id,
     )
     for tc in test_cases:
         if not tc.get("id"):
@@ -3262,6 +4104,80 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
         effective_generation_context=effective_context,
     )
     return {"test_cases": test_cases, "clarification_questions": trace.get("clarification_questions", []), "coverage_summary": trace.get("coverage_summary"), "activity": activity}
+
+
+def _run_test_case_generation_job(project_id: str, job_id: str) -> None:
+    """Run persisted generation work and store either the complete response or error."""
+    database.update_test_case_generation_job(project_id, job_id, "running")
+    payload = database.get_test_case_generation_job_payload(project_id, job_id)
+    if not isinstance(payload, dict):
+        database.update_test_case_generation_job(project_id, job_id, "failed", error="Generation job payload is unavailable.")
+        return
+    mode = payload.get("mode")
+    body = payload.get("payload", {})
+    try:
+        if mode == "Flow":
+            body["project_id"] = project_id
+            response = generate_flow_test_cases_project(
+                project_id, FlowGenerateRequest.model_validate(body),
+            )
+        elif mode == "Revision":
+            response = create_test_case_revision(
+                project_id, TestCaseRevisionRequest.model_validate(body),
+            )
+        elif mode == "FollowUp":
+            response = follow_up_generation_activity(
+                project_id, GenerationFollowUpRequest.model_validate(body),
+            )
+        else:
+            body["project_id"] = project_id
+            body["mode"] = mode
+            response = generate_test_cases_endpoint(TestCaseGenerateRequest.model_validate(body))
+        database.update_test_case_generation_job(project_id, job_id, "succeeded", result=response)
+        logger.info("Generation job completed project_id=%s job_id=%s mode=%s", project_id, job_id, mode)
+    except HTTPException as exc:
+        message = str(exc.detail)
+        database.update_test_case_generation_job(project_id, job_id, "failed", error=message)
+        logger.exception("Generation job failed project_id=%s job_id=%s mode=%s", project_id, job_id, mode)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        database.update_test_case_generation_job(project_id, job_id, "failed", error=message)
+        logger.exception("Unexpected generation job failure project_id=%s job_id=%s mode=%s", project_id, job_id, mode)
+
+
+@app.post("/api/v1/projects/{project_id}/test-case-generation-jobs", status_code=202)
+def start_test_case_generation_job(
+    project_id: str, request: TestCaseGenerationJobRequest, background_tasks: BackgroundTasks,
+) -> dict:
+    """Queue project generation so browser/proxy request timeouts cannot lose its response."""
+    if database.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    body = dict(request.payload)
+    if request.mode == "Flow":
+        normalized = FlowGenerateRequest.model_validate(body).model_dump()
+    elif request.mode == "Revision":
+        normalized = TestCaseRevisionRequest.model_validate(body).model_dump()
+    elif request.mode == "FollowUp":
+        normalized = GenerationFollowUpRequest.model_validate(body).model_dump()
+    else:
+        body["mode"] = request.mode
+        normalized = TestCaseGenerateRequest.model_validate(body).model_dump()
+    job = database.create_test_case_generation_job(project_id, request.mode, {
+        "mode": request.mode, "payload": normalized,
+    })
+    if job is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    background_tasks.add_task(_run_test_case_generation_job, project_id, job["id"])
+    return job
+
+
+@app.get("/api/v1/projects/{project_id}/test-case-generation-jobs/{job_id}")
+def get_test_case_generation_job(project_id: str, job_id: str) -> dict:
+    """Poll one project-owned generation job for completion or a clear error."""
+    job = database.get_test_case_generation_job(project_id, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Generation job not found")
+    return job
 
 
 @app.post("/api/v1/projects/{project_id}/test-cases/save")
@@ -3395,16 +4311,23 @@ def export_test_cases(
             return ""
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
+    req_map = database.get_business_requirements_map(project_id)
     for tc in paginated:
         is_flow = bool(tc.get("is_flow") or isinstance(tc.get("steps"), list))
         is_general = tc.get("case_kind") == "general"
         request = (tc.get("request") or {}) if not is_flow else {}
+        req_id = tc.get("business_requirement_id")
+        biz_req_text = (
+            req_map.get(str(req_id), {}).get("content", "")
+            if req_id and str(req_id) in req_map
+            else tc.get("business_requirements", "")
+        )
         writer.writerow([
             tc.get("id", ""),
             tc.get("name", ""),
             tc.get("type", ""),
             tc.get("description", ""),
-            tc.get("business_requirements", ""),
+            biz_req_text,
             json_cell(tc.get("technique_tags") or []),
             json_cell(tc.get("requirement_refs") or []),
             is_flow,

@@ -190,8 +190,8 @@ export default function ActivityDetail({
               The model stopped at its token limit, so this response is truncated.
             </Notice>
           )}
-          {summary.error ? <Notice tone="bad">{String(summary.error)}</Notice> : null}
-          {merged.error ? <Notice tone="bad">{String(merged.error)}</Notice> : null}
+          {summary.error ? <Notice tone="bad" inline>{String(summary.error)}</Notice> : null}
+          {merged.error ? <Notice tone="bad" inline>{String(merged.error)}</Notice> : null}
         </div>
       ) : null}
 
@@ -237,25 +237,30 @@ export default function ActivityDetail({
                   <Card className="divide-y divide-line-soft p-0 border-0 bg-transparent">
                     {requirements.map((entry, index) => {
                       const item = recordOf(entry);
+                      const statusRaw = String(item.status || (item.covered ? 'covered' : 'gap')).toLowerCase();
+                      const isCovered = item.covered === true || statusRaw === 'covered';
+                      const tone = isCovered ? 'ok' : statusRaw === 'partial' ? 'info' : 'warn';
+                      const refLabel = item.ref || item.requirement_id;
+                      const reqText = item.statement || item.requirement || item.description;
                       const detail = item.note;
                       return (
                         <div key={String(index)} className="border-b border-line-soft px-3 py-2.5 last:border-b-0">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge tone={item.covered ? 'ok' : 'warn'} dot={false}>
-                              {item.covered ? 'Covered' : 'Gap'}
+                            <Badge tone={tone} dot={false}>
+                              {statusRaw}
                             </Badge>
-                            {item.requirement_id ? (
+                            {refLabel ? (
                               <span className="font-mono text-[9.5px] text-text-mute">
-                                {valueOrNA(item.requirement_id)}
+                                {valueOrNA(refLabel)}
                               </span>
                             ) : null}
                           </div>
                           <p className="mt-1.5 text-[11px] font-medium leading-relaxed text-text">
-                            {valueOrNA(item.requirement || item.description)}
+                            {valueOrNA(reqText)}
                           </p>
                           <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-[10px] leading-relaxed">
                             <span className="font-semibold uppercase tracking-wide text-text-mute">
-                              {item.covered ? 'Evidence' : 'Gap detail'}
+                              {isCovered ? 'Evidence' : 'Gap detail'}
                             </span>
                             <span className="aa-wrap-anywhere text-text-dim">{valueOrNA(detail)}</span>
                           </div>
@@ -270,8 +275,10 @@ export default function ActivityDetail({
                 <SectionCard title="Clarifications">
                   <Card className="divide-y divide-line-soft p-0 border-0 bg-transparent">
                     {questions.map((entry, index) => {
-                      const question = recordOf(entry);
-                      const id = String(question.id || 'question_' + String(index));
+                      const isText = typeof entry === 'string';
+                      const question = isText ? {} : recordOf(entry);
+                      const id = String((!isText && question.id) || 'question_' + String(index));
+                      const questionText = isText ? entry : (question.question || question.text);
                       const answer = typeof answers[id] === 'string' ? String(answers[id]) : '';
                       return (
                         <div key={id} className="border-b border-line-soft px-3 py-2.5 last:border-b-0">
@@ -284,11 +291,15 @@ export default function ActivityDetail({
                             </Badge>
                           </div>
                           <p className="mt-1.5 text-[11px] font-semibold leading-relaxed text-text">
-                            {valueOrNA(question.question || question.text)}
+                            {valueOrNA(questionText)}
                           </p>
                           <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-[10px] leading-relaxed">
-                            <span className="font-semibold uppercase tracking-wide text-text-mute">Context</span>
-                            <span className="aa-wrap-anywhere text-text-dim">{valueOrNA(question.why)}</span>
+                            {!isText && question.why ? (
+                              <>
+                                <span className="font-semibold uppercase tracking-wide text-text-mute">Context</span>
+                                <span className="aa-wrap-anywhere text-text-dim">{valueOrNA(question.why)}</span>
+                              </>
+                            ) : null}
                             <span className="font-semibold uppercase tracking-wide text-text-mute">Answer</span>
                             <span className={cx('aa-wrap-anywhere', answer.trim() ? 'text-ok' : 'text-text-mute')}>
                               {valueOrNA(answer)}
