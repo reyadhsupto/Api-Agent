@@ -3136,6 +3136,31 @@ class Database:
                 return cur.rowcount > 0
             return True
 
+    def get_project_variables(self, project_id: str, collection_id: str | None = None) -> dict[str, str]:
+        """Load merged collection and active environment variables without loading full project data."""
+        merged: dict[str, str] = {}
+        with self.session() as connection:
+            if collection_id:
+                col = _execute(
+                    connection,
+                    "SELECT variables_json FROM collections WHERE id=? AND project_id=?",
+                    (collection_id, project_id),
+                ).fetchone()
+                if col:
+                    for row in self._decode_list(col["variables_json"]):
+                        if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
+                            merged[str(row["key"]).strip()] = str(row.get("value") or "")
+            env = _execute(
+                connection,
+                "SELECT variables_json FROM project_environments WHERE project_id=? AND is_active=TRUE LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if env:
+                for row in self._decode_list(env["variables_json"]):
+                    if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
+                        merged[str(row["key"]).strip()] = str(row.get("value") or "")
+        return merged
+
     # --- Collection Folders & Endpoint Move ---
 
     def create_folder(self, project_id: str, collection_id: str, name: str) -> dict | None:

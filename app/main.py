@@ -863,6 +863,9 @@ def _resolve_project_variables(project_id: str | None, collection_id: str | None
     """Merge collection variables and active environment variables for a project."""
     if not project_id:
         return {}
+    fast_lookup = getattr(database, "get_project_variables", None)
+    if callable(fast_lookup):
+        return fast_lookup(project_id, collection_id)
     project = database.get_project(project_id)
     if not project:
         return {}

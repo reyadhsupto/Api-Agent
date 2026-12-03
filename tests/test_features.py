@@ -159,3 +159,18 @@ def test_change_password_and_profile_routes(monkeypatch):
     )
     assert ok == {"changed": True}
     assert auth.verify_password("newpass123", stored["password_hash"])
+
+
+def test_resolve_project_variables_uses_fast_lookup(monkeypatch):
+    """Verify _resolve_project_variables prefers Database.get_project_variables over get_project."""
+    class FastDb:
+        def get_project_variables(self, project_id, collection_id=None):
+            assert project_id == "p-1"
+            assert collection_id == "c-1"
+            return {"baseUrl": "https://fast.example.com"}
+
+        def get_project(self, _project_id):
+            raise AssertionError("get_project should not be called when get_project_variables exists")
+
+    monkeypatch.setattr(main, "database", FastDb())
+    assert main._resolve_project_variables("p-1", "c-1") == {"baseUrl": "https://fast.example.com"}
