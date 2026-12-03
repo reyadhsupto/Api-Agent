@@ -626,6 +626,31 @@ export default function KnowledgeHubPanel({
                       </div>
                     </details>
                   ) : null}
+                  {(page.prompt_messages?.length || page.raw_response) ? (
+                    <details className="border-t border-line-soft px-2.5 py-1.5">
+                      <summary className="cursor-pointer text-[10.5px] font-semibold text-text-dim">
+                        Prompt &amp; LLM Response
+                      </summary>
+                      <div className="mt-2 flex flex-col gap-2">
+                        {page.prompt_messages?.length ? (
+                          <div>
+                            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Prompt</p>
+                            <pre className="aa-scroll mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-line-soft bg-panel-alt p-2 font-mono text-[10.5px] text-text-dim">
+                              {page.prompt_messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n')}
+                            </pre>
+                          </div>
+                        ) : null}
+                        {page.raw_response ? (
+                          <div>
+                            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">LLM Response</p>
+                            <pre className="aa-scroll mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-line-soft bg-panel-alt p-2 font-mono text-[10.5px] text-text-dim">
+                              {page.raw_response}
+                            </pre>
+                          </div>
+                        ) : null}
+                      </div>
+                    </details>
+                  ) : null}
                 </section>
               ))}
             </div>

@@ -1,20 +1,29 @@
 """PostgreSQL persistence for projects, endpoints, test cases, and executions."""
 
+import hashlib
 import json
+import logging
 import os
 import re
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterator
 
 import psycopg
 from psycopg.rows import dict_row
 
+try:
+    from psycopg_pool import ConnectionPool
+except ImportError:  # pragma: no cover - optional when pooling is disabled
+    ConnectionPool = None
+
+logger = logging.getLogger(__name__)
+
 
 def _now() -> str:
-    """Return a local ISO timestamp for persisted records."""
-    return datetime.now().isoformat()
+    """Return a UTC ISO-8601 timestamp for persisted records."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _execute(connection, query: str, params=()):
@@ -31,7 +40,31 @@ class Database:
             "DATABASE_URL",
             "postgresql://api_agent:api_agent@localhost:5432/api_agent",
         )
+        self.pooling_enabled = os.getenv("DATABASE_POOLING", "false").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        self.pool = None
+        if self.pooling_enabled:
+            if ConnectionPool is None:
+                logger.warning("DATABASE_POOLING is true but psycopg_pool is not installed; using direct connections.")
+                self.pooling_enabled = False
+            else:
+                min_size = max(1, int(os.getenv("DATABASE_POOL_MIN_SIZE", "2")))
+                max_size = max(min_size, int(os.getenv("DATABASE_POOL_MAX_SIZE", "10")))
+                self.pool = ConnectionPool(
+                    self.dsn,
+                    min_size=min_size,
+                    max_size=max_size,
+                    kwargs={"connect_timeout": 10, "row_factory": dict_row},
+                    open=True,
+                )
         self.initialize()
+
+    def close(self) -> None:
+        """Close the PostgreSQL connection pool if enabled."""
+        if self.pool is not None:
+            self.pool.close()
+            self.pool = None
 
     def connect(self) -> psycopg.Connection:
         """Open a PostgreSQL connection that returns rows as dictionaries."""
@@ -39,7 +72,16 @@ class Database:
 
     @contextmanager
     def session(self) -> Iterator[psycopg.Connection]:
-        """Commit or roll back one operation and always close its connection."""
+        """Commit or roll back one operation and always close or return its connection."""
+        if self.pool is not None:
+            with self.pool.connection() as connection:
+                try:
+                    yield connection
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    raise
+            return
         connection = self.connect()
         try:
             yield connection
@@ -320,6 +362,85 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_auth_refresh_expiry
                     ON auth_refresh_tokens(expires_at);
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS project_members (
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL DEFAULT 'editor',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(project_id, user_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_project_members_user
+                    ON project_members(user_id);
+                CREATE TABLE IF NOT EXISTS collection_folders (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_collection_folders_collection
+                    ON collection_folders(collection_id, ordinal);
+                CREATE TABLE IF NOT EXISTS project_environments (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    variables_json TEXT NOT NULL DEFAULT '[]',
+                    is_active BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_project_environments_project
+                    ON project_environments(project_id, name);
+                CREATE TABLE IF NOT EXISTS endpoint_responses (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    endpoint_id TEXT NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    body TEXT NOT NULL DEFAULT '',
+                    elapsed_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_endpoint_responses_endpoint
+                    ON endpoint_responses(endpoint_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS business_requirements (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    content TEXT NOT NULL DEFAULT '',
+                    run_requirements TEXT NOT NULL DEFAULT '',
+                    effective_context TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_business_requirements_hash
+                    ON business_requirements(project_id, content_hash);
+                CREATE TABLE IF NOT EXISTS static_html_pages (
+                    id TEXT PRIMARY KEY,
+                    slug TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    hint TEXT NOT NULL DEFAULT '',
+                    icon TEXT NOT NULL DEFAULT 'file',
+                    serial_order INTEGER NOT NULL DEFAULT 100,
+                    html_content TEXT NOT NULL,
+                    project_ids_json TEXT NOT NULL DEFAULT '[]',
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_static_html_pages_order
+                    ON static_html_pages(serial_order, LOWER(title));
                 """
             for statement in schema.split(";"):
                 if statement.strip():
@@ -329,6 +450,9 @@ class Database:
                 "ALTER TABLE projects ADD COLUMN IF NOT EXISTS generation_order_json TEXT NOT NULL DEFAULT '[]'",
             )
             _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS collection_id TEXT")
+            _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS folder_id TEXT")
+            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS variables_json TEXT NOT NULL DEFAULT '[]'")
+            _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS draft_event_id TEXT")
             _execute(connection, "ALTER TABLE test_case_revisions ADD COLUMN IF NOT EXISTS previous_release_notes TEXT NOT NULL DEFAULT ''")
             _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS sources_json TEXT NOT NULL DEFAULT '[]'")
             _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS endpoint_sources_json TEXT NOT NULL DEFAULT '[]'")
@@ -336,6 +460,7 @@ class Database:
             _execute(connection, "ALTER TABLE project_chat_threads ADD COLUMN IF NOT EXISTS summary_through_ordinal INTEGER NOT NULL DEFAULT -1")
             _execute(connection, "CREATE INDEX IF NOT EXISTS idx_collections_project_order ON collections(project_id, ordinal)")
             _execute(connection, "CREATE INDEX IF NOT EXISTS idx_endpoints_collection_order ON endpoints(collection_id, ordinal)")
+            _execute(connection, "CREATE INDEX IF NOT EXISTS idx_endpoints_folder_order ON endpoints(folder_id, ordinal)")
             _execute(connection, """
                 DO $$ BEGIN
                     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_endpoints_collection') THEN
@@ -344,11 +469,20 @@ class Database:
                     END IF;
                 END $$;
             """)
+            _execute(connection, """
+                DO $$ BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_endpoints_folder') THEN
+                        ALTER TABLE endpoints ADD CONSTRAINT fk_endpoints_folder
+                            FOREIGN KEY (folder_id) REFERENCES collection_folders(id) ON DELETE SET NULL;
+                    END IF;
+                END $$;
+            """)
         self.ensure_default_project()
         self.migrate_legacy_endpoints()
         self.migrate_legacy_chat_briefs()
         self.migrate_approved_knowledge_to_hub()
         self.migrate_general_case_collections()
+        self.migrate_inline_business_requirements()
 
     def migrate_general_case_collections(self) -> None:
         """Seed collection groups from saved General cases without changing cases."""
@@ -592,11 +726,12 @@ class Database:
                 ).fetchone()["next_version"]
                 _execute(connection, "UPDATE project_brief_versions SET is_current=FALSE WHERE scope_id=?", (scope_id,))
                 version = {"id": str(uuid.uuid4()), "scope_id": scope_id, "version_number": number,
-                           "content": content, "source_thread_id": source_thread_id, "created_at": now,
+                           "content": content, "source_thread_id": source_thread_id,
+                           "draft_event_id": draft_event_id, "created_at": now,
                            "is_current": True}
                 _execute(connection,
-                    "INSERT INTO project_brief_versions(id,scope_id,version_number,content,is_current,source_thread_id,created_at) VALUES(?,?,?,?,TRUE,?,?)",
-                    (version["id"], scope_id, number, content, source_thread_id, now),
+                    "INSERT INTO project_brief_versions(id,scope_id,version_number,content,is_current,source_thread_id,draft_event_id,created_at) VALUES(?,?,?,?,TRUE,?,?,?)",
+                    (version["id"], scope_id, number, content, source_thread_id, draft_event_id, now),
                 )
                 _execute(connection, "UPDATE project_brief_scopes SET updated_at=? WHERE id=?", (now, scope_id))
                 saved.append(version)
@@ -988,7 +1123,7 @@ class Database:
             ).fetchone()
             if not collection:
                 return None
-            existing = _execute(connection, "SELECT project_id,collection_id,ordinal FROM endpoints WHERE id=?", (request_id,)).fetchone()
+            existing = _execute(connection, "SELECT project_id,collection_id,folder_id,ordinal FROM endpoints WHERE id=?", (request_id,)).fetchone()
             if existing and existing["project_id"] != project_id:
                 raise ValueError("Request ID already belongs to another project.")
             ordinal = existing["ordinal"] if existing and existing["collection_id"] == collection_id else _execute(
@@ -996,12 +1131,22 @@ class Database:
                 "SELECT COALESCE(MAX(ordinal)+1,0) AS ordinal FROM endpoints WHERE collection_id=?",
                 (collection_id,),
             ).fetchone()["ordinal"]
+            folder_id = item.get("folder_id") if "folder_id" in item else (existing.get("folder_id") if existing else None)
+            if folder_id is not None:
+                folder_ok = _execute(
+                    connection,
+                    "SELECT 1 FROM collection_folders WHERE id=? AND collection_id=? AND project_id=?",
+                    (folder_id, collection_id, project_id),
+                ).fetchone()
+                if not folder_ok:
+                    folder_id = None
+            item["folder_id"] = folder_id
             item["order"] = ordinal
             _execute(
                 connection,
-                "INSERT INTO endpoints(id,project_id,collection_id,ordinal,payload_json) VALUES(?,?,?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET collection_id=excluded.collection_id,ordinal=excluded.ordinal,payload_json=excluded.payload_json",
-                (request_id, project_id, collection_id, ordinal, self._encode(item)),
+                "INSERT INTO endpoints(id,project_id,collection_id,folder_id,ordinal,payload_json) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET collection_id=excluded.collection_id,folder_id=excluded.folder_id,ordinal=excluded.ordinal,payload_json=excluded.payload_json",
+                (request_id, project_id, collection_id, folder_id, ordinal, self._encode(item)),
             )
             now = _now()
             _execute(connection, "UPDATE collections SET updated_at=? WHERE id=?", (now, collection_id))
@@ -1069,7 +1214,7 @@ class Database:
         with self.session() as connection:
             row = _execute(
                 connection,
-                "SELECT id,collection_id,payload_json FROM endpoints WHERE id=? AND project_id=?",
+                "SELECT id,collection_id,folder_id,payload_json FROM endpoints WHERE id=? AND project_id=?",
                 (request_id, project_id),
             ).fetchone()
             if not row:
@@ -1077,7 +1222,25 @@ class Database:
             item = self._decode(row["payload_json"])
             item.update(updates)
             item["collection_id"] = row["collection_id"]
-            _execute(connection, "UPDATE endpoints SET payload_json=? WHERE id=?", (self._encode(item), request_id))
+            if "folder_id" in updates:
+                folder_id = updates.get("folder_id")
+                if folder_id is not None:
+                    folder_ok = _execute(
+                        connection,
+                        "SELECT 1 FROM collection_folders WHERE id=? AND collection_id=? AND project_id=?",
+                        (folder_id, row["collection_id"], project_id),
+                    ).fetchone()
+                    if not folder_ok:
+                        folder_id = None
+                item["folder_id"] = folder_id
+            else:
+                folder_id = row.get("folder_id")
+                item.setdefault("folder_id", folder_id)
+            _execute(
+                connection,
+                "UPDATE endpoints SET folder_id=?, payload_json=? WHERE id=?",
+                (folder_id, self._encode(item), request_id),
+            )
             now = _now()
             _execute(connection, "UPDATE collections SET updated_at=? WHERE id=?", (now, row["collection_id"]))
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
@@ -1240,9 +1403,12 @@ class Database:
             result = dict(project)
             result.pop("is_default", None)
             result["endpoints"] = [
-                self._decode(row["payload_json"])
+                {
+                    **self._decode(row["payload_json"]),
+                    "folder_id": row["folder_id"],
+                }
                 for row in _execute(connection,
-                    "SELECT e.payload_json FROM endpoints e LEFT JOIN collections c ON c.id=e.collection_id "
+                    "SELECT e.payload_json, e.folder_id FROM endpoints e LEFT JOIN collections c ON c.id=e.collection_id "
                     "WHERE e.project_id = ? ORDER BY COALESCE(c.ordinal,0),e.ordinal,e.id",
                     (project_id,),
                 )
@@ -1274,15 +1440,45 @@ class Database:
                 (project_id,),
             ):
                 collection = dict(collection_row)
+                try:
+                    collection["variables"] = json.loads(collection.pop("variables_json", "[]") or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    collection["variables"] = []
+                    collection.pop("variables_json", None)
+                collection["folders"] = [
+                    dict(folder_row)
+                    for folder_row in _execute(
+                        connection,
+                        "SELECT id,project_id,collection_id,name,ordinal,created_at,updated_at "
+                        "FROM collection_folders WHERE collection_id=? ORDER BY ordinal,id",
+                        (collection["id"],),
+                    )
+                ]
                 collection["requests"] = [
-                    self._decode(row["payload_json"])
+                    {**self._decode(row["payload_json"]), "folder_id": row["folder_id"]}
                     for row in _execute(
                         connection,
-                        "SELECT payload_json FROM endpoints WHERE collection_id=? ORDER BY ordinal,id",
+                        "SELECT payload_json, folder_id FROM endpoints WHERE collection_id=? ORDER BY ordinal,id",
                         (collection["id"],),
                     )
                 ]
                 result["collections"].append(collection)
+            result["environments"] = [
+                {
+                    "id": row["id"],
+                    "project_id": row["project_id"],
+                    "name": row["name"],
+                    "is_active": bool(row["is_active"]),
+                    "variables": self._decode_list(row["variables_json"]),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+                for row in _execute(
+                    connection,
+                    "SELECT * FROM project_environments WHERE project_id=? ORDER BY LOWER(name),id",
+                    (project_id,),
+                )
+            ]
             result["test_cases"] = [
                 self._decode(row["payload_json"])
                 for row in _execute(connection,
@@ -2594,3 +2790,730 @@ class Database:
                 "UPDATE auth_refresh_tokens SET revoked=TRUE WHERE token_hash=? AND revoked=FALSE",
                 (token_hash,),
             )
+
+    @staticmethod
+    def _decode_list(value: str | None) -> list:
+        """Decode a JSON array column safely."""
+        try:
+            parsed = json.loads(value or "[]")
+            return parsed if isinstance(parsed, list) else []
+        except (TypeError, json.JSONDecodeError):
+            return []
+
+    # --- RBAC Users & Project ACL ---
+
+    def ensure_bootstrap_super_admin(self, username: str, password_hash: str) -> dict:
+        """Ensure the configured bootstrap super_admin user exists and is active."""
+        now = _now()
+        with self.session() as connection:
+            existing = _execute(
+                connection,
+                "SELECT id,username,password_hash,role,is_active,created_at,updated_at FROM users WHERE username=?",
+                (username,),
+            ).fetchone()
+            if existing:
+                if existing["role"] != "super_admin" or not existing["is_active"]:
+                    _execute(
+                        connection,
+                        "UPDATE users SET role='super_admin', is_active=TRUE, updated_at=? WHERE id=?",
+                        (now, existing["id"]),
+                    )
+                user = dict(existing)
+                user["role"] = "super_admin"
+                user["is_active"] = True
+                return user
+            user_id = str(uuid.uuid4())
+            _execute(
+                connection,
+                "INSERT INTO users(id,username,password_hash,role,is_active,created_at,updated_at) VALUES(?,?,?,'super_admin',TRUE,?,?)",
+                (user_id, username, password_hash, now, now),
+            )
+            return {
+                "id": user_id,
+                "username": username,
+                "password_hash": password_hash,
+                "role": "super_admin",
+                "is_active": True,
+                "created_at": now,
+                "updated_at": now,
+            }
+
+    def get_user_by_username(self, username: str) -> dict | None:
+        """Fetch one user record by username."""
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT id,username,password_hash,role,is_active,created_at,updated_at FROM users WHERE username=?",
+                (username,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_id(self, user_id: str) -> dict | None:
+        """Fetch one user record by ID without password hash."""
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT id,username,role,is_active,created_at,updated_at FROM users WHERE id=?",
+                (user_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_users(self) -> list[dict]:
+        """List all users without exposing password hashes."""
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT id,username,role,is_active,created_at,updated_at FROM users ORDER BY LOWER(username),id",
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def create_user(self, username: str, password_hash: str, role: str = "user") -> dict:
+        """Create a new user account."""
+        now = _now()
+        user_id = str(uuid.uuid4())
+        clean_role = role if role in {"super_admin", "user"} else "user"
+        with self.session() as connection:
+            if _execute(connection, "SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)", (username,)).fetchone():
+                raise ValueError("Username already exists.")
+            _execute(
+                connection,
+                "INSERT INTO users(id,username,password_hash,role,is_active,created_at,updated_at) VALUES(?,?,?,?,TRUE,?,?)",
+                (user_id, username, password_hash, clean_role, now, now),
+            )
+        return {
+            "id": user_id,
+            "username": username,
+            "role": clean_role,
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def update_user(
+        self,
+        user_id: str,
+        role: str | None = None,
+        is_active: bool | None = None,
+        password_hash: str | None = None,
+    ) -> dict | None:
+        """Update user role, active flag, or password hash."""
+        now = _now()
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT id,username,role,is_active,created_at,updated_at FROM users WHERE id=?",
+                (user_id,),
+            ).fetchone()
+            if not row:
+                return None
+            next_role = role if role in {"super_admin", "user"} else row["role"]
+            next_active = bool(row["is_active"]) if is_active is None else bool(is_active)
+            if password_hash:
+                _execute(
+                    connection,
+                    "UPDATE users SET role=?, is_active=?, password_hash=?, updated_at=? WHERE id=?",
+                    (next_role, next_active, password_hash, now, user_id),
+                )
+            else:
+                _execute(
+                    connection,
+                    "UPDATE users SET role=?, is_active=?, updated_at=? WHERE id=?",
+                    (next_role, next_active, now, user_id),
+                )
+            return {
+                "id": row["id"],
+                "username": row["username"],
+                "role": next_role,
+                "is_active": next_active,
+                "created_at": row["created_at"],
+                "updated_at": now,
+            }
+
+    def delete_user(self, user_id: str) -> bool:
+        """Delete a user account by ID."""
+        with self.session() as connection:
+            cur = _execute(connection, "DELETE FROM users WHERE id=?", (user_id,))
+            return cur.rowcount > 0
+
+    def get_user_project_role(self, project_id: str, user_id: str) -> str | None:
+        """Return a user's ACL role ('owner', 'editor', 'viewer') on a project, or None."""
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT role FROM project_members WHERE project_id=? AND user_id=?",
+                (project_id, user_id),
+            ).fetchone()
+            return str(row["role"]) if row else None
+
+    def list_projects_for_user(self, user_id: str, is_super_admin: bool) -> list[dict]:
+        """List projects accessible to the given user."""
+        all_projects = self.list_projects()
+        if is_super_admin:
+            return all_projects
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT project_id, role FROM project_members WHERE user_id=?",
+                (user_id,),
+            ).fetchall()
+            role_by_project = {str(r["project_id"]): str(r["role"]) for r in rows}
+        return [
+            {**p, "member_role": role_by_project[p["id"]]}
+            for p in all_projects
+            if p["id"] in role_by_project
+        ]
+
+    def list_project_members(self, project_id: str) -> list[dict] | None:
+        """List all ACL members for a project."""
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(
+                connection,
+                "SELECT pm.project_id, pm.user_id, u.username, u.role AS global_role, pm.role, pm.created_at "
+                "FROM project_members pm JOIN users u ON u.id=pm.user_id "
+                "WHERE pm.project_id=? ORDER BY LOWER(u.username)",
+                (project_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def set_project_member(self, project_id: str, user_id: str, role: str) -> dict | None:
+        """Grant or update a user's project membership role."""
+        clean_role = role if role in {"owner", "editor", "viewer"} else "editor"
+        now = _now()
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            user = _execute(connection, "SELECT id,username,role FROM users WHERE id=?", (user_id,)).fetchone()
+            if not user:
+                return None
+            _execute(
+                connection,
+                "INSERT INTO project_members(project_id,user_id,role,created_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(project_id,user_id) DO UPDATE SET role=excluded.role",
+                (project_id, user_id, clean_role, now),
+            )
+            return {
+                "project_id": project_id,
+                "user_id": user_id,
+                "username": user["username"],
+                "global_role": user["role"],
+                "role": clean_role,
+                "created_at": now,
+            }
+
+    def remove_project_member(self, project_id: str, user_id: str) -> bool:
+        """Remove a user's access to a project."""
+        with self.session() as connection:
+            cur = _execute(
+                connection,
+                "DELETE FROM project_members WHERE project_id=? AND user_id=?",
+                (project_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    # --- Collection Variables & Project Environments ---
+
+    def update_collection_variables(
+        self, project_id: str, collection_id: str, variables: list[dict],
+    ) -> dict | None:
+        """Replace a collection's variables list."""
+        now = _now()
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT id,name FROM collections WHERE id=? AND project_id=?",
+                (collection_id, project_id),
+            ).fetchone()
+            if not row:
+                return None
+            _execute(
+                connection,
+                "UPDATE collections SET variables_json=?, updated_at=? WHERE id=?",
+                (self._encode(variables), now, collection_id),
+            )
+            return {"id": collection_id, "project_id": project_id, "variables": variables, "updated_at": now}
+
+    def list_environments(self, project_id: str) -> list[dict] | None:
+        """List all environments for a project."""
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(
+                connection,
+                "SELECT * FROM project_environments WHERE project_id=? ORDER BY LOWER(name),id",
+                (project_id,),
+            ).fetchall()
+            return [
+                {
+                    "id": row["id"],
+                    "project_id": row["project_id"],
+                    "name": row["name"],
+                    "is_active": bool(row["is_active"]),
+                    "variables": self._decode_list(row["variables_json"]),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+                for row in rows
+            ]
+
+    def create_environment(self, project_id: str, name: str, variables: list[dict] | None = None) -> dict | None:
+        """Create a new environment inside a project."""
+        now = _now()
+        env_id = str(uuid.uuid4())
+        vars_list = variables or []
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            _execute(
+                connection,
+                "INSERT INTO project_environments(id,project_id,name,variables_json,is_active,created_at,updated_at) "
+                "VALUES(?,?,?,?,FALSE,?,?)",
+                (env_id, project_id, name.strip(), self._encode(vars_list), now, now),
+            )
+            return {
+                "id": env_id,
+                "project_id": project_id,
+                "name": name.strip(),
+                "is_active": False,
+                "variables": vars_list,
+                "created_at": now,
+                "updated_at": now,
+            }
+
+    def update_environment(
+        self, project_id: str, env_id: str, name: str | None = None, variables: list[dict] | None = None,
+    ) -> dict | None:
+        """Update an environment's name and/or variables."""
+        now = _now()
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT * FROM project_environments WHERE id=? AND project_id=?",
+                (env_id, project_id),
+            ).fetchone()
+            if not row:
+                return None
+            next_name = name.strip() if name is not None and name.strip() else row["name"]
+            next_vars = variables if variables is not None else self._decode_list(row["variables_json"])
+            _execute(
+                connection,
+                "UPDATE project_environments SET name=?, variables_json=?, updated_at=? WHERE id=?",
+                (next_name, self._encode(next_vars), now, env_id),
+            )
+            return {
+                "id": env_id,
+                "project_id": project_id,
+                "name": next_name,
+                "is_active": bool(row["is_active"]),
+                "variables": next_vars,
+                "created_at": row["created_at"],
+                "updated_at": now,
+            }
+
+    def delete_environment(self, project_id: str, env_id: str) -> bool:
+        """Delete an environment from a project."""
+        with self.session() as connection:
+            cur = _execute(
+                connection,
+                "DELETE FROM project_environments WHERE id=? AND project_id=?",
+                (env_id, project_id),
+            )
+            return cur.rowcount > 0
+
+    def activate_environment(self, project_id: str, env_id: str | None) -> bool:
+        """Set one environment active (or deactivate all when env_id is None)."""
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return False
+            _execute(connection, "UPDATE project_environments SET is_active=FALSE WHERE project_id=?", (project_id,))
+            if env_id:
+                cur = _execute(
+                    connection,
+                    "UPDATE project_environments SET is_active=TRUE WHERE id=? AND project_id=?",
+                    (env_id, project_id),
+                )
+                return cur.rowcount > 0
+            return True
+
+    # --- Collection Folders & Endpoint Move ---
+
+    def create_folder(self, project_id: str, collection_id: str, name: str) -> dict | None:
+        """Create a folder inside a collection."""
+        now = _now()
+        folder_id = str(uuid.uuid4())
+        with self.session() as connection:
+            if not _execute(
+                connection,
+                "SELECT 1 FROM collections WHERE id=? AND project_id=?",
+                (collection_id, project_id),
+            ).fetchone():
+                return None
+            ordinal = _execute(
+                connection,
+                "SELECT COALESCE(MAX(ordinal)+1,0) AS ordinal FROM collection_folders WHERE collection_id=?",
+                (collection_id,),
+            ).fetchone()["ordinal"]
+            _execute(
+                connection,
+                "INSERT INTO collection_folders(id,project_id,collection_id,name,ordinal,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (folder_id, project_id, collection_id, name.strip(), ordinal, now, now),
+            )
+            return {
+                "id": folder_id,
+                "project_id": project_id,
+                "collection_id": collection_id,
+                "name": name.strip(),
+                "ordinal": ordinal,
+                "created_at": now,
+                "updated_at": now,
+            }
+
+    def update_folder(self, project_id: str, collection_id: str, folder_id: str, name: str) -> dict | None:
+        """Rename a folder inside a collection."""
+        now = _now()
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT * FROM collection_folders WHERE id=? AND collection_id=? AND project_id=?",
+                (folder_id, collection_id, project_id),
+            ).fetchone()
+            if not row:
+                return None
+            _execute(
+                connection,
+                "UPDATE collection_folders SET name=?, updated_at=? WHERE id=?",
+                (name.strip(), now, folder_id),
+            )
+            return {**dict(row), "name": name.strip(), "updated_at": now}
+
+    def delete_folder(self, project_id: str, collection_id: str, folder_id: str) -> bool:
+        """Delete a folder and move its endpoints back to the collection root."""
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT 1 FROM collection_folders WHERE id=? AND collection_id=? AND project_id=?",
+                (folder_id, collection_id, project_id),
+            ).fetchone()
+            if not row:
+                return False
+            endpoints = _execute(
+                connection,
+                "SELECT id,payload_json FROM endpoints WHERE folder_id=? AND collection_id=?",
+                (folder_id, collection_id),
+            ).fetchall()
+            for ep in endpoints:
+                payload = self._decode(ep["payload_json"])
+                payload["folder_id"] = None
+                _execute(
+                    connection,
+                    "UPDATE endpoints SET folder_id=NULL, payload_json=? WHERE id=?",
+                    (self._encode(payload), ep["id"]),
+                )
+            _execute(connection, "DELETE FROM collection_folders WHERE id=?", (folder_id,))
+            return True
+
+    def move_endpoint(
+        self, project_id: str, collection_id: str, endpoint_id: str, folder_id: str | None,
+    ) -> dict | None:
+        """Move an endpoint between collection root and folders within a collection."""
+        return self.update_request(project_id, endpoint_id, {"folder_id": folder_id})
+
+    # --- Endpoint Saved Responses ---
+
+    def list_endpoint_responses(self, project_id: str, endpoint_id: str) -> list[dict] | None:
+        """List saved responses for a specific endpoint."""
+        with self.session() as connection:
+            if not _execute(
+                connection,
+                "SELECT 1 FROM endpoints WHERE id=? AND project_id=?",
+                (endpoint_id, project_id),
+            ).fetchone():
+                return None
+            rows = _execute(
+                connection,
+                "SELECT * FROM endpoint_responses WHERE endpoint_id=? AND project_id=? ORDER BY created_at DESC",
+                (endpoint_id, project_id),
+            ).fetchall()
+            result = []
+            for row in rows:
+                try:
+                    headers = json.loads(row["headers_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    headers = {}
+                result.append({
+                    "id": row["id"],
+                    "project_id": row["project_id"],
+                    "endpoint_id": row["endpoint_id"],
+                    "name": row["name"],
+                    "status_code": row["status_code"],
+                    "headers": headers,
+                    "body": row["body"],
+                    "elapsed_ms": row["elapsed_ms"],
+                    "created_at": row["created_at"],
+                })
+            return result
+
+    def save_endpoint_response(self, project_id: str, endpoint_id: str, response_data: dict) -> dict | None:
+        """Save an HTTP response example linked to a saved endpoint."""
+        now = _now()
+        resp_id = str(uuid.uuid4())
+        with self.session() as connection:
+            if not _execute(
+                connection,
+                "SELECT 1 FROM endpoints WHERE id=? AND project_id=?",
+                (endpoint_id, project_id),
+            ).fetchone():
+                return None
+            headers = response_data.get("headers") or {}
+            body = response_data.get("body")
+            body_text = body if isinstance(body, str) else self._encode(body) if body is not None else ""
+            name = str(response_data.get("name") or f"Response {response_data.get('status_code', 200)}").strip()
+            status_code = int(response_data.get("status_code") or 0)
+            elapsed_ms = float(response_data.get("elapsed_ms") or 0)
+            _execute(
+                connection,
+                "INSERT INTO endpoint_responses(id,project_id,endpoint_id,name,status_code,headers_json,body,elapsed_ms,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (resp_id, project_id, endpoint_id, name, status_code, self._encode(headers), body_text, elapsed_ms, now),
+            )
+            return {
+                "id": resp_id,
+                "project_id": project_id,
+                "endpoint_id": endpoint_id,
+                "name": name,
+                "status_code": status_code,
+                "headers": headers,
+                "body": body_text,
+                "elapsed_ms": elapsed_ms,
+                "created_at": now,
+            }
+
+    def delete_endpoint_response(self, project_id: str, endpoint_id: str, response_id: str) -> bool:
+        """Delete one saved response for an endpoint."""
+        with self.session() as connection:
+            cur = _execute(
+                connection,
+                "DELETE FROM endpoint_responses WHERE id=? AND endpoint_id=? AND project_id=?",
+                (response_id, endpoint_id, project_id),
+            )
+            return cur.rowcount > 0
+
+    # --- Normalized Business Requirements ---
+
+    def upsert_business_requirement(
+        self,
+        project_id: str,
+        content: str = "",
+        run_requirements: str = "",
+        effective_context: str = "",
+    ) -> str:
+        """Store or reuse a deduplicated business requirement snapshot and return its ID."""
+        raw = json.dumps(
+            {
+                "content": content or "",
+                "run_requirements": run_requirements or "",
+                "effective_context": effective_context or "",
+            },
+            sort_keys=True,
+        )
+        content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        with self.session() as connection:
+            existing = _execute(
+                connection,
+                "SELECT id FROM business_requirements WHERE project_id=? AND content_hash=?",
+                (project_id, content_hash),
+            ).fetchone()
+            if existing:
+                return str(existing["id"])
+            req_id = str(uuid.uuid4())
+            _execute(
+                connection,
+                "INSERT INTO business_requirements(id,project_id,content,run_requirements,effective_context,content_hash,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (req_id, project_id, content or "", run_requirements or "", effective_context or "", content_hash, _now()),
+            )
+            return req_id
+
+    def get_business_requirements_map(self, project_id: str) -> dict[str, dict]:
+        """Return all business requirement snapshots for a project keyed by ID."""
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT id,content,run_requirements,effective_context,created_at FROM business_requirements WHERE project_id=?",
+                (project_id,),
+            ).fetchall()
+            return {str(row["id"]): dict(row) for row in rows}
+
+    def migrate_inline_business_requirements(self) -> None:
+        """Move inline business_requirements from test_cases.payload_json into business_requirements table."""
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT id,project_id,payload_json FROM test_cases",
+            ).fetchall()
+            for row in rows:
+                payload = self._decode(row["payload_json"])
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("business_requirement_id"):
+                    continue
+                content = str(payload.get("business_requirements") or "")
+                run_req = str(payload.get("run_business_requirements") or "")
+                eff_ctx = str(payload.get("effective_generation_context") or "")
+                if not (content or run_req or eff_ctx):
+                    continue
+                raw = json.dumps(
+                    {
+                        "content": content,
+                        "run_requirements": run_req,
+                        "effective_context": eff_ctx,
+                    },
+                    sort_keys=True,
+                )
+                content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                existing = _execute(
+                    connection,
+                    "SELECT id FROM business_requirements WHERE project_id=? AND content_hash=?",
+                    (row["project_id"], content_hash),
+                ).fetchone()
+                if existing:
+                    req_id = str(existing["id"])
+                else:
+                    req_id = str(uuid.uuid4())
+                    _execute(
+                        connection,
+                        "INSERT INTO business_requirements(id,project_id,content,run_requirements,effective_context,content_hash,created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (req_id, row["project_id"], content, run_req, eff_ctx, content_hash, _now()),
+                    )
+                payload["business_requirement_id"] = req_id
+                payload.pop("business_requirements", None)
+                payload.pop("run_business_requirements", None)
+                payload.pop("effective_generation_context", None)
+                _execute(
+                    connection,
+                    "UPDATE test_cases SET payload_json=? WHERE id=?",
+                    (self._encode(payload), row["id"]),
+                )
+
+    # --- DB-Backed Static HTML Sidebar Pages ---
+
+    def _decode_static_page(self, row: dict, include_html: bool = False) -> dict:
+        """Convert a static_html_pages DB row into an API dict."""
+        item = {
+            "id": row["id"],
+            "slug": row["slug"],
+            "title": row["title"],
+            "hint": row["hint"],
+            "icon": row["icon"] or "file",
+            "serial_order": int(row["serial_order"]),
+            "project_ids": [str(p) for p in self._decode_list(row["project_ids_json"])],
+            "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if include_html:
+            item["html_content"] = row["html_content"]
+        return item
+
+    def list_static_html_pages(
+        self,
+        project_id: str | None = None,
+        include_disabled: bool = False,
+        include_html: bool = False,
+    ) -> list[dict]:
+        """List DB-backed static HTML pages ordered by serial_order and title."""
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT * FROM static_html_pages ORDER BY serial_order ASC, LOWER(title) ASC, id ASC",
+            ).fetchall()
+        pages = []
+        for row in rows:
+            page = self._decode_static_page(row, include_html=include_html)
+            if not include_disabled and not page["enabled"]:
+                continue
+            if project_id and page["project_ids"] and project_id not in page["project_ids"]:
+                continue
+            pages.append(page)
+        return pages
+
+    def get_static_html_page(self, slug: str) -> dict | None:
+        """Fetch one DB-backed static HTML page (with html_content) by slug."""
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT * FROM static_html_pages WHERE slug=?",
+                (slug,),
+            ).fetchone()
+            return self._decode_static_page(row, include_html=True) if row else None
+
+    def save_static_html_page(
+        self,
+        slug: str,
+        title: str,
+        html_content: str,
+        hint: str = "",
+        icon: str = "file",
+        serial_order: int = 100,
+        project_ids: list[str] | None = None,
+        enabled: bool = True,
+        page_id: str | None = None,
+    ) -> dict:
+        """Create or update a DB-backed static HTML page."""
+        now = _now()
+        clean_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", slug.strip()).strip("-").lower()
+        if not clean_slug:
+            raise ValueError("A valid slug or name is required.")
+        if not html_content.strip():
+            raise ValueError("HTML content cannot be empty.")
+        pids = [str(p) for p in (project_ids or []) if str(p).strip()]
+        with self.session() as connection:
+            if page_id:
+                existing = _execute(
+                    connection,
+                    "SELECT id,created_at FROM static_html_pages WHERE id=?",
+                    (page_id,),
+                ).fetchone()
+                if not existing:
+                    raise KeyError("Static page not found.")
+                conflict = _execute(
+                    connection,
+                    "SELECT 1 FROM static_html_pages WHERE slug=? AND id<>?",
+                    (clean_slug, page_id),
+                ).fetchone()
+                if conflict:
+                    raise ValueError(f"Slug '{clean_slug}' is already in use.")
+                _execute(
+                    connection,
+                    "UPDATE static_html_pages SET slug=?, title=?, hint=?, icon=?, serial_order=?, "
+                    "html_content=?, project_ids_json=?, enabled=?, updated_at=? WHERE id=?",
+                    (
+                        clean_slug, title.strip(), hint.strip(), icon.strip() or "file",
+                        int(serial_order), html_content, self._encode(pids), bool(enabled), now, page_id,
+                    ),
+                )
+                row = _execute(connection, "SELECT * FROM static_html_pages WHERE id=?", (page_id,)).fetchone()
+                return self._decode_static_page(row, include_html=True)
+            if _execute(connection, "SELECT 1 FROM static_html_pages WHERE slug=?", (clean_slug,)).fetchone():
+                raise ValueError(f"Slug '{clean_slug}' is already in use.")
+            new_id = str(uuid.uuid4())
+            _execute(
+                connection,
+                "INSERT INTO static_html_pages(id,slug,title,hint,icon,serial_order,html_content,project_ids_json,enabled,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    new_id, clean_slug, title.strip(), hint.strip(), icon.strip() or "file",
+                    int(serial_order), html_content, self._encode(pids), bool(enabled), now, now,
+                ),
+            )
+            row = _execute(connection, "SELECT * FROM static_html_pages WHERE id=?", (new_id,)).fetchone()
+            return self._decode_static_page(row, include_html=True)
+
+    def delete_static_html_page(self, page_id: str) -> bool:
+        """Delete a DB-backed static HTML page."""
+        with self.session() as connection:
+            cur = _execute(connection, "DELETE FROM static_html_pages WHERE id=?", (page_id,))
+            return cur.rowcount > 0

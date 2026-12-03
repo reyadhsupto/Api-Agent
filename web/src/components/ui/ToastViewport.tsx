@@ -44,15 +44,20 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: numbe
   const startedAt = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pauseReasons = useRef(new Set<string>());
+  const [paused, setPaused] = useState(false);
 
   const schedule = useCallback(() => {
     if (timer.current || pauseReasons.current.size > 0) return;
     startedAt.current = Date.now();
-    timer.current = setTimeout(() => onDismiss(item.id), remaining.current);
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      onDismiss(item.id);
+    }, remaining.current);
   }, [item.id, onDismiss]);
 
   const pause = useCallback((reason: string) => {
     pauseReasons.current.add(reason);
+    setPaused(true);
     if (!timer.current) return;
     clearTimeout(timer.current);
     timer.current = null;
@@ -61,13 +66,19 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: numbe
 
   const resume = useCallback((reason: string) => {
     pauseReasons.current.delete(reason);
-    if (pauseReasons.current.size === 0) schedule();
+    if (pauseReasons.current.size === 0) {
+      setPaused(false);
+      schedule();
+    }
   }, [schedule]);
 
   useEffect(() => {
     schedule();
     return () => {
-      if (timer.current) clearTimeout(timer.current);
+      if (timer.current) {
+        clearTimeout(timer.current);
+        timer.current = null;
+      }
     };
   }, [schedule]);
 
@@ -100,7 +111,10 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: numbe
           <Icon name="close" size={13} />
         </button>
       </div>
-      <div className={`aa-toast-progress absolute inset-x-0 bottom-0 h-[2px] origin-left ${item.tone === 'success' ? 'bg-ok' : 'bg-bad'}`} />
+      <div
+        style={{ animationPlayState: paused ? 'paused' : 'running' }}
+        className={`aa-toast-progress absolute inset-x-0 bottom-0 h-[2px] origin-left ${item.tone === 'success' ? 'bg-ok' : 'bg-bad'}`}
+      />
     </div>
   );
 }

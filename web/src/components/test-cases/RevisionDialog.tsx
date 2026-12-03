@@ -8,7 +8,7 @@ import {
 import { formatTimestamp, truncate } from '@/lib/format';
 import { createRevision, listActivities } from '@/lib/revisions';
 import type {
-  BriefScope, ChatThread, GenerationActivity, SavedRequest, TestCase,
+  BriefScope, ChatThread, GenerationActivity, GenerationResponse, SavedRequest, TestCase,
 } from '@/types/api';
 
 /** One baseline group in the dialog. */
@@ -61,7 +61,7 @@ export default function RevisionDialog({
   briefs: BriefScope[];
   threads: ChatThread[];
   unsavedCount: number;
-  onCreated: (cases: TestCase[]) => Promise<void> | void;
+  onCreated: (result: GenerationResponse) => Promise<void> | void;
 }) {
   const [activities, setActivities] = useState<GenerationActivity[]>([]);
   const [loading, setLoading] = useState(false);

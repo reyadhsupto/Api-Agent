@@ -24,6 +24,8 @@ export interface ApiRequest {
   query_params: Record<string, unknown>;
   body?: string | Record<string, unknown> | unknown[] | null;
   timeout_seconds?: number;
+  project_id?: string;
+  collection_id?: string;
 }
 
 /** A request saved in a collection. */
@@ -43,7 +45,19 @@ export interface SavedRequest {
   source_excerpt?: string;
   deprecated?: boolean;
   collection_id?: string;
+  folder_id?: string | null;
   [key: string]: unknown;
+}
+
+/** A folder inside a collection. */
+export interface CollectionFolder {
+  id: string;
+  project_id: string;
+  collection_id: string;
+  name: string;
+  ordinal: number;
+  created_at?: string;
+  updated_at?: string;
 }
 
 /** A saved request collection. */
@@ -51,7 +65,33 @@ export interface Collection {
   id: string;
   name: string;
   requests: SavedRequest[];
+  folders?: CollectionFolder[];
+  variables?: ValueRow[];
   [key: string]: unknown;
+}
+
+/** A project environment containing variables. */
+export interface ProjectEnvironment {
+  id: string;
+  project_id: string;
+  name: string;
+  is_active: boolean;
+  variables: ValueRow[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** A saved response example for an endpoint. */
+export interface EndpointResponse {
+  id: string;
+  project_id: string;
+  endpoint_id: string;
+  name: string;
+  status_code: number;
+  headers: Record<string, string>;
+  body: string;
+  elapsed_ms: number;
+  created_at: string;
 }
 
 /** One assertion instance. */
@@ -172,6 +212,7 @@ export interface Project {
   created_at?: string;
   updated_at?: string;
   collections?: Collection[];
+  environments?: ProjectEnvironment[];
   general_case_collections?: Array<{ id: string; name: string; created_at?: string }>;
   endpoints?: SavedRequest[];
   test_cases?: TestCase[];
@@ -248,18 +289,22 @@ export interface KnowledgeHubVersion {
 }
 
 /** One clarifications question returned with a generation result. */
-export interface ClarificationQuestion {
+export type ClarificationQuestion = string | {
   id?: string;
   question?: string;
   why?: string;
   text?: string;
   [key: string]: unknown;
-}
+};
 
 /** One requirement and whether the generated suite covers it. */
 export interface RequirementCoverage {
+  ref?: string;
+  statement?: string;
+  status?: string;
   requirement?: string;
   requirement_id?: string;
+  description?: string;
   covered?: boolean;
   note?: string;
   case_ids?: string[];
@@ -270,6 +315,7 @@ export interface RequirementCoverage {
 export interface CoverageSummary {
   requirements?: RequirementCoverage[];
   unsupported_claims?: string[];
+  unsupported_coverage?: string[];
   note?: string;
   [key: string]: unknown;
 }
@@ -392,6 +438,7 @@ export interface BriefVersion {
   version_number: number;
   content: string;
   source_thread_id?: string | null;
+  draft_event_id?: string | null;
   is_current?: boolean;
   created_at?: string;
   [key: string]: unknown;
@@ -416,6 +463,8 @@ export interface HubDraftPage {
   prior_content_retained?: boolean;
   prior_content_truncated_in_prompt?: boolean;
   provider_metadata?: Record<string, unknown>;
+  prompt_messages?: Array<{ role: string; content: string }>;
+  raw_response?: string;
   [key: string]: unknown;
 }
 

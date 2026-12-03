@@ -3,7 +3,6 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useRouter } from 'next/navigation';
 
 import Icon, { type IconName } from '@/components/ui/Icon';
 import { Badge, Button, Input, Modal, cx } from '@/components/ui/primitives';
@@ -16,6 +15,17 @@ interface NavEntry {
   href: string;
   icon: IconName;
   hint: string;
+}
+
+const ALLOWED_TOOL_ICONS = new Set<IconName>([
+  'file', 'plug', 'flask', 'layers', 'code', 'database', 'pulse', 'info', 'home', 'chat',
+]);
+
+interface StaticPageEntry {
+  slug: string;
+  title: string;
+  hint: string;
+  icon?: string;
 }
 
 const NAV: NavEntry[] = [
@@ -36,7 +46,6 @@ const NAV: NavEntry[] = [
  */
 export default function Sidebar() {
   const pathname = usePathname();
-  const router = useRouter();
   const { projects, selectedProjectId, setSelectedProjectId, isLoading, refreshProjects } = useProject();
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
@@ -45,10 +54,22 @@ export default function Sidebar() {
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [projectFlowOpen, setProjectFlowOpen] = useState(false);
   const [projectSearch, setProjectSearch] = useState('');
+  const [userRole, setUserRole] = useState<string>('');
+  const [staticPages, setStaticPages] = useState<StaticPageEntry[]>([]);
 
   useEffect(() => {
     setCollapsed(window.localStorage.getItem('aa-sidebar-collapsed') === 'true');
+    api.get<{ username: string; role?: string }>('/api/v1/auth/me')
+      .then((me) => setUserRole(me?.role || ''))
+      .catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    const query = selectedProjectId ? `?project_id=${encodeURIComponent(selectedProjectId)}` : '';
+    api.get<StaticPageEntry[]>(`/api/v1/static-pages${query}`)
+      .then((items) => setStaticPages(Array.isArray(items) ? items : []))
+      .catch(() => undefined);
+  }, [selectedProjectId]);
 
   /** Persist the rail mode so navigation stays predictable after reload. */
   const toggleCollapsed = () => {
@@ -56,12 +77,6 @@ export default function Sidebar() {
       window.localStorage.setItem('aa-sidebar-collapsed', String(!value));
       return !value;
     });
-  };
-
-  /** Sign out through the same-origin auth handler. */
-  const signOut = async () => {
-    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
-    router.replace('/login');
   };
 
   /** Create a project from the rail and select it. */
@@ -221,7 +236,78 @@ export default function Sidebar() {
               </li>
             );
           })}
+          {userRole === 'super_admin' ? (
+            <li>
+              <Link
+                href="/workspace/admin"
+                aria-current={pathname === '/workspace/admin' ? 'page' : undefined}
+                title={collapsed ? 'Admin · Users & Project ACL' : undefined}
+                aria-label={collapsed ? 'Admin' : undefined}
+                className={cx(
+                  'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
+                  collapsed && 'justify-center px-1',
+                  'overflow-hidden',
+                  pathname === '/workspace/admin'
+                    ? 'border-line-accent bg-accent-soft text-text'
+                    : 'border-transparent text-text-dim hover:bg-hover hover:text-text',
+                )}
+              >
+                <div className="shrink-0"><Icon name="layers" size={15} /></div>
+                {!collapsed && (
+                  <span className="min-w-0 overflow-hidden">
+                    <span className="block truncate text-[12.5px] font-semibold">Admin</span>
+                    <span className="block truncate text-[10.5px] text-text-mute">Users &amp; Project ACL</span>
+                  </span>
+                )}
+              </Link>
+            </li>
+          ) : null}
         </ul>
+        {staticPages.length > 0 ? (
+          <div className="mt-3 border-t border-line-soft pt-2">
+            {!collapsed ? (
+              <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-[0.09em] text-text-mute">
+                Tools
+              </p>
+            ) : null}
+            <ul className="flex flex-col gap-0.5">
+              {staticPages.map((page) => {
+                const href = `/workspace/tools/${encodeURIComponent(page.slug)}`;
+                const active = pathname === href;
+                return (
+                  <li key={page.slug}>
+                    <Link
+                      href={href}
+                      aria-current={active ? 'page' : undefined}
+                      title={collapsed ? `${page.title} · ${page.hint}` : undefined}
+                      className={cx(
+                        'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
+                        collapsed && 'justify-center px-1',
+                        'overflow-hidden',
+                        active
+                          ? 'border-line-accent bg-accent-soft text-text'
+                          : 'border-transparent text-text-dim hover:bg-hover hover:text-text',
+                      )}
+                    >
+                      <div className="shrink-0">
+                        <Icon
+                          name={ALLOWED_TOOL_ICONS.has(page.icon as IconName) ? (page.icon as IconName) : 'file'}
+                          size={15}
+                        />
+                      </div>
+                      {!collapsed && (
+                        <span className="min-w-0 overflow-hidden">
+                          <span className="block truncate text-[12.5px] font-semibold">{page.title}</span>
+                          <span className="block truncate text-[10.5px] text-text-mute">{page.hint}</span>
+                        </span>
+                      )}
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ) : null}
       </nav>
 
       <div className={cx('border-t border-line py-2', collapsed ? 'px-2' : 'px-3')}>
@@ -246,16 +332,6 @@ export default function Sidebar() {
           <Button small icon="chevronRight" onClick={toggleCollapsed} aria-label="Expand sidebar" className="mb-2 w-full" />
         ) : null}
         <ThemeToggle compact={collapsed} />
-        <Button
-          small
-          icon="close"
-          title="Sign out"
-          aria-label="Sign out"
-          onClick={() => void signOut()}
-          className={collapsed ? 'w-full' : 'mt-2 w-full'}
-        >
-          {!collapsed ? 'Sign out' : null}
-        </Button>
         {!collapsed && (
           <p className="mt-2 text-[10px] text-text-mute">v0.2.0 / FastAPI + Next.js</p>
         )}
@@ -318,7 +394,7 @@ export default function Sidebar() {
         <div className="grid gap-3 sm:grid-cols-2">
           {[
             { step: '1', title: 'Home', text: 'Choose a project and get an overview of its testing workspace.' },
-            { step: '2', title: 'API Workspace', text: 'Create collections, import API definitions, edit requests, inspect responses, and discover dependent flows.' },
+            { step: '2', title: 'API Workspace', text: 'Create collections & folders, upload docs (PDF, DOCX, Markdown, TXT) or import OpenAPI/Postman collections, edit requests, inspect responses, and discover dependent flows.' },
             { step: '3', title: 'Test Cases', text: 'Select endpoints, add run-specific requirements, generate independent cases or flows, edit them, and execute tests.' },
             { step: '4', title: 'Project Chat', text: 'Discuss product behavior and uncertainties. Review conversation context, prepare Knowledge Hub updates, and save approved project knowledge.' },
             { step: '5', title: 'Activity', text: 'Inspect generation and Knowledge Hub activity, including prompts, model responses, saved versions, and outcomes.' },

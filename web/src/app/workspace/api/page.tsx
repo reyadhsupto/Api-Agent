@@ -10,10 +10,16 @@ import {
   Notice, Select, Spinner, StatusPill, Tabs, Textarea, cx,
 } from '@/components/ui/primitives';
 import Icon from '@/components/ui/Icon';
+import ResponseTree, { beautifyXml } from '@/components/ui/ResponseTree';
+import { showToast } from '@/components/ui/toast';
 import { useProject } from '@/context/ProjectContext';
 import { ApiError, LLM_TIMEOUT_MS, api, apiDownload } from '@/lib/api';
-import { formatBytes, formatLatency, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
-import type { ApiRequest, Assertions, Collection, HttpMethod, HttpResult, ParsedCurl, SavedRequest, ValueRow } from '@/types/api';
+import { buildCurlCommand } from '@/lib/curl';
+import { formatBytes, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
+import type {
+  ApiRequest, Assertions, Collection, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
+  ParsedCurl, ProjectEnvironment, SavedRequest, ValueRow,
+} from '@/types/api';
 
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 const BODY_TYPES = ['json', 'text', 'xml'] as const;
@@ -31,6 +37,7 @@ interface Draft {
   tabId: string;
   savedId?: string;
   collectionId?: string;
+  folderId?: string | null;
   name: string;
   method: HttpMethod;
   url: string;
@@ -186,7 +193,7 @@ function authHeader(draft: Draft): [string, string] | null {
 }
 
 /** Build the JSON payload the backend proxy should send. */
-function buildRequest(draft: Draft): ApiRequest {
+function buildRequest(draft: Draft, projectId?: string): ApiRequest {
   const headers = rowsToObject(draft.headers);
   const auth = authHeader(draft);
   if (auth) {
@@ -211,6 +218,8 @@ function buildRequest(draft: Draft): ApiRequest {
     query_params: rowsToObject(draft.query),
     body: (body ?? null) as ApiRequest['body'],
     timeout_seconds: 120,
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(draft.collectionId ? { collection_id: draft.collectionId } : {}),
   };
 }
 
@@ -220,6 +229,7 @@ function newDraft(saved?: SavedRequest, collectionId?: string): Draft {
     tabId: newId(),
     savedId: saved?.id,
     collectionId: saved?.collection_id || collectionId,
+    folderId: saved?.folder_id ?? null,
     name: saved?.name || 'New request',
     method: (saved?.method || 'GET') as HttpMethod,
     url: saved?.url || '',
@@ -301,22 +311,30 @@ function RowEditor({
   );
 }
 
-/** Render one tab in the request tab strip. */
+/** Render one draggable tab in the request tab strip. */
 function DraftTab({
   draft,
   active,
   onSelect,
   onClose,
+  onDragStart,
+  onDropOnTab,
 }: {
   draft: Draft;
   active: boolean;
   onSelect: () => void;
   onClose: () => void;
+  onDragStart: () => void;
+  onDropOnTab: () => void;
 }) {
   return (
     <div
+      draggable
+      onDragStart={onDragStart}
+      onDragOver={(event) => event.preventDefault()}
+      onDrop={onDropOnTab}
       className={cx(
-        'flex shrink-0 items-center gap-1 border-b-2 px-1',
+        'flex shrink-0 cursor-grab items-center gap-1 border-b-2 px-1 active:cursor-grabbing',
         active ? 'border-accent bg-panel' : 'border-transparent hover:bg-hover',
       )}
     >
@@ -337,21 +355,55 @@ function DraftTab({
 }
 
 /** Render the response inspector for one request. */
-function ResponsePanel({ result }: { result?: HttpResult }) {
+function ResponsePanel({
+  result,
+  savedResponses,
+  onSaveResponse,
+  onSelectSavedResponse,
+  onDeleteSavedResponse,
+}: {
+  result?: HttpResult;
+  savedResponses?: EndpointResponse[];
+  onSaveResponse?: () => void;
+  onSelectSavedResponse?: (resp: EndpointResponse) => void;
+  onDeleteSavedResponse?: (respId: string) => void;
+}) {
   const [tab, setTab] = useState('body');
   const [view, setView] = useState<'pretty' | 'raw'>('pretty');
 
   if (!result) {
     return (
-      <Card tone="quiet" className="flex min-h-[11rem] items-center justify-center p-4">
-        <p className="text-[11.5px] text-text-mute">Send the request to inspect the response.</p>
-      </Card>
+      <div className="flex flex-col gap-2">
+        <Card tone="quiet" className="flex min-h-[9rem] items-center justify-center p-4">
+          <p className="text-[11.5px] text-text-mute">Send the request to inspect the response.</p>
+        </Card>
+        {savedResponses && savedResponses.length > 0 ? (
+          <div className="rounded-md border border-line-soft bg-panel-alt p-2">
+            <p className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-text-mute">
+              Saved responses ({savedResponses.length})
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {savedResponses.map((resp) => (
+                <div key={resp.id} className="inline-flex items-center gap-1 rounded border border-line bg-panel px-2 py-1 text-[11px]">
+                  <button type="button" className="font-medium text-text hover:text-accent" onClick={() => onSelectSavedResponse?.(resp)}>
+                    {resp.name} ({resp.status_code})
+                  </button>
+                  <button type="button" className="text-text-mute hover:text-bad" aria-label={`Delete ${resp.name}`} onClick={() => onDeleteSavedResponse?.(resp.id)}>
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
     );
   }
 
   const text = typeof result.body === 'string' ? result.body : prettyPayload(result.body);
   const json = isJsonPayload(text);
-  const shown = view === 'pretty' && json ? prettyPayload(text) : text;
+  const beautifiedXml = !json ? beautifyXml(text) : null;
+  const rawBeautified = json ? prettyPayload(text) : (beautifiedXml ?? text);
 
   return (
     <div className="flex flex-col gap-2">
@@ -366,7 +418,38 @@ function ResponsePanel({ result }: { result?: HttpResult }) {
             {String(result.assertion_results.length)} checks
           </Badge>
         ) : null}
+        {onSaveResponse ? (
+          <Button small icon="save" className="ml-auto" onClick={onSaveResponse}>
+            Save response
+          </Button>
+        ) : null}
       </div>
+
+      {savedResponses && savedResponses.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-line-soft bg-panel-alt px-2 py-1.5">
+          <span className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Saved:</span>
+          {savedResponses.map((resp) => (
+            <div key={resp.id} className="inline-flex items-center gap-1 rounded border border-line bg-panel px-2 py-0.5 text-[11px]">
+              <button
+                type="button"
+                className="font-medium text-text hover:text-accent"
+                title={formatTimestamp(resp.created_at)}
+                onClick={() => onSelectSavedResponse?.(resp)}
+              >
+                {resp.name} ({resp.status_code})
+              </button>
+              <button
+                type="button"
+                className="text-text-mute hover:text-bad"
+                aria-label={`Delete ${resp.name}`}
+                onClick={() => onDeleteSavedResponse?.(resp.id)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       <Tabs
         value={tab}
@@ -379,19 +462,21 @@ function ResponsePanel({ result }: { result?: HttpResult }) {
 
       {tab === 'body' ? (
         <div className="flex flex-col gap-2">
-          {json ? (
-            <div className="flex items-center gap-1">
-              <Button small tone={view === 'pretty' ? 'secondary' : 'ghost'} onClick={() => setView('pretty')}>
-                Pretty
-              </Button>
-              <Button small tone={view === 'raw' ? 'secondary' : 'ghost'} onClick={() => setView('raw')}>
-                Raw
-              </Button>
-            </div>
-          ) : null}
-          <pre className="aa-scroll aa-wrap-anywhere max-h-[24rem] overflow-auto rounded-md border border-code-border bg-code-bg p-3 font-mono text-[11.5px] leading-relaxed text-text">
-            {shown || '(empty response body)'}
-          </pre>
+          <div className="flex items-center gap-1">
+            <Button small tone={view === 'pretty' ? 'secondary' : 'ghost'} onClick={() => setView('pretty')}>
+              Pretty
+            </Button>
+            <Button small tone={view === 'raw' ? 'secondary' : 'ghost'} onClick={() => setView('raw')}>
+              Raw
+            </Button>
+          </div>
+          {view === 'pretty' ? (
+            <ResponseTree text={text} />
+          ) : (
+            <pre className="aa-scroll aa-wrap-anywhere max-h-[24rem] overflow-auto rounded-md border border-code-border bg-code-bg p-3 font-mono text-[11.5px] leading-relaxed text-text">
+              {rawBeautified || '(empty response body)'}
+            </pre>
+          )}
         </div>
       ) : null}
 
@@ -494,14 +579,32 @@ export default function ApiWorkspacePage() {
 
   const active = drafts.find((item) => item.tabId === activeId) || drafts[0] || null;
 
-  // Seed one editor tab once a project is available, so the surface is usable
-  // without an extra click on first load.
+  const [dragTabId, setDragTabId] = useState<string | null>(null);
+  const [dragEndpoint, setDragEndpoint] = useState<{ id: string; collectionId: string } | null>(null);
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [envModalOpen, setEnvModalOpen] = useState(false);
+  const [envDraftName, setEnvDraftName] = useState('');
+  const [envEditing, setEnvEditing] = useState<ProjectEnvironment | null>(null);
+  const [envRows, setEnvRows] = useState<Row[]>([blankRow()]);
+  const [colVarsModal, setColVarsModal] = useState<{ id: string; name: string } | null>(null);
+  const [colVarsRows, setColVarsRows] = useState<Row[]>([blankRow()]);
+  const [folderModal, setFolderModal] = useState<{ collectionId: string; folder?: CollectionFolder } | null>(null);
+  const [folderNameInput, setFolderNameInput] = useState('');
+  const [saveRespOpen, setSaveRespOpen] = useState(false);
+  const [saveRespName, setSaveRespName] = useState('');
+  const [promptSaveFirstOpen, setPromptSaveFirstOpen] = useState(false);
+  const [savedResponses, setSavedResponses] = useState<EndpointResponse[]>([]);
+
   useEffect(() => {
-    if (!project || drafts.length > 0) return;
-    const draft = newDraft(undefined, project.collections?.[0]?.id);
-    setDrafts([draft]);
-    setActiveId(draft.tabId);
-  }, [project, drafts.length]);
+    if (!project?.id || !active?.savedId) {
+      setSavedResponses([]);
+      return;
+    }
+    api.get<EndpointResponse[]>(
+      `/api/v1/projects/${project.id}/endpoints/${active.savedId}/responses`,
+    ).then((rows) => setSavedResponses(Array.isArray(rows) ? rows : []))
+      .catch(() => setSavedResponses([]));
+  }, [project?.id, active?.savedId]);
 
   /** Report an error without throwing away the editor state. */
   const fail = (reason: unknown) => {
@@ -585,7 +688,7 @@ export default function ApiWorkspacePage() {
     try {
       const result = await api.post<HttpResult>(
         '/api/v1/http/send',
-        buildRequest(active),
+        buildRequest(active, project?.id),
         { timeoutMs: LLM_TIMEOUT_MS },
       );
       update({ response: result, busy: false });
@@ -608,7 +711,7 @@ export default function ApiWorkspacePage() {
     try {
       const result = await api.post<HttpResult>(
         '/api/v1/http/execute-assertions',
-        { request: buildRequest(active), assertions: checks },
+        { request: buildRequest(active, project?.id), assertions: checks },
         { timeoutMs: LLM_TIMEOUT_MS },
       );
       update({ response: result, busy: false });
@@ -648,6 +751,7 @@ export default function ApiWorkspacePage() {
       body,
       include_body: active.includeBody,
       assertions: active.assertions,
+      folder_id: active.folderId ?? null,
     };
     setBusy(true);
     try {
@@ -655,15 +759,216 @@ export default function ApiWorkspacePage() {
       const saved = active.savedId
         ? await api.put<SavedRequest>(base + '/' + active.savedId, payload)
         : await api.post<SavedRequest>(base, payload);
-      setDrafts((prev) => prev.map((item) => (
-        item.tabId === active.tabId ? newDraft(saved) : item
-      )));
+      setDrafts((prev) => prev.map((item) => {
+        if (item.tabId !== active.tabId) return item;
+        const refreshed = newDraft(saved);
+        return { ...refreshed, tabId: item.tabId, response: item.response };
+      }));
       await refreshProject();
       setFlash({ tone: 'ok', text: 'Saved "' + saved.name + '".' });
     } catch (reason) {
       fail(reason);
     } finally {
       setBusy(false);
+    }
+  };
+
+  /** Reorder request tabs horizontally via drag-and-drop. */
+  const reorderTabs = (sourceTabId: string, targetTabId: string) => {
+    if (!sourceTabId || sourceTabId === targetTabId) return;
+    setDrafts((prev) => {
+      const from = prev.findIndex((item) => item.tabId === sourceTabId);
+      const to = prev.findIndex((item) => item.tabId === targetTabId);
+      if (from < 0 || to < 0) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
+      return next;
+    });
+  };
+
+  /** Copy a draft or saved request as a cURL command. */
+  const copyAsCurl = async (source: { method: string; url: string; headers?: ValueRow[] | Record<string, unknown>; query_params?: ValueRow[] | Record<string, unknown>; body?: unknown; include_body?: boolean }) => {
+    try {
+      const cmd = buildCurlCommand(source);
+      await navigator.clipboard.writeText(cmd);
+      showToast('Copied as cURL.', 'success');
+    } catch {
+      showToast('Could not copy to clipboard.', 'error');
+    }
+  };
+
+  /** Move an endpoint to a folder or back to collection root (folderId = null). */
+  const moveEndpointToFolder = async (endpointId: string, collectionId: string, folderId: string | null) => {
+    if (!project) return;
+    try {
+      await api.put(
+        `/api/v1/projects/${project.id}/collections/${collectionId}/endpoints/${endpointId}/move`,
+        { folder_id: folderId },
+      );
+      setDrafts((prev) => prev.map((d) => (d.savedId === endpointId ? { ...d, folderId } : d)));
+      await refreshProject();
+      showToast(folderId ? 'Moved endpoint to folder.' : 'Moved endpoint to collection root.', 'success');
+    } catch (reason) {
+      fail(reason);
+    }
+  };
+
+  const saveFolder = async () => {
+    if (!project || !folderModal || !folderNameInput.trim()) return;
+    setBusy(true);
+    try {
+      if (folderModal.folder) {
+        await api.put(
+          `/api/v1/projects/${project.id}/collections/${folderModal.collectionId}/folders/${folderModal.folder.id}`,
+          { name: folderNameInput.trim() },
+        );
+      } else {
+        await api.post(
+          `/api/v1/projects/${project.id}/collections/${folderModal.collectionId}/folders`,
+          { name: folderNameInput.trim() },
+        );
+      }
+      setFolderModal(null);
+      setFolderNameInput('');
+      await refreshProject();
+      showToast('Folder saved.', 'success');
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteFolder = async (collectionId: string, folderId: string) => {
+    if (!project) return;
+    setBusy(true);
+    try {
+      await api.delete(`/api/v1/projects/${project.id}/collections/${collectionId}/folders/${folderId}`);
+      await refreshProject();
+      showToast('Folder deleted; endpoints moved to collection root.', 'success');
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveCollectionVars = async () => {
+    if (!project || !colVarsModal) return;
+    setBusy(true);
+    try {
+      const cleaned = colVarsRows.filter((r) => r.key.trim());
+      await api.put(
+        `/api/v1/projects/${project.id}/collections/${colVarsModal.id}/variables`,
+        { variables: cleaned },
+      );
+      setColVarsModal(null);
+      await refreshProject();
+      showToast('Collection variables saved.', 'success');
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activateEnvironment = async (envId: string) => {
+    if (!project) return;
+    try {
+      await api.post(`/api/v1/projects/${project.id}/environments/${envId || 'none'}/activate`, {});
+      await refreshProject();
+    } catch (reason) {
+      fail(reason);
+    }
+  };
+
+  const saveEnvironment = async () => {
+    if (!project || !envDraftName.trim()) return;
+    setBusy(true);
+    try {
+      const cleaned = envRows.filter((r) => r.key.trim());
+      if (envEditing) {
+        await api.put(`/api/v1/projects/${project.id}/environments/${envEditing.id}`, {
+          name: envDraftName.trim(),
+          variables: cleaned,
+        });
+      } else {
+        await api.post(`/api/v1/projects/${project.id}/environments`, {
+          name: envDraftName.trim(),
+          variables: cleaned,
+        });
+      }
+      setEnvEditing(null);
+      setEnvDraftName('');
+      setEnvRows([blankRow()]);
+      await refreshProject();
+      showToast('Environment saved.', 'success');
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteEnvironment = async (envId: string) => {
+    if (!project) return;
+    try {
+      await api.delete(`/api/v1/projects/${project.id}/environments/${envId}`);
+      if (envEditing?.id === envId) {
+        setEnvEditing(null);
+        setEnvDraftName('');
+        setEnvRows([blankRow()]);
+      }
+      await refreshProject();
+      showToast('Environment deleted.', 'success');
+    } catch (reason) {
+      fail(reason);
+    }
+  };
+
+  const handleSaveResponseClick = () => {
+    if (!active?.response) return;
+    if (!active.savedId) {
+      setPromptSaveFirstOpen(true);
+      return;
+    }
+    setSaveRespName(`Example (${active.response.status})`);
+    setSaveRespOpen(true);
+  };
+
+  const confirmSaveResponse = async () => {
+    if (!project || !active?.savedId || !active?.response) return;
+    setBusy(true);
+    try {
+      const saved = await api.post<EndpointResponse>(
+        `/api/v1/projects/${project.id}/endpoints/${active.savedId}/responses`,
+        {
+          name: saveRespName.trim() || `Response ${active.response.status}`,
+          status_code: active.response.status,
+          headers: active.response.headers || {},
+          body: active.response.body ?? '',
+          elapsed_ms: active.response.elapsed_ms || 0,
+        },
+      );
+      setSavedResponses((prev) => [saved, ...prev]);
+      setSaveRespOpen(false);
+      showToast('Response saved.', 'success');
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteSavedResponse = async (respId: string) => {
+    if (!project || !active?.savedId) return;
+    try {
+      await api.delete(`/api/v1/projects/${project.id}/endpoints/${active.savedId}/responses/${respId}`);
+      setSavedResponses((prev) => prev.filter((r) => r.id !== respId));
+      showToast('Saved response deleted.', 'success');
+    } catch (reason) {
+      fail(reason);
     }
   };
 
@@ -1068,6 +1373,18 @@ export default function ApiWorkspacePage() {
                 >
                   Discover dependencies
                 </Button>
+                <Select
+                  value={(project.environments || []).find((e) => e.is_active)?.id || ''}
+                  aria-label="Active environment"
+                  className="h-8 w-36 text-[11px]"
+                  onChange={(event) => void activateEnvironment(event.target.value)}
+                >
+                  <option value="">No environment</option>
+                  {(project.environments || []).map((env) => (
+                    <option key={env.id} value={env.id}>{env.name}</option>
+                  ))}
+                </Select>
+                <Button small icon="code" onClick={() => setEnvModalOpen(true)}>Environments</Button>
                 <Button small icon="file" onClick={() => setImporting(true)}>Import</Button>
                 <Button small icon="trash" disabled={busy} onClick={() => setConfirmProject(true)}>
                   Delete project
@@ -1234,6 +1551,11 @@ export default function ApiWorkspacePage() {
                     active={draft.tabId === active?.tabId}
                     onSelect={() => setActiveId(draft.tabId)}
                     onClose={() => closeDraft(draft.tabId)}
+                    onDragStart={() => setDragTabId(draft.tabId)}
+                    onDropOnTab={() => {
+                      if (dragTabId) reorderTabs(dragTabId, draft.tabId);
+                      setDragTabId(null);
+                    }}
                   />
                 ))}
                 <Button small icon="plus" className="my-auto ml-1" onClick={() => createDraft()}>
@@ -1242,8 +1564,21 @@ export default function ApiWorkspacePage() {
               </div>
 
               {!active ? (
-                <div className="p-4">
-                  <EmptyState title="No request open" body="Create a request tab to start composing." />
+                <div className="p-6">
+                  <EmptyState
+                    title="No request selected"
+                    body="Add a new request tab or import an OpenAPI/Postman collection or PDF/DOCX/Markdown documentation to start testing."
+                    action={(
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button tone="primary" icon="plus" onClick={() => createDraft()}>
+                          Add requests
+                        </Button>
+                        <Button icon="file" onClick={() => setImporting(true)}>
+                          Import collection / docs
+                        </Button>
+                      </div>
+                    )}
+                  />
                 </div>
               ) : (
                 <div className="flex flex-col gap-2.5 p-3">
@@ -1307,6 +1642,20 @@ export default function ApiWorkspacePage() {
                     </Button>
                     <Button small icon="check" disabled={active.busy} onClick={() => void runAssertions()}>
                       Run checks
+                    </Button>
+                    <Button
+                      small
+                      icon="copy"
+                      onClick={() => void copyAsCurl({
+                        method: active.method,
+                        url: active.url,
+                        headers: active.headers,
+                        query_params: active.query,
+                        body: active.body,
+                        include_body: active.includeBody,
+                      })}
+                    >
+                      Copy as cURL
                     </Button>
                     <span className="ml-auto text-[10.5px] font-semibold text-text-mute">
                       {active.busy ? 'Working' : active.dirty ? 'Unsaved changes' : 'Saved'}
@@ -1513,7 +1862,22 @@ export default function ApiWorkspacePage() {
                 <h2 className="text-[12.5px] font-bold text-text">Response</h2>
                 {active?.response ? <Badge tone="neutral">{truncate(active.url, 46)}</Badge> : null}
               </div>
-              <ResponsePanel result={active?.response} />
+              <ResponsePanel
+                result={active?.response}
+                savedResponses={savedResponses}
+                onSaveResponse={active?.response ? handleSaveResponseClick : undefined}
+                onSelectSavedResponse={(resp) => {
+                  update({
+                    response: {
+                      status: resp.status_code,
+                      elapsed_ms: resp.elapsed_ms,
+                      headers: resp.headers,
+                      body: resp.body,
+                    },
+                  });
+                }}
+                onDeleteSavedResponse={(respId) => void deleteSavedResponse(respId)}
+              />
             </Card>
           </div>
 
@@ -1580,6 +1944,22 @@ export default function ApiWorkspacePage() {
                           label={'Actions for ' + collection.name}
                           items={[
                             { label: 'New request', icon: 'plus', onSelect: () => createDraft(collection.id) },
+                            { label: 'New folder', icon: 'plus', onSelect: () => { setFolderNameInput(''); setFolderModal({ collectionId: collection.id }); } },
+                            {
+                              label: 'Variables',
+                              icon: 'code',
+                              onSelect: () => {
+                                const existing = (collection.variables || []).map((v) => ({
+                                  id: newId(),
+                                  key: String(v.key || ''),
+                                  value: String(v.value || ''),
+                                  description: String(v.description || ''),
+                                  enabled: v.enabled !== false,
+                                }));
+                                setColVarsRows(existing.length ? existing : [blankRow()]);
+                                setColVarsModal({ id: collection.id, name: collection.name });
+                              },
+                            },
                             { label: 'Rename', icon: 'edit', onSelect: () => setRenaming({ id: collection.id, name: collection.name }) },
                             { label: 'Export Postman', icon: 'download', onSelect: () => void exportCollection(collection.id, collection.name) },
                             { label: 'Delete', icon: 'trash', danger: true, onSelect: () => setConfirmCollection({ id: collection.id, name: collection.name }) },
@@ -1587,43 +1967,138 @@ export default function ApiWorkspacePage() {
                         />
                       </div>
 
-                      {!collapsed ? <ul className="flex flex-col">
-                        {visible.length === 0 ? (
-                          <li className="px-2 py-1.5 text-[10.5px] text-text-mute">No matching requests.</li>
-                        ) : null}
-                        {visible.map((request) => {
-                          const eligible = request.include_for_generation ?? request.include ?? false;
-                          return (
-                            <li
-                              key={request.id}
-                              className="flex items-center gap-1.5 border-b border-line-soft px-1.5 py-1 last:border-0 hover:bg-hover"
-                            >
-                              <Checkbox
-                                checked={Boolean(eligible)}
-                                aria-label={'Include ' + request.name + ' in generation'}
-                                onChange={(event) => void toggleEligible(request, event.target.checked)}
-                              />
-                              <MethodBadge method={request.method} />
-                              <button
-                                type="button"
-                                className="min-w-0 flex-1 truncate text-left text-[11.5px] text-text hover:text-accent"
-                                title={request.url}
-                                onClick={() => openSaved(request)}
+                      {!collapsed ? (
+                        <div className="flex flex-col">
+                          {(collection.folders || []).map((folder) => {
+                            const folderReqs = visible.filter((r) => r.folder_id === folder.id);
+                            const fCollapsed = Boolean(collapsedFolders[folder.id]);
+                            return (
+                              <div
+                                key={folder.id}
+                                onDragOver={(event) => event.preventDefault()}
+                                onDrop={() => {
+                                  if (dragEndpoint && dragEndpoint.collectionId === collection.id) {
+                                    void moveEndpointToFolder(dragEndpoint.id, collection.id, folder.id);
+                                  }
+                                  setDragEndpoint(null);
+                                }}
+                                className="border-b border-line-soft last:border-0"
                               >
-                                {request.name || 'Untitled request'}
-                              </button>
-                              <Menu
-                                label={'Actions for ' + request.name}
-                                items={[
-                                  { label: 'Open', icon: 'external', onSelect: () => openSaved(request) },
-                                  { label: 'Duplicate', icon: 'copy', onSelect: () => void duplicateSaved(request) },
-                                  { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteSaved(request) },
-                                ]}
-                              />
-                            </li>
-                          );
-                        })}
-                      </ul> : null}
+                                <div className="flex items-center gap-1.5 bg-panel px-2 py-1">
+                                  <button
+                                    type="button"
+                                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-semibold text-text-dim hover:text-text"
+                                    onClick={() => setCollapsedFolders((prev) => ({ ...prev, [folder.id]: !prev[folder.id] }))}
+                                  >
+                                    <Icon name={fCollapsed ? 'chevronRight' : 'chevronDown'} size={11} className="shrink-0 text-text-mute" />
+                                    <Icon name="layers" size={11} className="shrink-0 text-accent" />
+                                    <span className="truncate">{folder.name}</span>
+                                    <span className="ml-auto font-mono text-[10px] text-text-mute">{folderReqs.length}</span>
+                                  </button>
+                                  <Menu
+                                    label={'Actions for folder ' + folder.name}
+                                    items={[
+                                      { label: 'Rename', icon: 'edit', onSelect: () => { setFolderNameInput(folder.name); setFolderModal({ collectionId: collection.id, folder }); } },
+                                      { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteFolder(collection.id, folder.id) },
+                                    ]}
+                                  />
+                                </div>
+                                {!fCollapsed ? (
+                                  <ul className="flex flex-col pl-3">
+                                    {folderReqs.length === 0 ? (
+                                      <li className="px-2 py-1 text-[10px] text-text-mute">Drop endpoints here</li>
+                                    ) : folderReqs.map((request) => {
+                                      const eligible = request.include_for_generation ?? request.include ?? false;
+                                      return (
+                                        <li
+                                          key={request.id}
+                                          draggable
+                                          onDragStart={() => setDragEndpoint({ id: request.id, collectionId: collection.id })}
+                                          className="flex cursor-grab items-center gap-1.5 border-b border-line-soft px-1.5 py-1 last:border-0 hover:bg-hover active:cursor-grabbing"
+                                        >
+                                          <Checkbox
+                                            checked={Boolean(eligible)}
+                                            aria-label={'Include ' + request.name + ' in generation'}
+                                            onChange={(event) => void toggleEligible(request, event.target.checked)}
+                                          />
+                                          <MethodBadge method={request.method} />
+                                          <button
+                                            type="button"
+                                            className="min-w-0 flex-1 truncate text-left text-[11.5px] text-text hover:text-accent"
+                                            title={request.url}
+                                            onClick={() => openSaved(request)}
+                                          >
+                                            {request.name || 'Untitled request'}
+                                          </button>
+                                          <Menu
+                                            label={'Actions for ' + request.name}
+                                            items={[
+                                              { label: 'Open', icon: 'external', onSelect: () => openSaved(request) },
+                                              { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request) },
+                                              { label: 'Move to root', icon: 'layers', onSelect: () => void moveEndpointToFolder(request.id, collection.id, null) },
+                                              { label: 'Duplicate', icon: 'copy', onSelect: () => void duplicateSaved(request) },
+                                              { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteSaved(request) },
+                                            ]}
+                                          />
+                                        </li>
+                                      );
+                                    })}
+                                  </ul>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                          <ul
+                            className="flex flex-col"
+                            onDragOver={(event) => event.preventDefault()}
+                            onDrop={() => {
+                              if (dragEndpoint && dragEndpoint.collectionId === collection.id) {
+                                void moveEndpointToFolder(dragEndpoint.id, collection.id, null);
+                              }
+                              setDragEndpoint(null);
+                            }}
+                          >
+                            {visible.filter((r) => !r.folder_id).length === 0 && (collection.folders || []).length === 0 ? (
+                              <li className="px-2 py-1.5 text-[10.5px] text-text-mute">No matching requests.</li>
+                            ) : null}
+                            {visible.filter((r) => !r.folder_id).map((request) => {
+                              const eligible = request.include_for_generation ?? request.include ?? false;
+                              return (
+                                <li
+                                  key={request.id}
+                                  draggable
+                                  onDragStart={() => setDragEndpoint({ id: request.id, collectionId: collection.id })}
+                                  className="flex cursor-grab items-center gap-1.5 border-b border-line-soft px-1.5 py-1 last:border-0 hover:bg-hover active:cursor-grabbing"
+                                >
+                                  <Checkbox
+                                    checked={Boolean(eligible)}
+                                    aria-label={'Include ' + request.name + ' in generation'}
+                                    onChange={(event) => void toggleEligible(request, event.target.checked)}
+                                  />
+                                  <MethodBadge method={request.method} />
+                                  <button
+                                    type="button"
+                                    className="min-w-0 flex-1 truncate text-left text-[11.5px] text-text hover:text-accent"
+                                    title={request.url}
+                                    onClick={() => openSaved(request)}
+                                  >
+                                    {request.name || 'Untitled request'}
+                                  </button>
+                                  <Menu
+                                    label={'Actions for ' + request.name}
+                                    items={[
+                                      { label: 'Open', icon: 'external', onSelect: () => openSaved(request) },
+                                      { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request) },
+                                      { label: 'Duplicate', icon: 'copy', onSelect: () => void duplicateSaved(request) },
+                                      { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteSaved(request) },
+                                    ]}
+                                  />
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}
@@ -1635,8 +2110,8 @@ export default function ApiWorkspacePage() {
 
       <Modal
         open={importing}
-        title="Import API definition"
-        description="Upload a contract or documentation file, review the parsed requests, then add the selected endpoints to a collection."
+        title="Import API collection or docs"
+        description="Upload OpenAPI/Swagger, Postman collections, PDF, DOCX, Markdown, or TXT documents—or paste a public documentation URL—to extract and import endpoints."
         onClose={() => { if (!busy) { setImporting(false); setCreatingImportCollection(false); } }}
         wide
         footer={importPreview ? (
@@ -1893,6 +2368,165 @@ export default function ApiWorkspacePage() {
         }
       >
         <p className="text-[12px] text-text-dim">This action cannot be undone.</p>
+      </Modal>
+
+      <Modal
+        open={envModalOpen}
+        title="Manage environments"
+        description="Create environments with {{variable}} overrides. Active environment variables override collection variables."
+        wide
+        onClose={() => { setEnvModalOpen(false); setEnvEditing(null); }}
+        footer={<Button onClick={() => { setEnvModalOpen(false); setEnvEditing(null); }}>Close</Button>}
+      >
+        <div className="grid gap-4 md:grid-cols-[14rem_minmax(0,1fr)]">
+          <div className="flex flex-col gap-1.5 border-r border-line-soft pr-3">
+            <Button
+              small
+              icon="plus"
+              onClick={() => {
+                setEnvEditing(null);
+                setEnvDraftName('');
+                setEnvRows([blankRow()]);
+              }}
+            >
+              New environment
+            </Button>
+            {(project?.environments || []).map((env) => (
+              <div key={env.id} className="flex items-center justify-between gap-1 rounded border border-line-soft px-2 py-1 text-[11.5px]">
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 truncate text-left font-medium text-text hover:text-accent"
+                  onClick={() => {
+                    setEnvEditing(env);
+                    setEnvDraftName(env.name);
+                    const rows = (env.variables || []).map((v) => ({
+                      id: newId(),
+                      key: String(v.key || ''),
+                      value: String(v.value || ''),
+                      description: String(v.description || ''),
+                      enabled: v.enabled !== false,
+                    }));
+                    setEnvRows(rows.length ? rows : [blankRow()]);
+                  }}
+                >
+                  {env.name} {env.is_active ? '●' : ''}
+                </button>
+                <IconButton icon="trash" label={`Delete ${env.name}`} onClick={() => void deleteEnvironment(env.id)} />
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-col gap-2">
+            <Field label={envEditing ? `Edit "${envEditing.name}"` : 'New environment name'}>
+              <Input value={envDraftName} onChange={(e) => setEnvDraftName(e.target.value)} placeholder="e.g. Staging" />
+            </Field>
+            <RowEditor
+              rows={envRows}
+              onChange={setEnvRows}
+              keyPlaceholder="Variable name"
+              valuePlaceholder="Value"
+            />
+            <div className="flex justify-end">
+              <Button tone="primary" small disabled={busy || !envDraftName.trim()} onClick={() => void saveEnvironment()}>
+                {envEditing ? 'Update environment' : 'Create environment'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(colVarsModal)}
+        title={`Collection variables — ${colVarsModal?.name || ''}`}
+        description="Define {{variable}} defaults scoped to this collection."
+        wide
+        onClose={() => setColVarsModal(null)}
+        footer={(
+          <>
+            <Button onClick={() => setColVarsModal(null)}>Cancel</Button>
+            <Button tone="primary" icon="save" disabled={busy} onClick={() => void saveCollectionVars()}>
+              Save variables
+            </Button>
+          </>
+        )}
+      >
+        <RowEditor
+          rows={colVarsRows}
+          onChange={setColVarsRows}
+          keyPlaceholder="Variable name"
+          valuePlaceholder="Value"
+        />
+      </Modal>
+
+      <Modal
+        open={Boolean(folderModal)}
+        title={folderModal?.folder ? 'Rename folder' : 'New folder'}
+        onClose={() => setFolderModal(null)}
+        footer={(
+          <>
+            <Button onClick={() => setFolderModal(null)}>Cancel</Button>
+            <Button tone="primary" icon="save" disabled={busy || !folderNameInput.trim()} onClick={() => void saveFolder()}>
+              Save
+            </Button>
+          </>
+        )}
+      >
+        <Input
+          value={folderNameInput}
+          aria-label="Folder name"
+          placeholder="e.g. Auth endpoints"
+          onChange={(e) => setFolderNameInput(e.target.value)}
+        />
+      </Modal>
+
+      <Modal
+        open={saveRespOpen}
+        title="Save response example"
+        onClose={() => setSaveRespOpen(false)}
+        footer={(
+          <>
+            <Button onClick={() => setSaveRespOpen(false)}>Cancel</Button>
+            <Button tone="primary" icon="save" disabled={busy} onClick={() => void confirmSaveResponse()}>
+              Save response
+            </Button>
+          </>
+        )}
+      >
+        <Field label="Response name">
+          <Input
+            value={saveRespName}
+            onChange={(e) => setSaveRespName(e.target.value)}
+            placeholder="e.g. 200 OK - Valid User"
+          />
+        </Field>
+      </Modal>
+
+      <Modal
+        open={promptSaveFirstOpen}
+        title="Save endpoint first"
+        description="This request has not been saved to a collection yet. Save the endpoint before saving its response."
+        onClose={() => setPromptSaveFirstOpen(false)}
+        footer={(
+          <>
+            <Button onClick={() => setPromptSaveFirstOpen(false)}>Cancel</Button>
+            <Button
+              tone="primary"
+              icon="save"
+              disabled={!active?.collectionId || !active?.url.trim() || busy}
+              onClick={async () => {
+                setPromptSaveFirstOpen(false);
+                await saveDraft();
+              }}
+            >
+              Save endpoint now
+            </Button>
+          </>
+        )}
+      >
+        <p className="text-[12px] text-text-dim">
+          {!active?.collectionId
+            ? 'Select a collection in the request header, then click Save endpoint now.'
+            : 'Click "Save endpoint now" to persist this endpoint, then click Save response again.'}
+        </p>
       </Modal>
     </PageShell>
   );

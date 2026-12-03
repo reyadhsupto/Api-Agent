@@ -9,12 +9,45 @@ Returns:
     dict: Execution result with request, response, latency, assertion.
 """
 
+import re
 import time
 import json
 import requests
 from typing import Any
 from urllib.parse import quote
 from jsonschema import Draft202012Validator
+
+
+_VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
+
+
+def interpolate_value(value: Any, variables: dict[str, str]) -> Any:
+    """Recursively replace {{var_name}} placeholders in strings, dicts, and lists."""
+    if not variables:
+        return value
+    if isinstance(value, str):
+        return _VAR_PATTERN.sub(
+            lambda m: str(variables[m.group(1)]) if m.group(1) in variables else m.group(0),
+            value,
+        )
+    if isinstance(value, list):
+        return [interpolate_value(item, variables) for item in value]
+    if isinstance(value, dict):
+        return {k: interpolate_value(v, variables) for k, v in value.items()}
+    return value
+
+
+def interpolate_request(request: dict, variables: dict[str, str]) -> dict:
+    """Apply collection/environment variable substitution to a request dict copy."""
+    if not variables or not isinstance(request, dict):
+        return request
+    return {
+        **request,
+        "url": interpolate_value(request.get("url", ""), variables),
+        "headers": interpolate_value(request.get("headers", {}), variables),
+        "query_params": interpolate_value(request.get("query_params", {}), variables),
+        "body": interpolate_value(request.get("body"), variables),
+    }
 
 
 def _enabled_request_values(values) -> dict:
@@ -30,7 +63,12 @@ def _enabled_request_values(values) -> dict:
     return {}
 
 
-def execute_test_case(test_case: dict, base_url: str = "", assertions: dict | None = None) -> dict:
+def execute_test_case(
+    test_case: dict,
+    base_url: str = "",
+    assertions: dict | None = None,
+    variables: dict[str, str] | None = None,
+) -> dict:
     """
     Execute an API test case and capture full metadata.
 
@@ -39,11 +77,12 @@ def execute_test_case(test_case: dict, base_url: str = "", assertions: dict | No
         base_url (str): Optional base URL to prepend to relative paths.
         assertions (dict | None): Assertion config from the frontend UI.
             Keys: status, body_contains, jsonpath. Each has enabled + value/path/expected_value.
+        variables (dict[str, str] | None): Optional collection/environment variable map.
 
     Returns:
         dict: Execution result including pass/fail status and detail.
     """
-    request = test_case.get("request") or {}
+    request = interpolate_request(test_case.get("request") or {}, variables or {})
     method = request.get("method", "GET").upper()
     url = request.get("url", "")
     if base_url and url.startswith("/"):

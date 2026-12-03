@@ -198,7 +198,7 @@ class FlowGenerateRequest(BaseModel):
 class TestCaseGenerationJobRequest(BaseModel):
     """Envelope for a durable, project-scoped background generation job."""
 
-    mode: Literal["Single", "General", "Flow"]
+    mode: Literal["Single", "General", "Flow", "Revision", "FollowUp"]
     payload: dict
 
 
@@ -283,6 +283,8 @@ class ApiRequest(BaseModel):
     query_params: dict[str, Any] = Field(default_factory=dict)
     body: Optional[str | dict | list] = None
     timeout_seconds: int = Field(default=60, ge=1, le=120)
+    project_id: Optional[str] = None
+    collection_id: Optional[str] = None
 
 
 class HttpAssertionExecutionRequest(BaseModel):
