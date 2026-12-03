@@ -1,0 +1,184 @@
+// Backend calls and small derivations used by the Test Cases workspace.
+
+import { api, apiDownload, LLM_TIMEOUT_MS } from '@/lib/api';
+import type {
+  ExecutionResult, GenerationResponse, SavedRequest, TestCase,
+} from '@/types/api';
+
+/** Inputs collected by the generation panel. */
+export interface GenerationInput {
+  mode: 'Single' | 'General' | 'Flow';
+  endpoints: SavedRequest[];
+  exampleIds: string[];
+  requirements: string;
+  projectId: string;
+  threadId: string | null;
+  briefScopeIds: string[];
+  coverage: 'changed' | 'full';
+  generalCollectionId?: string | null;
+  generalCollectionName?: string | null;
+}
+
+/**
+ * Submit a project-scoped background job and poll until completion.
+ */
+export async function submitProjectJob(
+  projectId: string,
+  mode: 'Single' | 'General' | 'Flow' | 'Revision' | 'FollowUp',
+  payload: Record<string, unknown>,
+): Promise<GenerationResponse> {
+  const route = '/api/v1/projects/' + projectId + '/test-case-generation-jobs';
+  const job = await api.post<{ id: string; status: string }>(route, { mode, payload });
+  const jobRoute = route + '/' + job.id;
+  while (true) {
+    await new Promise((resolve) => window.setTimeout(resolve, 5000));
+    const status = await api.get<{
+      status: 'queued' | 'running' | 'succeeded' | 'failed';
+      result?: GenerationResponse | null;
+      error?: string | null;
+    }>(jobRoute);
+    if (status.status === 'succeeded' && status.result) return status.result;
+    if (status.status === 'failed') {
+      throw new Error(status.error || 'Background job failed. See Generation Activity for details.');
+    }
+  }
+}
+
+/**
+ * Call the generation route that matches the selected mode.
+ *
+ * @param input - Ordered requests, examples, requirements, and context.
+ * @returns Generated cases plus any clarification or coverage payload.
+ */
+export async function generateCases(input: GenerationInput): Promise<GenerationResponse> {
+  const context = {
+    project_id: input.projectId,
+    business_requirements: input.requirements.trim() || null,
+    example_test_case_ids: input.exampleIds,
+    project_chat_thread_id: input.threadId,
+    project_brief_scope_ids: input.briefScopeIds,
+    knowledge_coverage: input.coverage,
+  };
+
+  const payload = input.mode === 'Flow'
+    ? {
+        ...context,
+        endpoint_ids: input.endpoints.map((item) => item.id),
+        ...(input.projectId ? {} : { endpoints: input.endpoints }),
+      }
+    : {
+      ...context,
+      mode: input.mode,
+      ...(input.projectId
+        ? { endpoint_ids: input.endpoints.map((item) => item.id) }
+        : { endpoints: input.endpoints }),
+      parsed_curl: input.mode === 'Single' && !input.projectId ? input.endpoints[0] : null,
+      source_endpoint_id: input.mode === 'Single' ? input.endpoints[0]?.id : null,
+      case_collection_id: input.generalCollectionId || null,
+      case_collection_name: input.generalCollectionName || null,
+    };
+
+  // Project jobs return immediately; polling avoids keeping the browser, Next.js
+  // route handler, and reverse proxy open during a slow model response.
+  if (input.projectId) {
+    return submitProjectJob(input.projectId, input.mode, payload);
+  }
+
+  const route = input.mode === 'Flow'
+    ? '/api/v1/test-cases/generate-flow'
+    : '/api/v1/test-cases/generate';
+  return api.post<GenerationResponse>(route, payload, { timeoutMs: LLM_TIMEOUT_MS });
+}
+
+/**
+ * Answer the questions asked by a prior generation.
+ *
+ * @param projectId - Project that owns the activity.
+ * @param activityId - Generation activity being refined.
+ * @param answers - Question identifier to answer text.
+ * @returns The refined generation envelope.
+ */
+export async function answerClarifications(
+  projectId: string, activityId: string, answers: Record<string, string>,
+): Promise<GenerationResponse> {
+  return submitProjectJob(projectId, 'FollowUp', {
+    source_activity_id: activityId,
+    answers,
+  });
+}
+
+/**
+ * Execute one saved case with its current assertion edits.
+ *
+ * @param projectId - Owning project.
+ * @param testCase - Case to send, including edited assertions.
+ * @returns Execution result with request, response, and assertion detail.
+ */
+export async function executeCase(projectId: string, testCase: TestCase): Promise<ExecutionResult> {
+  const assertions = testCase.case_kind === 'general' ? {} : testCase.assertions;
+  return api.post<ExecutionResult>('/api/v1/test-cases/execute', {
+    test_case_id: testCase.id,
+    project_id: projectId,
+    test_case: testCase,
+    assertions,
+  }, { timeoutMs: LLM_TIMEOUT_MS });
+}
+
+/**
+ * Record a manual outcome for a requirements-only general case.
+ *
+ * @param projectId - Owning project.
+ * @param testCaseId - General case identifier.
+ * @param status - Recorded outcome.
+ * @param failureReason - Required detail when the outcome is failed.
+ * @returns The updated case summary from the route.
+ */
+export async function recordManualOutcome(
+  projectId: string, testCaseId: string, status: 'passed' | 'failed', failureReason = '',
+): Promise<ExecutionResult> {
+  return api.post<ExecutionResult>(
+    '/api/v1/projects/' + projectId + '/test-cases/' + testCaseId + '/manual-result',
+    { status, failure_reason: failureReason },
+  );
+}
+
+/**
+ * Persist a selection of cases into the project.
+ *
+ * @param projectId - Owning project.
+ * @param testCases - Cases to upsert.
+ * @returns Saved count.
+ */
+export async function saveCases(projectId: string, testCases: TestCase[]): Promise<{ count?: number }> {
+  return api.post('/api/v1/projects/' + projectId + '/test-cases/save', { test_cases: testCases });
+}
+
+/**
+ * Delete one case from the project.
+ *
+ * @param projectId - Owning project.
+ * @param testCaseId - Case to delete.
+ */
+export async function deleteCase(projectId: string, testCaseId: string): Promise<void> {
+  await api.delete(
+    '/api/v1/projects/' + projectId + '/test-cases/' + testCaseId,
+  );
+}
+
+/**
+ * Download the CSV for the selected cases.
+ *
+ * @param projectId - Owning project.
+ * @param caseIds - Cases to include; empty exports every case.
+ * @returns The CSV blob and filename.
+ */
+export async function exportCasesCsv(
+  projectId: string, caseIds: string[],
+): Promise<{ blob: Blob; filename: string }> {
+  const query = new URLSearchParams({ limit: '10000' });
+  caseIds.forEach((id) => query.append('selected_case_ids', id));
+  return apiDownload(
+    '/api/v1/projects/' + projectId + '/test-cases/export?' + query.toString(),
+    'test-cases-' + projectId + '.csv',
+  );
+}

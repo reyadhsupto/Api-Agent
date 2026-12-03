@@ -12,6 +12,7 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 - `app/contracts.py` parses API definitions and finds response-to-request dependency paths.
 - `app/executor.py` runs requests, flow mappings, assertions, and execution snapshots.
 - `web/` contains the Next.js, TypeScript, and Tailwind frontend. FastAPI is accessed through authenticated same-origin Next.js Route Handlers.
+- `web/src/lib/` contains checked-in TypeScript API, theme, and workflow modules. The root Python `.gitignore` has a narrow exception so its generic `lib/` build-artifact rule does not hide these frontend sources from fresh clones.
 - `design/tokens.py` is the canonical theme token source; `scripts/gen_tokens.py` generates `web/src/app/tokens.css`.
 - `scripts/gen_types.py` generates the OpenAPI snapshot and TypeScript request-body contracts.
 - Docker Compose runs PostgreSQL, FastAPI, and Next.js. There is no Python frontend runtime.
@@ -57,6 +58,7 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - Use `make setup` to install backend and web dependencies. Activate the Python environment of choice before local backend commands.
 - `make docker-db-up` starts PostgreSQL only; `make run-local-backend` and `make run-local-web` run the apps locally.
+- Docker defaults the backend to the Compose `postgres` service. To use a remote Neon database from Docker, set `DATABASE_URL_DOCKER` to Neon's pooled URL with `sslmode=require`; local backend runs continue to use `DATABASE_URL`.
 - `make docker-up-build` builds and starts the full stack; `make docker-up` starts existing images.
 - `make docker-db-reset` removes the local Compose database only after the user types `RESET`.
 - `make check-web`, `make build-web`, `make check-types`, and `make check-tokens` cover the main frontend and generated-contract checks.

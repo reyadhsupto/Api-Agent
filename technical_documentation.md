@@ -175,7 +175,7 @@ Projects, collections, saved requests, test cases, named test runs, execution hi
 - Save or update test cases by stable test-case ID without creating duplicates
 - Delete a project and its dependent rows through foreign-key cascades
 
-Set `DATABASE_URL` in `.env` for local app processes. Docker Compose connects the backend to the `postgres` service and persists data in the named `api_agent_pgdata` volume. A default project is created automatically and receives standalone generated tests. The selected project is persisted and restored after restart. Collection/request changes and assertion edits are saved explicitly; generated cases and execution results are saved automatically. Existing SQLite files are not migrated automatically.
+Set `DATABASE_URL` in `.env` for local app processes. Docker Compose uses its `postgres` service by default and persists data in the named `api_agent_pgdata` volume. To use Neon from the Docker backend, set `DATABASE_URL_DOCKER` to Neon's full PostgreSQL URL (prefer its `-pooler` endpoint and include `sslmode=require`) and recreate the backend container. A default project is created automatically and receives standalone generated tests. The selected project is persisted and restored after restart. Collection/request changes and assertion edits are saved explicitly; generated cases and execution results are saved automatically. Existing SQLite files are not migrated automatically.
 
 ### Project Chat, Knowledge Hub, and generation context
 

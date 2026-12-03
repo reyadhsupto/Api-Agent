@@ -24,7 +24,7 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-api_agent}:${POSTGRES_PASSWORD:-api_agent}@postgres:5432/${POSTGRES_DB:-api_agent}
+      DATABASE_URL: ${DATABASE_URL_DOCKER:-postgresql://${POSTGRES_USER:-api_agent}:${POSTGRES_PASSWORD:-api_agent}@postgres:5432/${POSTGRES_DB:-api_agent}}
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     depends_on:
