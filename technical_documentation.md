@@ -175,7 +175,9 @@ Projects, collections, saved requests, test cases, named test runs, execution hi
 - Save or update test cases by stable test-case ID without creating duplicates
 - Delete a project and its dependent rows through foreign-key cascades
 
-Set `DATABASE_URL` in `.env` for local app processes. Docker Compose uses its `postgres` service by default and persists data in the named `api_agent_pgdata` volume. To use Neon from the Docker backend, set `DATABASE_URL_DOCKER` to Neon's full PostgreSQL URL (prefer its `-pooler` endpoint and include `sslmode=require`) and recreate the backend container. A default project is created automatically and receives standalone generated tests. The selected project is persisted and restored after restart. Collection/request changes and assertion edits are saved explicitly; generated cases and execution results are saved automatically. Existing SQLite files are not migrated automatically.
+Set `DATABASE_URL` in `.env` for local app processes. The standard Docker Compose stack uses its `postgres` service and persists data in the named `api_agent_pgdata` volume. For an external database, set `DATABASE_URL_DOCKER` to Neon's full PostgreSQL URL (prefer its `-pooler` endpoint and include `sslmode=require`), stop the standard stack, and run `make docker-up-remote-db`. This starts only FastAPI and Next.js from `docker-compose.remote-db.yml`; startup fails with a clear Compose error if the remote URL is missing. Stop it with `make docker-down-remote-db`. A default project is created automatically and receives standalone generated tests. The selected project is persisted and restored after restart. Collection/request changes and assertion edits are saved explicitly; generated cases and execution results are saved automatically. Existing SQLite files are not migrated automatically.
+
+When `DATABASE_POOLING=true`, the backend uses `DATABASE_POOL_MIN_SIZE`, `DATABASE_POOL_MAX_SIZE`, and `DATABASE_POOL_MAX_IDLE_SECONDS`. The pool's max-idle timeout applies only to connections above its minimum size. For Neon scale-to-zero, configure `DATABASE_POOL_MIN_SIZE=0` and choose an idle timeout such as `DATABASE_POOL_MAX_IDLE_SECONDS=60`; otherwise a positive minimum will remain connected. With pooling disabled, each operation closes its direct connection when finished. Neon determines its own compute suspension behavior, and other clients or active work can keep compute running.
 
 ### Project Chat, Knowledge Hub, and generation context
 
@@ -268,6 +270,7 @@ Set one or more provider keys in `.env`, then arrange their precedence with `LLM
 
 - Local: start PostgreSQL with `make docker-db-up`, then run `make run-local-backend` and `make run-local-web` in separate terminals.
 - Docker: `make docker-up-build` builds and starts PostgreSQL, FastAPI, and Next.js. Subsequent starts can use `make docker-up`; stop with `make docker-down`.
+- Docker with Neon: `make docker-up-remote-db` builds and starts only FastAPI and Next.js and requires `DATABASE_URL_DOCKER`; stop with `make docker-down-remote-db`.
 - A fresh local Compose database can be created with `make docker-db-reset`; the command requires typing `RESET` and does not target arbitrary `DATABASE_URL` values.
 - The Next.js development server runs on port 3000. FastAPI runs on port 8000. Compose connects the backend to PostgreSQL on the internal `postgres` hostname.
 - LLM-backed web requests use a 20-minute client timeout. Reverse proxies must allow at least the same duration.
@@ -275,7 +278,7 @@ Set one or more provider keys in `.env`, then arrange their precedence with `LLM
 
 ## 10. Authentication, RBAC, and Security
 
-Set `AUTH_USERNAME`, `AUTH_PASSWORD`, and `AUTH_JWT_SECRET` in `.env` (minimum 32-character signing secret). On startup, FastAPI bootstraps the configured account as `super_admin` in the `users` table (using salted `scrypt` password hashes). FastAPI middleware validates HS256 JWTs (`sub`, `uid`, `role`), enforces `super_admin` access on `/api/v1/admin/*`, and enforces project-level ACLs (`viewer`, `editor`, `owner` in `project_members`) on `/api/v1/projects/{project_id}/*`. Access tokens expire after 15 minutes; opaque refresh tokens are stored hashed in `auth_refresh_tokens`, expire after 30 days, and rotate on use. Outbound HTTP requests (`http/send`, `http/execute-assertions`, `contracts/preview`) validate HTTP(S) schemes and block cloud metadata IPs. PostgreSQL connection pooling can be toggled with `DATABASE_POOLING=true/false`.
+Set `AUTH_USERNAME`, `AUTH_PASSWORD`, and `AUTH_JWT_SECRET` in `.env` (minimum 32-character signing secret). On startup, FastAPI bootstraps the configured account as `super_admin` in the `users` table (using salted `scrypt` password hashes). FastAPI middleware validates HS256 JWTs (`sub`, `uid`, `role`), enforces `super_admin` access on `/api/v1/admin/*`, and enforces project-level ACLs (`viewer`, `editor`, `owner` in `project_members`) on `/api/v1/projects/{project_id}/*`. Access tokens expire after 15 minutes; opaque refresh tokens are stored hashed in `auth_refresh_tokens`, expire after 30 days, and rotate on use. Outbound HTTP requests (`http/send`, `http/execute-assertions`, `contracts/preview`) validate HTTP(S) schemes and block cloud metadata IPs. PostgreSQL pooling and its idle timeout are configurable through `DATABASE_POOLING`, `DATABASE_POOL_MIN_SIZE`, `DATABASE_POOL_MAX_SIZE`, and `DATABASE_POOL_MAX_IDLE_SECONDS`; use a zero minimum to retire every idle connection.
 
 ## 11. Next.js workspace behavior
 

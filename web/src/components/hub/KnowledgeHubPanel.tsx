@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 import DiffView from '@/components/ui/DiffView';
 import Markdown from '@/components/ui/Markdown';
+import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
 import {
   Badge, Button, Checkbox, EmptyState, Field, Input, Modal, Notice, Select,
   Spinner, Tabs, Textarea, cx,
@@ -59,6 +60,8 @@ export default function KnowledgeHubPanel({
   const [editText, setEditText] = useState<string | null>(null);
   const [previewEdit, setPreviewEdit] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [drafting, setDrafting] = useState(false);
+  const [progressVisible, setProgressVisible] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createType, setCreateType] = useState<'feature' | 'microservice'>('feature');
@@ -181,6 +184,8 @@ export default function KnowledgeHubPanel({
       return;
     }
     setBusy(true);
+    setDrafting(true);
+    setProgressVisible(true);
     setError(null);
     try {
       const created = await createBrief(projectId, createType, createName);
@@ -191,6 +196,7 @@ export default function KnowledgeHubPanel({
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not create the page');
     } finally {
+      setDrafting(false);
       setBusy(false);
     }
   }
@@ -922,6 +928,15 @@ export default function KnowledgeHubPanel({
           </div>
         ) : null}
       </Modal>
+      <LoadingModal
+        open={drafting && progressVisible}
+        title="Preparing knowledge update"
+        description="Reviewing the selected conversation and drafting consolidated page updates."
+        onClose={() => setProgressVisible(false)}
+      />
+      {drafting && !progressVisible ? (
+        <TaskProgressStatus label="Knowledge update draft is still running" onClick={() => setProgressVisible(true)} />
+      ) : null}
     </div>
   );
 }

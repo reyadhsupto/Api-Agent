@@ -82,25 +82,41 @@ cp .env.example .env
 Edit `.env` and add at least one provider API key. Set the PostgreSQL values for local application processes. Keep `.env` private; it is excluded from Git.
 
 ```dotenv
+GROQ_API_KEY=your_groq_free_tier_key
 AMD_API_KEY=your_amd_token_lab_api_key
 AMD_MODEL=Gemma-4-31B-IT
 LLM_PROVIDER_ORDER=amd,openrouter,groq,cohere,huggingface
-AUTH_USERNAME=admin
-AUTH_PASSWORD=change_this_local_password
-AUTH_JWT_SECRET=replace_with_a_random_secret_at_least_32_characters
-GROQ_API_KEY=your_groq_free_tier_key
 OPENROUTER_API_KEY=your_openrouter_api_key
 OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
+PROJECT_CHAT_RECENT_MESSAGES=12
+PROJECT_CHAT_CONTEXT_CHAR_BUDGET=24000
+PROJECT_BRIEF_DRAFT_CHAR_BUDGET=48000
 COHERE_API_KEY=your_cohere_free_tier_key
 HUGGINGFACE_API_KEY=your_huggingface_free_tier_key
 DATABASE_URL=postgresql://api_agent:change_this_local_password@localhost:5432/api_agent
+# Optional: set to the Neon connection string to use Neon from the Docker backend.
+# Leave blank to use the local Compose postgres service.
+DATABASE_URL_DOCKER=
+DATABASE_POOLING=true
+DATABASE_POOL_MIN_SIZE=0
+DATABASE_POOL_MAX_SIZE=10
+# Close idle pooled connections after this many seconds. Requires pool min size 0
+# if all idle connections should close (recommended for Neon scale-to-zero).
+DATABASE_POOL_MAX_IDLE_SECONDS=60
+STATIC_PAGES_DIR=static_pages
 POSTGRES_DB=api_agent
 POSTGRES_USER=api_agent
 POSTGRES_PASSWORD=change_this_local_password
 API_AGENT_LLM_MAX_OUTPUT_TOKENS=6000
-PROJECT_CHAT_RECENT_MESSAGES=12
-PROJECT_CHAT_CONTEXT_CHAR_BUDGET=24000
-PROJECT_BRIEF_DRAFT_CHAR_BUDGET=48000
+POSTGRES_PORT=5432
+BACKEND_PORT=8000
+# Next.js server-side FastAPI proxy target.
+BACKEND_URL=http://localhost:8000
+# One local account used by the Next.js frontend.
+AUTH_USERNAME=admin
+AUTH_PASSWORD=change_this_local_password
+# Generate with: python -c "import secrets; print(secrets.token_urlsafe(48))"
+AUTH_JWT_SECRET=replace_with_a_random_secret_at_least_32_characters
 ```
 
 Configure one or more provider keys. `LLM_PROVIDER_ORDER` controls precedence; its default tries AMD Token Lab, OpenRouter, Groq, Cohere, then Hugging Face, skipping providers without keys. Set `AMD_MODEL` in `.env` to choose the AMD model (default `Gemma-4-31B-IT`); `OPENROUTER_MODEL` and `API_AGENT_LLM_MAX_OUTPUT_TOKENS` configure their respective provider/output limit. Generation, Project Chat, and Knowledge Hub model calls share this fallback. A provider/API failure advances to the next provider; malformed generated JSON is reported without another model call. Activity records and chat replies retain provider/model metadata. Ordinary frontend API calls time out after 60 seconds. Project test generation runs as a persisted backend job and the frontend polls short requests for status, avoiding a long browser/proxy request while the model works. Normal chat turns do not trigger a separate extraction call. `PROJECT_CHAT_RECENT_MESSAGES` controls recent messages sent with the rolling summary. `PROJECT_CHAT_CONTEXT_CHAR_BUDGET` bounds chat turns; `PROJECT_BRIEF_DRAFT_CHAR_BUDGET` bounds multi-page Hub drafting. Full transcripts and page versions remain in PostgreSQL. Compose sets the backend database host to `postgres`; local processes normally use `DATABASE_URL` with host `localhost`.
@@ -138,7 +154,15 @@ Use `make docker-up` for subsequent starts with the built images; it skips image
 
 To permanently erase this Compose project's PostgreSQL data and start with the current schema, run `make docker-db-reset` in an interactive terminal and type `RESET` when prompted. This removes all saved projects and their requests, cases, run history, chat, Knowledge Hub pages, and generation activity. It rebuilds and starts the stack; backend initialization creates the tables and built-in Default Project with its project-wide page. It does not target a local process configured with `DATABASE_URL` or an external PostgreSQL volume. See the [full context and database guide](docs/persistent_context.md) for how context is stored and used.
 
-If a host port is already in use, set `POSTGRES_PORT` or `BACKEND_PORT` in `.env`. For local app processes, keep the port in `DATABASE_URL` aligned with `POSTGRES_PORT`. Docker uses the local Compose database by default. To point the Docker backend at Neon instead, set `DATABASE_URL_DOCKER` in `.env` to Neon's full connection string (prefer the pooled hostname ending in `-pooler` and include `sslmode=require`), then recreate the backend with `docker compose up -d --force-recreate backend`. The host-run backend continues using `DATABASE_URL`; never put the Neon URL in frontend environment variables.
+If a host port is already in use, set `POSTGRES_PORT` or `BACKEND_PORT` in `.env`. For local app processes, keep the port in `DATABASE_URL` aligned with `POSTGRES_PORT`. Docker uses local Compose Postgres by default. To run only the frontend and backend containers against Neon, set `DATABASE_URL_DOCKER` in `.env` to Neon's full connection string (prefer the pooled hostname ending in `-pooler` and include `sslmode=require`), stop the local stack with `make docker-down`, then run:
+
+```bash
+make docker-up-remote-db
+```
+
+This uses `docker-compose.remote-db.yml`, which has no Postgres service and requires `DATABASE_URL_DOCKER`. The host-run backend continues using `DATABASE_URL`; never put the Neon URL in frontend environment variables. Stop this stack with `make docker-down-remote-db`. The remote stack uses `WEB_PORT` (default 3000) and `BACKEND_PORT` (default 8000); choose unused ports if another stack is running.
+
+For Neon, application-side PostgreSQL pooling can discard idle connections: set `DATABASE_POOLING=true`, `DATABASE_POOL_MIN_SIZE=0`, and `DATABASE_POOL_MAX_IDLE_SECONDS=60` in `.env`. The timeout is configurable in seconds, and `DATABASE_POOL_MAX_SIZE` limits concurrent connections. A positive minimum keeps that many connections alive, so use zero if all idle connections should be eligible for closure. Neon controls when its compute suspends; closing the app's idle sockets allows its scale-to-zero policy to take effect, but does not override active queries or other connected clients. Recreate the backend container after changing these values.
 
 ## How to use the workspace
 
@@ -239,7 +263,7 @@ Variable mappings are scoped to one flow scenario. They pass a value from a prev
 
 - New requests and imported requests are excluded from test generation by default.
 - Query and header row **Send** toggles control outgoing request fields; these are separate from generation eligibility.
-- Projects, collections, folders, collection/environment variables, saved requests, saved endpoint responses, test cases, normalized `business_requirements`, release revisions, execution history, generation activity, users/ACLs, and DB-backed static HTML sidebar pages persist in PostgreSQL (with optional `DATABASE_POOLING=true/false` pooling). All backend/DB timestamps are stored in UTC and displayed in browser local time.
+- Projects, collections, folders, collection/environment variables, saved requests, saved endpoint responses, test cases, normalized `business_requirements`, release revisions, execution history, generation activity, users/ACLs, and DB-backed static HTML sidebar pages persist in PostgreSQL. Optional pooling supports configurable sizing and idle-connection retirement through `DATABASE_POOLING`, `DATABASE_POOL_MIN_SIZE`, `DATABASE_POOL_MAX_SIZE`, and `DATABASE_POOL_MAX_IDLE_SECONDS`. All backend/DB timestamps are stored in UTC and displayed in browser local time.
 - Knowledge Hub drafts expose the exact LLM prompt and raw response in the draft review modal.
 - Super Admins have an **Admin** menu in the sidebar (`/workspace/admin`) to manage RBAC users, project-level ACLs (`owner`, `editor`, `viewer`), and DB-backed static HTML sidebar tools (upload/paste HTML, serial order, name, icon, and project associations).
 - Successful clarification refinements retain archived case payloads and histories while marking them inactive; their IDs are removed from saved test suites and they cannot be edited, used as generation examples, revised, or executed.
@@ -280,7 +304,9 @@ The backend is FastAPI. Visit `/docs` on the backend host for the interactive sc
 | `make docker-db-reset` | Delete this Compose project's PostgreSQL data after typing `RESET`, then rebuild and start the stack |
 | `make docker-up` | Start the full Compose stack without rebuilding images |
 | `make docker-up-build` | Build images and start the full Compose stack |
+| `make docker-up-remote-db` | Build and start only Next.js and FastAPI, using required `DATABASE_URL_DOCKER` |
 | `make docker-down` | Stop services while preserving PostgreSQL data |
+| `make docker-down-remote-db` | Stop the remote-Neon Docker stack without changing Neon data |
 | `make docker-logs` | Follow Compose logs |
 | `make test` | Run the pytest suite; start PostgreSQL first with `make docker-db-up` |
 | `make clean-cache` | Remove Python and tool caches without deleting `.venv` |
@@ -288,21 +314,28 @@ The backend is FastAPI. Visit `/docs` on the backend host for the interactive sc
 ### Project structure
 
 ```text
-app/                    FastAPI routes, generation, execution, auth, and storage
-design/tokens.py         Shared light/dark theme tokens
-web/                    The only frontend: Next.js, TypeScript, and Tailwind
-  src/app/               Login, authenticated API proxy, and workspace routes
-  src/components/        Workspace, chat, activity, and shared UI components
-  src/context/           Project and theme state
-  src/lib/               Typed API client and domain helpers
-  src/types/             Frontend API contracts
-docs/                   Product and technical guides
-scripts/                Token/type generation and local database reset
-tests/                  Backend, API contract, persistence, and token checks
-Dockerfile.backend       FastAPI image
-docker-compose.yml       PostgreSQL, FastAPI, and Next.js services
-web/Dockerfile           Next.js standalone image
-Makefile                 Local development and Docker workflows
+app/                         FastAPI application, auth, generation, execution, and PostgreSQL storage
+  main.py                    API routes, background jobs, and orchestration
+  generator.py               LLM providers, prompts, and response validation
+  executor.py                HTTP and flow execution
+  storage.py                 PostgreSQL schema, migrations, and repositories
+web/                         Next.js 16, React, TypeScript, and Tailwind frontend
+  src/app/                   Login, workspace pages, and same-origin API routes
+    api/                     Auth/session and authenticated FastAPI proxy handlers
+    workspace/               Home, API, test cases, chat, activity, profile, and admin
+  src/components/            Layout, workspace features, and shared UI primitives
+  src/context/               Auth and project state
+  src/lib/                   Typed API, auth, cURL, and domain helpers
+  src/types/                 Frontend API contracts
+design/tokens.py              Canonical theme tokens for generated frontend styles
+docs/                         Product workflow and technical documentation
+scripts/                      Token/type generation and database utilities
+tests/                         Backend, API, persistence, and contract checks
+Dockerfile.backend             FastAPI container image
+docker-compose.yml             Local PostgreSQL, FastAPI, and Next.js stack
+docker-compose.remote-db.yml   FastAPI and Next.js stack using external PostgreSQL
+web/Dockerfile                 Next.js standalone container image
+Makefile                       Local development and Docker workflows
 ```
 
 See [technical_documentation.md](technical_documentation.md) for architecture and API details, [docs/persistent_context.md](docs/persistent_context.md) for chat and knowledge workflows, and [agent_rules.md](agent_rules.md) for repository conventions.

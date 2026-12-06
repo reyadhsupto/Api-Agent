@@ -49,12 +49,16 @@ class Database:
                 logger.warning("DATABASE_POOLING is true but psycopg_pool is not installed; using direct connections.")
                 self.pooling_enabled = False
             else:
-                min_size = max(1, int(os.getenv("DATABASE_POOL_MIN_SIZE", "2")))
-                max_size = max(min_size, int(os.getenv("DATABASE_POOL_MAX_SIZE", "10")))
+                # A zero minimum lets max_idle retire every idle connection,
+                # which is useful with serverless databases such as Neon.
+                min_size = max(0, int(os.getenv("DATABASE_POOL_MIN_SIZE", "0")))
+                max_size = max(1, min_size, int(os.getenv("DATABASE_POOL_MAX_SIZE", "10")))
+                max_idle_seconds = max(0.0, float(os.getenv("DATABASE_POOL_MAX_IDLE_SECONDS", "60")))
                 self.pool = ConnectionPool(
                     self.dsn,
                     min_size=min_size,
                     max_size=max_size,
+                    max_idle=max_idle_seconds,
                     kwargs={"connect_timeout": 10, "row_factory": dict_row},
                     open=True,
                 )

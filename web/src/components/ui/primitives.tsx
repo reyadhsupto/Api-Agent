@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import Link from 'next/link';
 
 import Icon, { type IconName } from './Icon';
 import { showToast } from './toast';
@@ -9,6 +10,42 @@ import { showToast } from './toast';
 /** Join class names, dropping falsy entries. */
 export function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(' ');
+}
+
+/** Render an animated placeholder while page data is loading. */
+export function Skeleton({ className = '' }: { className?: string }) {
+  return <div aria-hidden="true" className={cx('aa-skel', className)} />;
+}
+
+/** Render a compact table-shaped loading placeholder. */
+export function TableSkeleton({ rows = 4, columns = 4 }: { rows?: number; columns?: number }) {
+  return (
+    <div aria-label="Loading table" role="status" className="space-y-2">
+      <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
+        {Array.from({ length: columns }, (_, index) => <Skeleton key={`head-${index}`} className="h-3" />)}
+      </div>
+      {Array.from({ length: rows }, (_, row) => (
+        <div key={row} className="grid gap-2 border-t border-line-soft pt-2" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
+          {Array.from({ length: columns }, (_, column) => (
+            <Skeleton key={`${row}-${column}`} className={cx('h-7', column === 0 && 'w-4/5')} />
+          ))}
+        </div>
+      ))}
+      <span className="sr-only">Loading data</span>
+    </div>
+  );
+}
+
+/** Show a branded not-found state for missing or inaccessible workspace content. */
+export function NotFoundState({ title = 'Page not found', body = 'This page may have moved, or you may not have access.' }: { title?: string; body?: string }) {
+  return (
+    <div className="mx-auto flex min-h-[55vh] max-w-lg flex-col items-center justify-center text-center">
+      <span className="flex h-16 w-16 items-center justify-center rounded-2xl border border-line-accent bg-accent-soft text-2xl font-black text-accent">404</span>
+      <h1 className="mt-5 text-xl font-bold tracking-tight text-text">{title}</h1>
+      <p className="mt-2 text-sm leading-relaxed text-text-dim">{body}</p>
+      <Link href="/workspace" className="mt-5 inline-flex h-9 items-center rounded-md border border-line-strong bg-panel-alt px-3 text-sm font-semibold text-text hover:bg-hover">Go to workspace</Link>
+    </div>
+  );
 }
 
 const FOCUS = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent';

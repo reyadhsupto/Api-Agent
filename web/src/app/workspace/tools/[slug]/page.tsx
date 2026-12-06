@@ -3,8 +3,8 @@
 import React, { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
-import { Notice, Spinner } from '@/components/ui/primitives';
-import { api } from '@/lib/api';
+import { NotFoundState, Skeleton } from '@/components/ui/primitives';
+import { ApiError, api } from '@/lib/api';
 
 interface StaticPageMeta {
   slug: string;
@@ -17,6 +17,7 @@ export default function StaticToolPage() {
   const slug = String(params?.slug || '');
   const [meta, setMeta] = useState<StaticPageMeta | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     api.get<StaticPageMeta[]>('/api/v1/static-pages')
@@ -24,7 +25,10 @@ export default function StaticToolPage() {
         const found = (Array.isArray(list) ? list : []).find((item) => item.slug === slug) || null;
         setMeta(found);
       })
-      .catch(() => setMeta(null))
+      .catch((caught) => {
+        if (caught instanceof ApiError && (caught.status === 403 || caught.status === 404)) setMeta(null);
+        else setError(caught instanceof Error ? caught.message : 'Could not load this tool.');
+      })
       .finally(() => setLoading(false));
   }, [slug]);
 
@@ -35,13 +39,14 @@ export default function StaticToolPage() {
         description={meta?.hint || 'Mounted static HTML page'}
       />
       {loading ? (
-        <div className="flex items-center gap-2 py-8 text-[12px] text-text-dim">
-          <Spinner /> Loading tool...
+        <div className="space-y-3">
+          <Skeleton className="h-8 w-1/3" />
+          <Skeleton className="h-[min(65vh,44rem)] w-full rounded-xl" />
         </div>
+      ) : error ? (
+        <div className="rounded-lg border border-bad/30 bg-bad/5 p-4 text-sm text-bad">{error}</div>
       ) : !meta ? (
-        <Notice tone="bad">
-          No static HTML page matches &quot;{slug}&quot;.
-        </Notice>
+        <NotFoundState />
       ) : (
         <div className="overflow-hidden rounded-xl border border-line bg-panel shadow-1" style={{ height: 'calc(100vh - 10rem)' }}>
           <iframe

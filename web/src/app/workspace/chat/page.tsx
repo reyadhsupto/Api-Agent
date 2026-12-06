@@ -7,6 +7,7 @@ import KnowledgeHubPanel from '@/components/hub/KnowledgeHubPanel';
 import MessageBubble, { formatDay } from '@/components/chat/MessageBubble';
 import ThreadRail from '@/components/chat/ThreadRail';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
+import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
 import { Badge, Button, Card, EmptyState, Modal, Notice, Spinner, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { api, LLM_TIMEOUT_MS } from '@/lib/api';
@@ -32,6 +33,7 @@ export default function ChatPage() {
   const [loading, setLoading] = useState(false);
   const [opening, setOpening] = useState(false);
   const [sending, setSending] = useState(false);
+  const [progressVisible, setProgressVisible] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [view, setView] = useState<'conversation' | 'briefs'>('conversation');
@@ -171,6 +173,7 @@ export default function ChatPage() {
     const body = draft.trim();
     if (!body || !activeId || sending || thread?.archived) return;
     setSending(true);
+    setProgressVisible(true);
     setError(null);
     setDraft('');
     try {
@@ -190,6 +193,7 @@ export default function ChatPage() {
       setDraft(body);
     } finally {
       setSending(false);
+      setProgressVisible(false);
     }
   }
 
@@ -367,6 +371,15 @@ export default function ChatPage() {
           {pendingDelete ? pendingDelete.title : ''}
         </p>
       </Modal>
+      <LoadingModal
+        open={sending && progressVisible}
+        title="Preparing a project chat response"
+        description="The assistant is using this thread and the selected project context."
+        onClose={() => setProgressVisible(false)}
+      />
+      {sending && !progressVisible ? (
+        <TaskProgressStatus label="Project chat is still working" onClick={() => setProgressVisible(true)} />
+      ) : null}
     </div>
       )}
     </div>

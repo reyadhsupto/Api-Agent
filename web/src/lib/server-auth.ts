@@ -40,6 +40,9 @@ export async function rotateSession(): Promise<TokenPair | null> {
     body: JSON.stringify({ refresh_token: refresh }),
     cache: 'no-store',
   });
+  if (response.status >= 500) {
+    throw new Error('Authentication service is temporarily unavailable.');
+  }
   if (!response.ok) return null;
   return await response.json() as TokenPair;
 }

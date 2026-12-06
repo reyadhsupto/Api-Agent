@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
-import { Badge, Button, Card, Notice, Spinner } from '@/components/ui/primitives';
+import { Badge, Button, Card, Notice, TableSkeleton } from '@/components/ui/primitives';
 import { api } from '@/lib/api';
 import { formatTimestamp } from '@/lib/format';
 
@@ -52,70 +52,43 @@ export default function ProfilePage() {
       />
 
       {loading ? (
-        <div className="flex items-center gap-2 py-8 text-[12px] text-text-dim">
-          <Spinner /> Loading profile...
-        </div>
+        <Card className="p-4"><TableSkeleton rows={5} columns={3} /></Card>
       ) : error || !profile ? (
         <Notice tone="bad">{error || 'Profile unavailable.'}</Notice>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <Card className="p-4">
-            <h2 className="text-[13.5px] font-bold text-text">Profile Info</h2>
-            <dl className="mt-3 grid grid-cols-[8rem_1fr] gap-y-2 text-[12px]">
-              <dt className="text-text-mute">Username</dt>
-              <dd className="font-semibold text-text">{profile.username}</dd>
-              <dt className="text-text-mute">User ID</dt>
-              <dd className="font-mono text-[11px] text-text-dim">{profile.user_id || 'bootstrap'}</dd>
-              <dt className="text-text-mute">Global Role</dt>
-              <dd>
-                <Badge tone={profile.role === 'super_admin' ? 'accent' : 'neutral'}>{profile.role}</Badge>
-              </dd>
-              <dt className="text-text-mute">Status</dt>
-              <dd>
-                <Badge tone={profile.is_active ? 'ok' : 'bad'}>{profile.is_active ? 'Active' : 'Disabled'}</Badge>
-              </dd>
-              <dt className="text-text-mute">Created</dt>
-              <dd className="text-text-dim">{formatTimestamp(profile.created_at)}</dd>
-              <dt className="text-text-mute">Last Updated</dt>
-              <dd className="text-text-dim">{formatTimestamp(profile.updated_at)}</dd>
-            </dl>
-          </Card>
+        <div className="space-y-4">
+          <div className="grid gap-2 sm:grid-cols-3">
+            <Card tone="quiet" className="p-3"><span className="block text-[9.5px] font-semibold uppercase tracking-[.08em] text-text-mute">Account</span><span className="mt-1 block truncate text-base font-bold text-text">{profile.username}</span><span className="mt-1 block"><Badge tone={profile.is_active ? 'ok' : 'bad'}>{profile.is_active ? 'Active' : 'Disabled'}</Badge></span></Card>
+            <Card tone="quiet" className="p-3"><span className="block text-[9.5px] font-semibold uppercase tracking-[.08em] text-text-mute">Global role</span><span className="mt-2 block"><Badge tone={profile.role === 'super_admin' ? 'accent' : 'info'}>{profile.role}</Badge></span><span className="mt-1 block text-[10.5px] text-text-mute">User ID · <span className="font-mono">{profile.user_id || 'bootstrap'}</span></span></Card>
+            <Card tone="quiet" className="p-3"><span className="block text-[9.5px] font-semibold uppercase tracking-[.08em] text-text-mute">Project access</span><span className="mt-1 block text-2xl font-bold leading-none text-text">{profile.project_permissions.length}</span><span className="mt-1 block text-[10.5px] text-text-mute">Assigned projects</span></Card>
+          </div>
 
           <Card className="p-4">
-            <h2 className="text-[13.5px] font-bold text-text">RBAC Capabilities</h2>
-            <div className="mt-3 flex flex-col gap-2 text-[12px]">
-              {[
-                { label: 'Manage users & global roles', allowed: profile.capabilities.manage_users },
-                { label: 'Assign project ACL memberships', allowed: profile.capabilities.manage_project_acls },
-                { label: 'Configure DB-backed static HTML sidebar tools', allowed: profile.capabilities.manage_static_tools },
-                { label: 'Create projects', allowed: profile.capabilities.create_projects },
-              ].map((cap) => (
-                <div key={cap.label} className="flex items-center justify-between rounded border border-line-soft px-3 py-2">
-                  <span className="text-text-dim">{cap.label}</span>
-                  <Badge tone={cap.allowed ? 'ok' : 'neutral'}>{cap.allowed ? 'Allowed' : 'Restricted'}</Badge>
-                </div>
-              ))}
+            <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="text-[13.5px] font-bold text-text">Account details</h2><p className="mt-0.5 text-[11px] text-text-mute">Profile timestamps and administrative capabilities.</p></div><span className="text-[10.5px] text-text-mute">Updated {formatTimestamp(profile.updated_at)}</span></div>
+            <div className="aa-scroll mt-3 overflow-x-auto rounded-md border border-line-soft">
+              <table className="w-full min-w-[540px] text-left text-[11.5px]"><thead className="bg-panel-alt text-[9.5px] uppercase tracking-[.08em] text-text-mute"><tr><th className="px-3 py-2">Capability</th><th className="px-3 py-2">Access</th><th className="px-3 py-2">Account created</th></tr></thead>
+                <tbody className="divide-y divide-line-soft">
+                  {[
+                    { label: 'Manage users and global roles', allowed: profile.capabilities.manage_users },
+                    { label: 'Assign project ACL memberships', allowed: profile.capabilities.manage_project_acls },
+                    { label: 'Configure sidebar tools', allowed: profile.capabilities.manage_static_tools },
+                    { label: 'Create projects', allowed: profile.capabilities.create_projects },
+                  ].map((cap, index) => <tr key={cap.label}><td className="px-3 py-2.5 text-text-dim">{cap.label}</td><td className="px-3 py-2.5"><Badge tone={cap.allowed ? 'ok' : 'neutral'}>{cap.allowed ? 'Allowed' : 'Restricted'}</Badge></td>{index === 0 ? <td rowSpan={4} className="px-3 py-2.5 align-top whitespace-nowrap text-text-mute">{formatTimestamp(profile.created_at)}</td> : null}</tr>)}
+                </tbody>
+              </table>
             </div>
           </Card>
 
-          <Card className="p-4 lg:col-span-2">
-            <h2 className="text-[13.5px] font-bold text-text">Project Access &amp; Permissions</h2>
-            <div className="mt-3 divide-y divide-line-soft rounded-md border border-line-soft">
+          <Card className="p-4">
+            <div><h2 className="text-[13.5px] font-bold text-text">Project access</h2><p className="mt-0.5 text-[11px] text-text-mute">Projects and the permissions granted to this account.</p></div>
+            <div className="aa-scroll mt-3 overflow-x-auto rounded-md border border-line-soft">
               {profile.project_permissions.length === 0 ? (
-                <p className="px-3 py-4 text-center text-[11.5px] text-text-mute">
-                  No project access assigned yet. Ask a Super Admin to grant access.
-                </p>
-              ) : profile.project_permissions.map((perm) => (
-                <div key={perm.project_id} className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
-                  <div>
-                    <span className="font-semibold text-text">{perm.project_name}</span>
-                    <span className="ml-2 font-mono text-[10.5px] text-text-mute">{perm.project_id}</span>
-                  </div>
-                  <Badge tone={perm.role.includes('super_admin') || perm.role === 'owner' ? 'accent' : 'info'}>
-                    {perm.role}
-                  </Badge>
-                </div>
-              ))}
+                <p className="px-3 py-5 text-center text-[11.5px] text-text-mute">No project access assigned yet. Ask a Super Admin to grant access.</p>
+              ) : (
+                <table className="w-full min-w-[560px] text-left text-[11.5px]"><thead className="bg-panel-alt text-[9.5px] uppercase tracking-[.08em] text-text-mute"><tr><th className="px-3 py-2">Project</th><th className="px-3 py-2">Project ID</th><th className="px-3 py-2">Permission</th></tr></thead><tbody className="divide-y divide-line-soft">
+                  {profile.project_permissions.map((perm) => <tr key={perm.project_id} className="hover:bg-hover/50"><td className="px-3 py-2.5 font-semibold text-text">{perm.project_name}</td><td className="px-3 py-2.5 font-mono text-[10px] text-text-mute">{perm.project_id}</td><td className="px-3 py-2.5"><Badge tone={perm.role.includes('super_admin') || perm.role === 'owner' ? 'accent' : 'info'}>{perm.role}</Badge></td></tr>)}
+                </tbody></table>
+              )}
             </div>
           </Card>
         </div>

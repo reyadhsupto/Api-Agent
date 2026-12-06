@@ -7,6 +7,7 @@ import { usePathname } from 'next/navigation';
 import Icon, { type IconName } from '@/components/ui/Icon';
 import { Badge, Button, Input, Modal, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
+import { useSession } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import ThemeToggle from './ThemeToggle';
 
@@ -47,6 +48,7 @@ const NAV: NavEntry[] = [
 export default function Sidebar() {
   const pathname = usePathname();
   const { projects, selectedProjectId, setSelectedProjectId, isLoading, refreshProjects } = useProject();
+  const { identity } = useSession();
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,14 +56,10 @@ export default function Sidebar() {
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [projectFlowOpen, setProjectFlowOpen] = useState(false);
   const [projectSearch, setProjectSearch] = useState('');
-  const [userRole, setUserRole] = useState<string>('');
   const [staticPages, setStaticPages] = useState<StaticPageEntry[]>([]);
 
   useEffect(() => {
     setCollapsed(window.localStorage.getItem('aa-sidebar-collapsed') === 'true');
-    api.get<{ username: string; role?: string }>('/api/v1/auth/me')
-      .then((me) => setUserRole(me?.role || ''))
-      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -236,7 +234,7 @@ export default function Sidebar() {
               </li>
             );
           })}
-          {userRole === 'super_admin' ? (
+          {identity?.role === 'super_admin' ? (
             <li>
               <Link
                 href="/workspace/admin"
