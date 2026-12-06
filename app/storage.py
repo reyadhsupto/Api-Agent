@@ -59,6 +59,10 @@ class Database:
                     min_size=min_size,
                     max_size=max_size,
                     max_idle=max_idle_seconds,
+                    # Neon or an intermediate pooler can close an idle socket
+                    # while it is still present in this process's pool. Check
+                    # it at checkout and replace it before application use.
+                    check=ConnectionPool.check_connection,
                     kwargs={"connect_timeout": 10, "row_factory": dict_row},
                     open=True,
                 )
@@ -83,7 +87,7 @@ class Database:
                     yield connection
                     connection.commit()
                 except Exception:
-                    connection.rollback()
+                    self._rollback_safely(connection)
                     raise
             return
         connection = self.connect()
@@ -91,10 +95,30 @@ class Database:
             yield connection
             connection.commit()
         except Exception:
-            connection.rollback()
+            self._rollback_safely(connection)
             raise
         finally:
             connection.close()
+
+    @staticmethod
+    def _rollback_safely(connection: psycopg.Connection) -> None:
+        """Roll back a failed transaction without hiding its original error.
+
+        A lost PostgreSQL socket can make rollback raise a second error while
+        unwinding the session context. Closing that connection lets the pool
+        discard it and ensures callers receive the original database failure.
+
+        Args:
+            connection: Connection whose operation failed.
+        """
+        try:
+            connection.rollback()
+        except Exception:
+            logger.warning("PostgreSQL rollback failed; discarding the unusable connection.")
+            try:
+                connection.close()
+            except Exception:
+                logger.debug("Failed to close an unusable PostgreSQL connection.", exc_info=True)
 
     def initialize(self) -> None:
         """Create normalized tables and indexes if this is a fresh database."""
@@ -163,6 +187,17 @@ class Database:
                     ON test_runs(project_id, LOWER(name));
                 CREATE INDEX IF NOT EXISTS idx_test_runs_project_updated
                     ON test_runs(project_id, updated_at);
+                CREATE TABLE IF NOT EXISTS project_workspace_records (
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    record_type TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(project_id,record_type,id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_workspace_records_type_updated
+                    ON project_workspace_records(project_id,record_type,updated_at DESC);
                 CREATE TABLE IF NOT EXISTS executions (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -491,22 +526,19 @@ class Database:
     def migrate_general_case_collections(self) -> None:
         """Seed collection groups from saved General cases without changing cases."""
         with self.session() as connection:
-            rows = _execute(connection,
-                "SELECT project_id,payload_json FROM test_cases ORDER BY project_id,ordinal,id",
-            ).fetchall()
-            for row in rows:
-                case = self._decode(row["payload_json"])
-                if not isinstance(case, dict) or case.get("case_kind") != "general":
-                    continue
-                collection_id = str(case.get("case_collection_id") or "__general_scenarios__")
-                collection_name = str(case.get("case_collection_name") or "General scenarios").strip()
-                if not collection_name:
-                    collection_name = "General scenarios"
-                _execute(connection,
-                    "INSERT INTO general_case_collections(project_id,id,name,created_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(project_id,id) DO NOTHING",
-                    (row["project_id"], collection_id, collection_name, _now()),
-                )
+            # Run as a single statement. The previous Python loop made one
+            # database round-trip per General case on every process startup,
+            # which is especially slow through Neon's pooled endpoint.
+            _execute(connection,
+                "INSERT INTO general_case_collections(project_id,id,name,created_at) "
+                "SELECT project_id, "
+                "COALESCE(NULLIF(payload_json::jsonb->>'case_collection_id',''),?), "
+                "COALESCE(NULLIF(BTRIM(payload_json::jsonb->>'case_collection_name'),''),?), ? "
+                "FROM test_cases "
+                "WHERE payload_json::jsonb->>'case_kind'='general' "
+                "ON CONFLICT(project_id,id) DO NOTHING",
+                ("__general_scenarios__", "General scenarios", _now()),
+            )
 
     def list_general_case_collections(self, project_id: str) -> list[dict] | None:
         """List saved General scenario groups for a project."""
@@ -1886,6 +1918,48 @@ class Database:
                     )
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
             return True
+
+    def list_workspace_records(self, project_id: str, record_type: str) -> list[dict] | None:
+        """List project-owned workflow records in most recently updated order."""
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(connection,
+                "SELECT payload_json FROM project_workspace_records WHERE project_id=? AND record_type=? ORDER BY updated_at DESC,id",
+                (project_id, record_type),
+            ).fetchall()
+        return [self._decode(row["payload_json"]) for row in rows]
+
+    def save_workspace_record(self, project_id: str, record_type: str, record: dict) -> dict | None:
+        """Create or update a project-scoped workflow record without changing its identity."""
+        now = _now()
+        item = dict(record)
+        item_id = str(item.get("id") or uuid.uuid4())
+        item["id"] = item_id
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            existing = _execute(connection,
+                "SELECT created_at FROM project_workspace_records WHERE project_id=? AND record_type=? AND id=?",
+                (project_id, record_type, item_id),
+            ).fetchone()
+            item["project_id"] = project_id
+            item["created_at"] = (existing["created_at"] if existing else item.get("created_at")) or now
+            item["updated_at"] = now
+            _execute(connection,
+                "INSERT INTO project_workspace_records(project_id,record_type,id,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(project_id,record_type,id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at",
+                (project_id, record_type, item_id, self._encode(item), item["created_at"], now),
+            )
+        return item
+
+    def delete_workspace_record(self, project_id: str, record_type: str, record_id: str) -> bool:
+        """Delete one workflow record, always scoped to its project and type."""
+        with self.session() as connection:
+            return bool(_execute(connection,
+                "DELETE FROM project_workspace_records WHERE project_id=? AND record_type=? AND id=?",
+                (project_id, record_type, record_id),
+            ).rowcount)
 
     def save_follow_up_generation(
         self, project_id: str, test_cases: list[dict], activity: dict,

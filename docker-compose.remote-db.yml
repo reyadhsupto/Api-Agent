@@ -15,6 +15,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+      # Allow the Python app and a sleeping Neon database time to initialize
+      # before counting failed health checks against the container.
+      start_period: 2m
 
   web:
     build:

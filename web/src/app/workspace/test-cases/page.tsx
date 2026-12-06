@@ -10,13 +10,14 @@ import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
 import RevisionDialog from '@/components/test-cases/RevisionDialog';
 import TestRunManager from '@/components/test-cases/TestRunManager';
 import {
-  Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Notice, Select,
+  Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Modal, Notice, Select,
   Spinner, Textarea, cx,
 } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { useAsync } from '@/lib/hooks';
 import { api } from '@/lib/api';
-import { answerClarifications, executeCase, exportCasesCsv, generateCases, saveCases } from '@/lib/testcases';
+import { answerClarifications, executeCase, exportCasesCsv, generateCases, recordManualOutcome, saveCases } from '@/lib/testcases';
+import { showToast } from '@/components/ui/toast';
 import type {
   BriefScope, ChatThread, ClarificationQuestion, CoverageSummary, GenerationResponse, TestCase,
 } from '@/types/api';
@@ -81,6 +82,10 @@ export default function TestCasesPage() {
   const [loadedRunId, setLoadedRunId] = useState<string | null>(null);
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [clearArmed, setClearArmed] = useState(false);
+  const [testCollections, setTestCollections] = useState<Array<{ id: string; name: string }>>([]);
+  const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> } | null>(null);
+  const [pendingManualCase, setPendingManualCase] = useState<TestCase | null>(null);
+  const [manualFailureReason, setManualFailureReason] = useState('');
 
   useEffect(() => {
     setProgressVisible(phase === 'running');
@@ -117,6 +122,26 @@ export default function TestCasesPage() {
   const revisions = project?.test_case_revisions || [];
   const order = project?.generation_order_ids || [];
   const runs = project?.test_runs || [];
+
+  useEffect(() => {
+    if (!projectId) return;
+    api.get<Array<{ id: string; name: string }>>(`/api/v1/projects/${projectId}/workspace-records/test-case-collections`)
+      .then(setTestCollections).catch(() => setTestCollections([]));
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!projectId || typeof window === 'undefined') return;
+    const planId = new URLSearchParams(window.location.search).get('test_plan');
+    if (!planId) return;
+    api.get<Array<Record<string, unknown>>>(`/api/v1/projects/${projectId}/workspace-records/test-plans`)
+      .then((plans) => {
+        const plan = plans.find((item) => item.id === planId);
+        const ids = Array.isArray(plan?.case_ids) ? plan.case_ids.filter((id): id is string => typeof id === 'string') : [];
+        setSelected(ids);
+        setFlash(`Test plan loaded with ${ids.length} planned case(s).`);
+      })
+      .catch((error) => showToast(error instanceof Error ? error.message : 'Could not load test plan', 'error'));
+  }, [projectId]);
 
   // Use API Workspace eligibility as the source of truth for generation scope.
   // A handoff may pass repeated `endpoint` query parameters to preselect a subset.
@@ -220,6 +245,8 @@ export default function TestCasesPage() {
       && item.revision_id !== revisionFilter) return false;
     if (collectionFilter.startsWith('general:')) {
       if (item.case_kind !== 'general' || (item.case_collection_id || '__general_scenarios__') !== collectionFilter.slice(8)) return false;
+    } else if (collectionFilter.startsWith('case:')) {
+      if ((item.test_collection_id || '') !== collectionFilter.slice(5)) return false;
     } else if (collectionFilter === '__general__') {
       if (item.case_kind !== 'general') return false;
     } else if (collectionFilter !== 'All'
@@ -362,42 +389,92 @@ export default function TestCasesPage() {
     }
   };
 
-  /** Execute every selected, runnable case in order. */
+  /** Persist execution-run progress independently from case execution history. */
+  const persistExecutionRun = async (run: { id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> }, status: string) => {
+    await api.post(`/api/v1/projects/${projectId}/workspace-records/test-execution-runs`, {
+      id: run.id, name: run.name, status,
+      total: run.targets.length, completed: run.index, outcomes: run.outcomes,
+      case_ids: run.targets.map((item) => item.id), plan_id: new URLSearchParams(window.location.search).get('test_plan') || null,
+    });
+  };
+
+  /** Run cases in order, stopping at General cases for a manual tester decision. */
+  const continueExecutionRun = async (initial: { id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> }) => {
+    const current = { ...initial, outcomes: [...initial.outcomes] };
+    setRunningCases(true); setRunProgressVisible(true); setRunErrors([]);
+    while (current.index < current.targets.length) {
+      const item = current.targets[current.index];
+      if (item.case_kind === 'general') {
+        await persistExecutionRun(current, 'waiting_manual');
+        setActiveExecutionRun(current); setPendingManualCase(item); setManualFailureReason('');
+        setRunningCases(false); setRunProgressVisible(false);
+        return;
+      }
+      try {
+        const result = await executeCase(projectId, item);
+        current.outcomes.push({
+          test_case_id: item.id,
+          status: result.status,
+          http_status: result.response_status,
+          elapsed_ms: result.latency_ms,
+          assertions_passed: result.assertions_passed,
+        });
+        setStatuses((prev) => ({ ...prev, [item.id]: result.status }));
+      } catch (caught) {
+        const error = caught instanceof Error ? caught.message : 'Execution failed';
+        current.outcomes.push({ test_case_id: item.id, status: 'error', error });
+        setRunErrors((previous) => [...previous, item.name + ': ' + error]);
+        setStatuses((prev) => ({ ...prev, [item.id]: 'error' }));
+      }
+      current.index += 1;
+      setProgress({ done: current.index, total: current.targets.length });
+      await persistExecutionRun(current, 'running');
+    }
+    const finalStatus = current.outcomes.some((item) => item.status === 'failed' || item.status === 'error') ? 'failed' : 'passed';
+    await persistExecutionRun(current, finalStatus);
+    setActiveExecutionRun(null); setRunningCases(false); setBusy(false);
+    setFlash(`Run completed: ${finalStatus.toUpperCase()} (${current.targets.length} cases).`);
+    await refreshProject();
+  };
+
+  /** Start a durable run for the selected cases, preserving their configured order. */
   const runSelected = async () => {
     const targets = visibleCases.filter((item) => selected.includes(item.id));
     if (targets.length === 0) {
       setFlash('Select at least one case first.');
       return;
     }
-    const runnable = targets.filter((item) => item.case_kind !== 'general');
-    const skipped = targets.length - runnable.length;
-    if (runnable.length === 0) {
-      setFlash('Every selected case is a manual general scenario.');
-      return;
-    }
+    const targetIds = new Set(targets.map((item) => item.id));
+    const orderedTargets = cases.filter((item) => targetIds.has(item.id));
     setBusy(true);
     setRunningCases(true);
     setRunProgressVisible(true);
     setRunErrors([]);
     setFlash(null);
-    setProgress({ done: 0, total: runnable.length });
-    const errors: string[] = [];
-    for (let index = 0; index < runnable.length; index += 1) {
-      const item = runnable[index];
-      try {
-        const result = await executeCase(projectId, item);
-        setStatuses((prev) => ({ ...prev, [item.id]: result.status }));
-      } catch (caught) {
-        errors.push(item.name + ': ' + (caught instanceof Error ? caught.message : 'failed'));
-        setStatuses((prev) => ({ ...prev, [item.id]: 'error' }));
-      }
-      setProgress({ done: index + 1, total: runnable.length });
+    setProgress({ done: 0, total: orderedTargets.length });
+    try {
+      const run = { id: crypto.randomUUID(), name: 'Run · ' + new Date().toLocaleString(), targets: orderedTargets, index: 0, outcomes: [] as Array<Record<string, unknown>> };
+      await persistExecutionRun(run, 'running');
+      await continueExecutionRun(run);
+    } catch (caught) {
+      setRunningCases(false); setBusy(false); setRunProgressVisible(false);
+      showToast(caught instanceof Error ? caught.message : 'Could not start test run', 'error');
     }
-    setRunErrors(errors);
-    setRunningCases(false);
-    setBusy(false);
-    setFlash('Ran ' + String(runnable.length) + ' case(s).'
-      + (skipped ? ' Skipped ' + String(skipped) + ' manual case(s).' : ''));
+  };
+
+  /** Record a manual case outcome then resume the remaining ordered cases. */
+  const completeManualRunCase = async (status: 'passed' | 'failed') => {
+    if (!activeExecutionRun || !pendingManualCase) return;
+    try {
+      const failureReason = status === 'failed' ? manualFailureReason.trim() : '';
+      const result = await recordManualOutcome(projectId, pendingManualCase.id, status, failureReason);
+      const next = { ...activeExecutionRun, index: activeExecutionRun.index + 1, outcomes: [...activeExecutionRun.outcomes, { test_case_id: pendingManualCase.id, status, failure_reason: failureReason }] };
+      setStatuses((previous) => ({ ...previous, [pendingManualCase.id]: status }));
+      setPendingManualCase(null); setActiveExecutionRun(next);
+      setProgress({ done: next.index, total: next.targets.length });
+      void result;
+      await continueExecutionRun(next);
+    } catch (caught) { showToast(caught instanceof Error ? caught.message : 'Could not save manual outcome', 'error'); }
   };
 
   /** Download the CSV for selected cases, or every visible case. */
@@ -409,9 +486,9 @@ export default function TestCasesPage() {
       const ids = visibleCases.filter((item) => selected.includes(item.id)).map((item) => item.id);
       const { blob, filename } = await exportCasesCsv(projectId, ids);
       downloadBlob(blob, filename);
-      setFlash('Exported ' + String(ids.length || visibleCases.length) + ' case(s).');
+      showToast('Exported ' + String(ids.length || visibleCases.length) + ' case(s).', 'success');
     } catch (caught) {
-      setFlash(caught instanceof Error ? caught.message : 'Export failed');
+      showToast(caught instanceof Error ? caught.message : 'Export failed', 'error');
     } finally {
       setBusy(false);
     }
@@ -500,6 +577,8 @@ export default function TestCasesPage() {
             <ManualCaseBuilder
               projectId={projectId}
               endpoints={endpoints}
+              revisions={revisions}
+              runs={runs}
               onCreated={afterCreated}
             />
             <TestRunManager
@@ -929,6 +1008,9 @@ export default function TestCasesPage() {
                     {'General · ' + collection.name}
                   </option>
                 ))}
+                {testCollections.map((collection) => (
+                  <option key={'case:' + collection.id} value={'case:' + collection.id}>{'Test cases · ' + collection.name}</option>
+                ))}
                 {collections.map((collection) => (
                   <option key={collection.id} value={collection.id}>{collection.name}</option>
                 ))}
@@ -1027,10 +1109,22 @@ export default function TestCasesPage() {
     />
     <LoadingModal
       open={runningCases && runProgressVisible}
-      title="Executing selected test cases"
-      description={progress ? `Completed ${progress.done} of ${progress.total} requests. Execution history is saved as each case finishes.` : 'Running selected requests and recording their results.'}
+      title="Executing test run"
+      description={progress ? `Completed ${progress.done} of ${progress.total} cases. Outcomes are saved as each case finishes.` : 'Running selected requests and recording their results.'}
       onClose={() => setRunProgressVisible(false)}
     />
+    <Modal
+      open={Boolean(pendingManualCase)}
+      title="Manual test case required"
+      description={pendingManualCase ? `Record the result for “${pendingManualCase.name}” to continue this test run.` : undefined}
+      onClose={() => undefined}
+      footer={<><Button onClick={() => void completeManualRunCase('failed')} tone="dangerSolid">Failed</Button><Button onClick={() => void completeManualRunCase('passed')} tone="success">Passed</Button></>}
+    >
+      <label className="block text-xs font-semibold text-text-dim">Failure reason (optional)
+        <Textarea className="mt-2" value={manualFailureReason} onChange={(event) => setManualFailureReason(event.target.value)} placeholder="What did you observe?" />
+      </label>
+      <p className="mt-3 text-[11px] text-text-mute">The run is paused here. Mark the manual case to resume the remaining cases.</p>
+    </Modal>
     {phase === 'running' && !progressVisible ? (
       <TaskProgressStatus label="Test case generation is still running" onClick={() => setProgressVisible(true)} />
     ) : null}

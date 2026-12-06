@@ -55,12 +55,21 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 - Activity Logs has Generation and Knowledge activity streams with pagination and a detail view.
 - Details separate summary, evidence, LLM prompt, raw LLM response, and raw JSON. Large payloads load from project-scoped detail endpoints.
 
+### Project QA planning and tracking
+
+- Project-scoped workspace records cover requirements, test-case collections, Test Plans, Bug Reports, QA Release Mail drafts, and Test Runs.
+- RTM coverage means one or more cases are linked to the requirement; latest execution outcomes are displayed separately and do not determine requirement coverage.
+- Test Plans select cases and requirements across project collections and revisions. Runs persist ordered progress and outcomes, link to a plan when started from one, and pause for a tester's Passed/Failed decision at General cases. A run passes only when every result passes; any failure or execution error makes it failed.
+- Manual Single, Flow, and General cases can be added to collections and named suites. Adding a manual case to a revision creates a new revision with copied membership; earlier revisions remain unchanged.
+- Bug Reports capture reproduction steps, expected and actual results, environment, priority, severity, status, and related cases. QA Release Mail has a separate **Release Mail** sidebar page. The generated email follows the user's greeting, scope, validated areas, known issues, clarifications, metrics, and reference-link order as editable plain text that can be copied into Gmail.
+- Browser access and refresh tokens remain HttpOnly cookies. The Next.js server proxy sends only the access token as Bearer to FastAPI; it sends the refresh token only to the refresh route.
+
 ## Local development
 
 - Use `make setup` to install backend and web dependencies. Activate the Python environment of choice before local backend commands.
 - `make docker-db-up` starts PostgreSQL only; `make run-local-backend` and `make run-local-web` run the apps locally.
 - Docker defaults the backend to the Compose `postgres` service. To use a remote Neon database from Docker, set `DATABASE_URL_DOCKER` to Neon's pooled URL with `sslmode=require`; local backend runs continue to use `DATABASE_URL`.
-- `make docker-up-remote-db` starts a separate Compose project containing only FastAPI and Next.js, requires `DATABASE_URL_DOCKER`, and does not start Postgres. Stop it with `make docker-down-remote-db`; stop the standard local stack before switching to avoid host-port conflicts.
+- `make docker-up-remote-db` starts a separate Compose project containing only FastAPI and Next.js, requires `DATABASE_URL_DOCKER`, and does not start Postgres. Its backend health check allows a two-minute startup grace period for app initialization and Neon wake-up; rerun the command if a failed initial attempt later leaves the backend healthy and the web container unstarted. Stop it with `make docker-down-remote-db`; stop the standard local stack before switching to avoid host-port conflicts.
 - `make docker-up-build` builds and starts the full stack; `make docker-up` starts existing images.
 - `make docker-db-reset` removes the local Compose database only after the user types `RESET`.
 - `make check-web`, `make build-web`, `make check-types`, and `make check-tokens` cover the main frontend and generated-contract checks.
@@ -69,8 +78,8 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - `AUTH_USERNAME`, `AUTH_PASSWORD`, and `AUTH_JWT_SECRET` bootstrap the initial `super_admin` user in PostgreSQL (`users` table with scrypt-hashed passwords). Super Admins can manage users and assign project-level ACL roles (`owner`, `editor`, `viewer` in `project_members`) from `/workspace/admin` (visible in the sidebar for `super_admin`). All authenticated users have a top-right header **User Avatar** menu (open on hover or click) with **Profile & Permissions** (`/workspace/profile`), **Change Password** (`/workspace/change-password`), and **Sign out**. Access tokens include `uid` and `role` claims and last 15 minutes; opaque refresh credentials rotate and are stored hashed in PostgreSQL.
 - Super Admins can also upload or paste standalone HTML pages into PostgreSQL (`static_html_pages`) with serial ordering, title, sidebar icon, and multi-project ACL association; users see and can open only the tools associated with projects they have access to.
-- PostgreSQL connection pooling is configurable via `DATABASE_POOLING=true/false` (`DATABASE_POOL_MIN_SIZE`, `DATABASE_POOL_MAX_SIZE`, `DATABASE_POOL_MAX_IDLE_SECONDS`). Set the minimum to `0` to let psycopg close every idle connection after the max-idle timeout; the example uses 60 seconds for Neon scale-to-zero. Direct connections close after each operation when pooling is disabled. All backend and DB timestamps are stored in UTC ISO-8601 (`Z`) and rendered in local browser time in the UI.
-- Next.js keeps its current access and refresh credentials in HttpOnly cookies. Session checks and logout expire legacy cookies whose names start with Streamlit's cookie prefix; LLM provider API keys remain server-side in environment configuration.
+- PostgreSQL connection pooling is configurable via `DATABASE_POOLING=true/false` (`DATABASE_POOL_MIN_SIZE`, `DATABASE_POOL_MAX_SIZE`, `DATABASE_POOL_MAX_IDLE_SECONDS`). Pooled connections are checked on checkout and stale sockets are discarded; rollback failures do not mask the original database error. Set the minimum to `0` to let psycopg close every idle connection after the max-idle timeout; the example uses 60 seconds for Neon scale-to-zero. Direct connections close after each operation when pooling is disabled. All backend and DB timestamps are stored in UTC ISO-8601 (`Z`) and rendered in local browser time in the UI.
+- Next.js keeps its current access and refresh credentials in HttpOnly cookies. On any proxied API `401`, it rotates the refresh credential and retries once; a rejected refresh or second `401` clears both cookies and routes the browser to sign-in. Backend/network failures return a retryable `503` without clearing the session. Session checks and logout expire legacy cookies whose names start with Streamlit's cookie prefix; LLM provider API keys remain server-side in environment configuration.
 - The workspace session gate checks identity once, shares it with the shell and protected routes, and offers Retry when the backend is unavailable. Authenticated users see a designed session-check state; invalid credentials redirect to sign-in. Restricted admin/tool pages render the branded 404 presentation while backend authorization remains enforced.
 - Model calls use `LLM_PROVIDER_ORDER`, defaulting to AMD Token Lab, OpenRouter, Groq, Cohere, then Hugging Face. Providers without keys are skipped. API failures advance to the next provider; malformed generated content is returned as an application error without another provider call.
 - AMD uses `AMD_API_KEY` and `AMD_MODEL`; provider/model metadata is retained in chats and activities. Ordinary frontend API requests use a 60-second timeout. Project test generation uses persisted background jobs so model latency does not hold an HTTP request open; the frontend polls for status and retrieves the saved response when complete.
@@ -79,9 +88,11 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - Dark is the first-visit theme; light/dark preference and collapsed sidebar state persist across reloads.
 - Keep project navigation collapsible, collection/request lists compact, and long outputs in independent scroll areas.
+- The Home workspace overview links to every core module; maintain its cards, desktop sidebar, and mobile navigation from `web/src/lib/navigation.ts` so they stay aligned.
 - The sidebar **Project flow** information action explains each workspace page and the usual request-to-generation-to-review workflow; keep it usable in both expanded and collapsed navigation modes.
 - Success and error notices use a shared top-right toast with a three-second lifetime; hovering, focusing, or pressing pauses its timer, and users can dismiss it directly. Knowledge Hub page editing and rendered Markdown preview share one tabbed panel.
 - Long generation, revision, chat, Hub-draft, and import tasks use dismissible progress dialogs with a reopenable status chip on the current page. Initial data loads use shimmer skeletons; task progress does not claim to survive navigation.
+- When switching Project Chat threads, replace the previous transcript with a conversation-shaped shimmer skeleton until the newly selected thread response arrives; do not flash the old thread's messages under the new selection.
 - Profile and admin access management use responsive tables with compact account and role summaries.
 - Keep run-specific inputs distinct from durable project knowledge. Do not save knowledge without explicit review and user action.
 - Use concise tables and drill-down activity detail rather than putting full prompts and responses in list rows.

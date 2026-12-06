@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState } from 'react';
-
 import { Badge, Button, Input, Menu, Skeleton, cx } from '@/components/ui/primitives';
 import { relativeTime } from '@/lib/format';
 import type { ChatThread } from '@/types/api';

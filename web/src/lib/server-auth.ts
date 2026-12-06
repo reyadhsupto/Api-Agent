@@ -68,13 +68,26 @@ export async function proxyApiRequest(request: Request): Promise<Response> {
     cache: 'no-store',
   });
 
-  let upstream = await forward(access);
+  let upstream: Response;
+  try {
+    upstream = await forward(access);
+  } catch {
+    return NextResponse.json({ detail: 'The API service is temporarily unavailable.' }, { status: 503 });
+  }
   let rotated: TokenPair | null = null;
   if (upstream.status === 401) {
-    rotated = await rotateSession();
+    try {
+      rotated = await rotateSession();
+    } catch {
+      return NextResponse.json({ detail: 'The session could not be refreshed because the API service is unavailable.' }, { status: 503 });
+    }
     if (rotated) {
       access = rotated.access_token;
-      upstream = await forward(access);
+      try {
+        upstream = await forward(access);
+      } catch {
+        return NextResponse.json({ detail: 'The API service is temporarily unavailable.' }, { status: 503 });
+      }
     }
   }
 
@@ -84,7 +97,11 @@ export async function proxyApiRequest(request: Request): Promise<Response> {
     if (value) headers.set(name, value);
   });
   const response = new NextResponse(upstream.body, { status: upstream.status, headers });
-  if (rotated) {
+  // A failed refresh or a second 401 means the browser session is no longer
+  // usable. Expire both cookies so subsequent requests can cleanly sign in.
+  if (upstream.status === 401) {
+    clearAuthCookies(response);
+  } else if (rotated) {
     setAuthCookies(response, rotated);
   }
   return response;

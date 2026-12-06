@@ -10,6 +10,7 @@ import { useProject } from '@/context/ProjectContext';
 import { useSession } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import ThemeToggle from './ThemeToggle';
+import { WORKSPACE_MODULES } from '@/lib/navigation';
 
 interface NavEntry {
   label: string;
@@ -31,10 +32,7 @@ interface StaticPageEntry {
 
 const NAV: NavEntry[] = [
   { label: 'Home', href: '/workspace', icon: 'home', hint: 'Workspace overview' },
-  { label: 'API Workspace', href: '/workspace/api', icon: 'plug', hint: 'Compose and send requests' },
-  { label: 'Test Cases', href: '/workspace/test-cases', icon: 'flask', hint: 'Generate and run suites' },
-  { label: 'Project Chat', href: '/workspace/chat', icon: 'chat', hint: 'Talk through the product' },
-  { label: 'Activity', href: '/workspace/activity', icon: 'pulse', hint: 'Generation and extraction logs' },
+  ...WORKSPACE_MODULES,
 ];
 
 /**
@@ -57,6 +55,14 @@ export default function Sidebar() {
   const [projectFlowOpen, setProjectFlowOpen] = useState(false);
   const [projectSearch, setProjectSearch] = useState('');
   const [staticPages, setStaticPages] = useState<StaticPageEntry[]>([]);
+  const [collapsedTooltip, setCollapsedTooltip] = useState<{ label: string; top: number; left: number } | null>(null);
+
+  /** Show an immediate fixed tooltip for icon-only navigation controls. */
+  const showCollapsedTooltip = (event: React.MouseEvent<HTMLElement> | React.FocusEvent<HTMLElement>, label: string) => {
+    if (!collapsed) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    setCollapsedTooltip({ label, top: rect.top + rect.height / 2, left: rect.right + 8 });
+  };
 
   useEffect(() => {
     setCollapsed(window.localStorage.getItem('aa-sidebar-collapsed') === 'true');
@@ -130,8 +136,11 @@ export default function Sidebar() {
           <div className="flex justify-center">
             <button
               type="button"
-              title="Change project"
               aria-label="Change project"
+              onMouseEnter={(event) => showCollapsedTooltip(event, 'Change project')}
+              onMouseLeave={() => setCollapsedTooltip(null)}
+              onFocus={(event) => showCollapsedTooltip(event, 'Change project')}
+              onBlur={() => setCollapsedTooltip(null)}
               onClick={() => { setProjectSearch(''); setProjectPickerOpen(true); }}
               className="flex h-9 w-9 items-center justify-center rounded-md border border-transparent text-text-dim hover:border-line hover:bg-hover hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
             >
@@ -211,8 +220,11 @@ export default function Sidebar() {
                 <Link
                   href={item.href}
                   aria-current={active ? 'page' : undefined}
-                  title={collapsed ? `${item.label} · ${item.hint}` : undefined}
                   aria-label={collapsed ? item.label : undefined}
+                  onMouseEnter={(event) => showCollapsedTooltip(event, `${item.label} · ${item.hint}`)}
+                  onMouseLeave={() => setCollapsedTooltip(null)}
+                  onFocus={(event) => showCollapsedTooltip(event, `${item.label} · ${item.hint}`)}
+                  onBlur={() => setCollapsedTooltip(null)}
                   className={cx(
                     'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
                     collapsed && 'justify-center px-1',
@@ -239,8 +251,11 @@ export default function Sidebar() {
               <Link
                 href="/workspace/admin"
                 aria-current={pathname === '/workspace/admin' ? 'page' : undefined}
-                title={collapsed ? 'Admin · Users & Project ACL' : undefined}
                 aria-label={collapsed ? 'Admin' : undefined}
+                onMouseEnter={(event) => showCollapsedTooltip(event, 'Admin · Users & Project ACL')}
+                onMouseLeave={() => setCollapsedTooltip(null)}
+                onFocus={(event) => showCollapsedTooltip(event, 'Admin · Users & Project ACL')}
+                onBlur={() => setCollapsedTooltip(null)}
                 className={cx(
                   'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
                   collapsed && 'justify-center px-1',
@@ -277,7 +292,11 @@ export default function Sidebar() {
                     <Link
                       href={href}
                       aria-current={active ? 'page' : undefined}
-                      title={collapsed ? `${page.title} · ${page.hint}` : undefined}
+                      aria-label={collapsed ? page.title : undefined}
+                      onMouseEnter={(event) => showCollapsedTooltip(event, `${page.title} · ${page.hint}`)}
+                      onMouseLeave={() => setCollapsedTooltip(null)}
+                      onFocus={(event) => showCollapsedTooltip(event, `${page.title} · ${page.hint}`)}
+                      onBlur={() => setCollapsedTooltip(null)}
                       className={cx(
                         'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
                         collapsed && 'justify-center px-1',
@@ -311,8 +330,11 @@ export default function Sidebar() {
       <div className={cx('border-t border-line py-2', collapsed ? 'px-2' : 'px-3')}>
         <button
           type="button"
-          title={collapsed ? 'Project flow' : undefined}
           aria-label="Project flow"
+          onMouseEnter={(event) => showCollapsedTooltip(event, 'Project flow')}
+          onMouseLeave={() => setCollapsedTooltip(null)}
+          onFocus={(event) => showCollapsedTooltip(event, 'Project flow')}
+          onBlur={() => setCollapsedTooltip(null)}
           aria-haspopup="dialog"
           onClick={() => setProjectFlowOpen(true)}
           className={cx(
@@ -334,6 +356,15 @@ export default function Sidebar() {
           <p className="mt-2 text-[10px] text-text-mute">v0.2.0 / FastAPI + Next.js</p>
         )}
       </div>
+      {collapsedTooltip && collapsed ? (
+        <div
+          role="tooltip"
+          className="pointer-events-none fixed z-[100] -translate-y-1/2 max-w-64 break-words rounded-md border border-line-strong bg-elevated px-2.5 py-1.5 text-[11px] font-medium text-text shadow-2"
+          style={{ top: collapsedTooltip.top, left: collapsedTooltip.left }}
+        >
+          {collapsedTooltip.label}
+        </div>
+      ) : null}
       <Modal
         open={collapsed && projectPickerOpen}
         title="Change project"

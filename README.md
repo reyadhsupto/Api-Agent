@@ -32,6 +32,11 @@ Api-Agent is a local workspace for building API requests, generating tests with 
 - **Edit and execute tests:** Update generated requests, flow steps, mappings, and assertions. Run one case or a selected batch, inspect request and response details, and save changes to the project.
 - **Create manual tests:** Start a single test from any saved request or assemble a flow from an ordered set of saved requests, then edit the case in the Test Cases workspace.
 - **Create test suites:** Name and save a selection of cases, reload it later, adjust membership, update it, or execute it using the latest saved case versions.
+- **Plan and track QA work:** Create project Test Plans from saved requirements and cases, execute selected cases in order, and review durable run progress/history. Mixed API and General runs pause for a manual Passed/Failed decision; the run resumes afterward and records the overall outcome.
+- **Author manual cases anywhere:** Add manual Single, Flow, or General cases to a test-case collection, named suite, or a new immutable revision. Revision additions copy the prior revision into a new revision so existing releases remain unchanged.
+- **Track bugs and requirement coverage:** Use Bug Reports for reproducible issues with priority, severity, status, environment, expected/actual results, and linked cases. Requirements Traceability Matrix links requirements to cases; coverage is the presence of linked cases, while latest execution outcomes are shown separately.
+- **Draft QA release mail:** Open the dedicated **Release Mail** sidebar page, fill scope, validation, limitations, metrics, and reference links, then generate an editable plain-text email in the established greeting, scope, validation, issue, clarification, metrics, and links order. Copy it directly into Gmail and save drafts per project.
+- **Browse test execution runs:** Test Runs keeps per-case outcomes, progress, test-plan linkage, manual failure reasons, and HTTP errors in project history.
 - **Review activity logs:** Open **Activity Logs** and choose **Generation** to revisit requirements, included endpoints, the prompt, raw LLM response, clarification rounds, and archived output. Choose **Knowledge Extraction** to browse historical extraction attempts and Knowledge Hub activity, including draft prompts/responses, saved page versions, restores, and feature-to-microservice link changes.
 - **Discuss and curate project knowledge:** Project Chat stores project-scoped conversations and current Knowledge Hub pages. Chat turns do not trigger extraction. After discussing and clarifying a topic, choose **Prepare knowledge update**, select project, feature, or microservice pages, review each consolidated draft and GitHub-style section diff, edit with a Markdown preview, then save selected page versions together. Drafts preserve the current page; if a model response appears incomplete, the saved content is carried forward and the UI flags it for review. The current page and draft review have independent scroll areas; the chat composer stays near the bottom while scrolling. Assistant replies align left and user replies right with local timestamps. Long messages can be collapsed. Active threads show by default; archived threads can be restored or permanently deleted from the **⋯** menu.
 - **Handle clarification questions:** Answer them and choose **Refine generated cases** to request another version, or choose **Dismiss** to keep the current output and hide that question round. Dismissal is saved with the generation activity and remains effective after refresh.
@@ -44,9 +49,11 @@ Api-Agent is a local workspace for building API requests, generating tests with 
 
 The frontend is built with Next.js (App Router, TypeScript, Tailwind CSS), the API with FastAPI, and request execution uses Python `requests`. LLM providers include AMD Token Lab, OpenRouter, Groq, Cohere, and Hugging Face; the backend tries configured providers in `LLM_PROVIDER_ORDER` and records which provider/model answered.
 
-FastAPI protects `/api/v1` routes with short-lived JWT access tokens and rotating refresh tokens. Next.js stores them in HttpOnly cookies. Legacy Streamlit-prefixed cookies are expired when the session is checked or the user signs out; provider API keys remain server-side in environment configuration. Configure `AUTH_USERNAME`, `AUTH_PASSWORD`, and a random `AUTH_JWT_SECRET` of at least 32 characters in `.env` before starting the app. This is a single-account local sign-in, not multi-user account management.
+FastAPI protects `/api/v1` routes with short-lived JWT access tokens and rotating refresh tokens. Next.js stores both in HttpOnly cookies; its server proxy sends only the access token as a Bearer token to FastAPI and uses the refresh token only in the refresh request body. Legacy Streamlit-prefixed cookies are expired when the session is checked or the user signs out; provider API keys remain server-side in environment configuration. Configure `AUTH_USERNAME`, `AUTH_PASSWORD`, and a random `AUTH_JWT_SECRET` of at least 32 characters in `.env` before starting the app. This is a single-account local sign-in, not multi-user account management.
 
 ## Typical workflow
+
+For planning and release QA, create requirement records in **Traceability**, map them to saved cases, assemble a **Test Plan** from requirements and cases across collections/revisions/suites, then run the plan from its case selection. HTTP cases run sequentially; a General case pauses the run for a manual verdict. Run progress and history are available under **Test Runs**. Capture discovered issues in **Bug Reports** and draft, edit, and copy a Gmail-ready release email from the **Release Mail** sidebar page.
 
 For the full lifecycle from project chat to reviewed, versioned Knowledge Hub pages and generation context, see the [Project Chat and Knowledge Hub guide](docs/persistent_context.md).
 
@@ -141,7 +148,7 @@ make run-local-web
 
 Open [http://localhost:3000](http://localhost:3000). FastAPI's interactive API documentation is at [http://localhost:8000/docs](http://localhost:8000/docs).
 
-The Next.js app proxies `/api/v1` through authenticated Route Handlers to FastAPI, so the browser only talks to one origin. Access and refresh JWT credentials remain in HttpOnly cookies, and expired access tokens renew automatically. Set `BACKEND_URL` if the backend is not on `http://localhost:8000`.
+The Next.js app proxies `/api/v1` through authenticated Route Handlers to FastAPI, so the browser only talks to one origin. Access and refresh credentials remain in HttpOnly cookies. When an API request returns `401`, the proxy rotates the refresh token and retries that request once; if refresh is expired or rejected, it clears the session and the UI returns to sign-in. Temporary backend failures return a retryable error and do not sign the user out. Set `BACKEND_URL` if the backend is not on `http://localhost:8000`.
 
 ### Run the full stack in Docker
 
@@ -160,9 +167,9 @@ If a host port is already in use, set `POSTGRES_PORT` or `BACKEND_PORT` in `.env
 make docker-up-remote-db
 ```
 
-This uses `docker-compose.remote-db.yml`, which has no Postgres service and requires `DATABASE_URL_DOCKER`. The host-run backend continues using `DATABASE_URL`; never put the Neon URL in frontend environment variables. Stop this stack with `make docker-down-remote-db`. The remote stack uses `WEB_PORT` (default 3000) and `BACKEND_PORT` (default 8000); choose unused ports if another stack is running.
+This uses `docker-compose.remote-db.yml`, which has no Postgres service and requires `DATABASE_URL_DOCKER`. Its backend health check allows a two-minute startup grace period for app initialization and a sleeping Neon database. If a previous attempt reports unhealthy but the backend later becomes healthy, rerun `make docker-up-remote-db` to start the web container. The host-run backend continues using `DATABASE_URL`; never put the Neon URL in frontend environment variables. Stop this stack with `make docker-down-remote-db`. The remote stack uses `WEB_PORT` (default 3000) and `BACKEND_PORT` (default 8000); choose unused ports if another stack is running.
 
-For Neon, application-side PostgreSQL pooling can discard idle connections: set `DATABASE_POOLING=true`, `DATABASE_POOL_MIN_SIZE=0`, and `DATABASE_POOL_MAX_IDLE_SECONDS=60` in `.env`. The timeout is configurable in seconds, and `DATABASE_POOL_MAX_SIZE` limits concurrent connections. A positive minimum keeps that many connections alive, so use zero if all idle connections should be eligible for closure. Neon controls when its compute suspends; closing the app's idle sockets allows its scale-to-zero policy to take effect, but does not override active queries or other connected clients. Recreate the backend container after changing these values.
+For Neon, application-side PostgreSQL pooling can discard idle connections: set `DATABASE_POOLING=true`, `DATABASE_POOL_MIN_SIZE=0`, and `DATABASE_POOL_MAX_IDLE_SECONDS=60` in `.env`. Pooled connections are checked when checked out and stale sockets are discarded. The timeout is configurable in seconds, and `DATABASE_POOL_MAX_SIZE` limits concurrent connections. A positive minimum keeps that many connections alive, so use zero if all idle connections should be eligible for closure. Neon controls when its compute suspends; closing the app's idle sockets allows its scale-to-zero policy to take effect, but does not override active queries or other connected clients. Recreate the backend container after changing these values.
 
 ## How to use the workspace
 
@@ -353,7 +360,7 @@ make check-tokens    # fail when it is stale
 
 - API Workspace provides request editing, collection management, contract import, dependency discovery, and flow generation.
 - Test Cases supports independent Single cases, sequential Flows, requirements-only General scenarios, release revisions, execution history, flaky status, and CSV export.
-- Project Chat supports persistent threads and a versioned Knowledge Hub for project, feature, and microservice context.
+- Project Chat supports persistent threads and a versioned Knowledge Hub for project, feature, and microservice context. Switching threads shows a conversation-shaped shimmer skeleton until that thread's history loads.
 - Activity Logs show generation and Knowledge Hub activity, with prompts and raw model responses in detail views.
 - The sidebar is collapsible and includes persistent project selection and theme controls.
 
