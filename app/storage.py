@@ -59,6 +59,10 @@ class Database:
                     min_size=min_size,
                     max_size=max_size,
                     max_idle=max_idle_seconds,
+                    # Neon or an intermediate pooler can close an idle socket
+                    # while it is still present in this process's pool. Check
+                    # it at checkout and replace it before application use.
+                    check=ConnectionPool.check_connection,
                     kwargs={"connect_timeout": 10, "row_factory": dict_row},
                     open=True,
                 )
@@ -83,7 +87,7 @@ class Database:
                     yield connection
                     connection.commit()
                 except Exception:
-                    connection.rollback()
+                    self._rollback_safely(connection)
                     raise
             return
         connection = self.connect()
@@ -91,10 +95,30 @@ class Database:
             yield connection
             connection.commit()
         except Exception:
-            connection.rollback()
+            self._rollback_safely(connection)
             raise
         finally:
             connection.close()
+
+    @staticmethod
+    def _rollback_safely(connection: psycopg.Connection) -> None:
+        """Roll back a failed transaction without hiding its original error.
+
+        A lost PostgreSQL socket can make rollback raise a second error while
+        unwinding the session context. Closing that connection lets the pool
+        discard it and ensures callers receive the original database failure.
+
+        Args:
+            connection: Connection whose operation failed.
+        """
+        try:
+            connection.rollback()
+        except Exception:
+            logger.warning("PostgreSQL rollback failed; discarding the unusable connection.")
+            try:
+                connection.close()
+            except Exception:
+                logger.debug("Failed to close an unusable PostgreSQL connection.", exc_info=True)
 
     def initialize(self) -> None:
         """Create normalized tables and indexes if this is a fresh database."""
@@ -491,22 +515,19 @@ class Database:
     def migrate_general_case_collections(self) -> None:
         """Seed collection groups from saved General cases without changing cases."""
         with self.session() as connection:
-            rows = _execute(connection,
-                "SELECT project_id,payload_json FROM test_cases ORDER BY project_id,ordinal,id",
-            ).fetchall()
-            for row in rows:
-                case = self._decode(row["payload_json"])
-                if not isinstance(case, dict) or case.get("case_kind") != "general":
-                    continue
-                collection_id = str(case.get("case_collection_id") or "__general_scenarios__")
-                collection_name = str(case.get("case_collection_name") or "General scenarios").strip()
-                if not collection_name:
-                    collection_name = "General scenarios"
-                _execute(connection,
-                    "INSERT INTO general_case_collections(project_id,id,name,created_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(project_id,id) DO NOTHING",
-                    (row["project_id"], collection_id, collection_name, _now()),
-                )
+            # Run as a single statement. The previous Python loop made one
+            # database round-trip per General case on every process startup,
+            # which is especially slow through Neon's pooled endpoint.
+            _execute(connection,
+                "INSERT INTO general_case_collections(project_id,id,name,created_at) "
+                "SELECT project_id, "
+                "COALESCE(NULLIF(payload_json::jsonb->>'case_collection_id',''),?), "
+                "COALESCE(NULLIF(BTRIM(payload_json::jsonb->>'case_collection_name'),''),?), ? "
+                "FROM test_cases "
+                "WHERE payload_json::jsonb->>'case_kind'='general' "
+                "ON CONFLICT(project_id,id) DO NOTHING",
+                ("__general_scenarios__", "General scenarios", _now()),
+            )
 
     def list_general_case_collections(self, project_id: str) -> list[dict] | None:
         """List saved General scenario groups for a project."""

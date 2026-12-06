@@ -6,6 +6,17 @@ export const REQUEST_TIMEOUT_MS = 60000;
 /** Timeout for routes that may wait on a language-model provider. */
 export const LLM_TIMEOUT_MS = 1200000;
 
+let isRedirectingToLogin = false;
+
+/** Redirect once when the server-side session has expired. */
+function redirectToLogin(): void {
+  if (typeof window === 'undefined' || isRedirectingToLogin) return;
+  if (window.location.pathname === '/login') return;
+  isRedirectingToLogin = true;
+  const next = window.location.pathname + window.location.search;
+  window.location.replace('/login?next=' + encodeURIComponent(next));
+}
+
 /** HTTP failure carrying the decoded FastAPI detail. */
 export class ApiError extends Error {
   readonly status: number;
@@ -132,6 +143,7 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
       const message = messageFromDetail(detail)
         || messageFromDetail(payload)
         || 'Request failed (' + response.status + ')';
+      if (response.status === 401) redirectToLogin();
       throw new ApiError(response.status, message, detail ?? payload);
     }
 
@@ -166,6 +178,7 @@ export async function apiDownload(
   const response = await fetch(endpoint, { cache: 'no-store' });
   if (!response.ok) {
     const text = await response.text();
+    if (response.status === 401) redirectToLogin();
     throw new ApiError(response.status, text || 'Download failed (' + response.status + ')', text);
   }
   const disposition = response.headers.get('content-disposition') || '';

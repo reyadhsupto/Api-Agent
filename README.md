@@ -141,7 +141,7 @@ make run-local-web
 
 Open [http://localhost:3000](http://localhost:3000). FastAPI's interactive API documentation is at [http://localhost:8000/docs](http://localhost:8000/docs).
 
-The Next.js app proxies `/api/v1` through authenticated Route Handlers to FastAPI, so the browser only talks to one origin. Access and refresh JWT credentials remain in HttpOnly cookies, and expired access tokens renew automatically. Set `BACKEND_URL` if the backend is not on `http://localhost:8000`.
+The Next.js app proxies `/api/v1` through authenticated Route Handlers to FastAPI, so the browser only talks to one origin. Access and refresh credentials remain in HttpOnly cookies. When an API request returns `401`, the proxy rotates the refresh token and retries that request once; if refresh is expired or rejected, it clears the session and the UI returns to sign-in. Temporary backend failures return a retryable error and do not sign the user out. Set `BACKEND_URL` if the backend is not on `http://localhost:8000`.
 
 ### Run the full stack in Docker
 
@@ -160,9 +160,9 @@ If a host port is already in use, set `POSTGRES_PORT` or `BACKEND_PORT` in `.env
 make docker-up-remote-db
 ```
 
-This uses `docker-compose.remote-db.yml`, which has no Postgres service and requires `DATABASE_URL_DOCKER`. The host-run backend continues using `DATABASE_URL`; never put the Neon URL in frontend environment variables. Stop this stack with `make docker-down-remote-db`. The remote stack uses `WEB_PORT` (default 3000) and `BACKEND_PORT` (default 8000); choose unused ports if another stack is running.
+This uses `docker-compose.remote-db.yml`, which has no Postgres service and requires `DATABASE_URL_DOCKER`. Its backend health check allows a two-minute startup grace period for app initialization and a sleeping Neon database. If a previous attempt reports unhealthy but the backend later becomes healthy, rerun `make docker-up-remote-db` to start the web container. The host-run backend continues using `DATABASE_URL`; never put the Neon URL in frontend environment variables. Stop this stack with `make docker-down-remote-db`. The remote stack uses `WEB_PORT` (default 3000) and `BACKEND_PORT` (default 8000); choose unused ports if another stack is running.
 
-For Neon, application-side PostgreSQL pooling can discard idle connections: set `DATABASE_POOLING=true`, `DATABASE_POOL_MIN_SIZE=0`, and `DATABASE_POOL_MAX_IDLE_SECONDS=60` in `.env`. The timeout is configurable in seconds, and `DATABASE_POOL_MAX_SIZE` limits concurrent connections. A positive minimum keeps that many connections alive, so use zero if all idle connections should be eligible for closure. Neon controls when its compute suspends; closing the app's idle sockets allows its scale-to-zero policy to take effect, but does not override active queries or other connected clients. Recreate the backend container after changing these values.
+For Neon, application-side PostgreSQL pooling can discard idle connections: set `DATABASE_POOLING=true`, `DATABASE_POOL_MIN_SIZE=0`, and `DATABASE_POOL_MAX_IDLE_SECONDS=60` in `.env`. Pooled connections are checked when checked out and stale sockets are discarded. The timeout is configurable in seconds, and `DATABASE_POOL_MAX_SIZE` limits concurrent connections. A positive minimum keeps that many connections alive, so use zero if all idle connections should be eligible for closure. Neon controls when its compute suspends; closing the app's idle sockets allows its scale-to-zero policy to take effect, but does not override active queries or other connected clients. Recreate the backend container after changing these values.
 
 ## How to use the workspace
 
@@ -353,7 +353,7 @@ make check-tokens    # fail when it is stale
 
 - API Workspace provides request editing, collection management, contract import, dependency discovery, and flow generation.
 - Test Cases supports independent Single cases, sequential Flows, requirements-only General scenarios, release revisions, execution history, flaky status, and CSV export.
-- Project Chat supports persistent threads and a versioned Knowledge Hub for project, feature, and microservice context.
+- Project Chat supports persistent threads and a versioned Knowledge Hub for project, feature, and microservice context. Switching threads shows a conversation-shaped shimmer skeleton until that thread's history loads.
 - Activity Logs show generation and Knowledge Hub activity, with prompts and raw model responses in detail views.
 - The sidebar is collapsible and includes persistent project selection and theme controls.
 

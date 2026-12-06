@@ -8,10 +8,36 @@ import MessageBubble, { formatDay } from '@/components/chat/MessageBubble';
 import ThreadRail from '@/components/chat/ThreadRail';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
 import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
-import { Badge, Button, Card, EmptyState, Modal, Notice, Spinner, cx } from '@/components/ui/primitives';
+import { Badge, Button, Card, EmptyState, Modal, Notice, Skeleton, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { api, LLM_TIMEOUT_MS } from '@/lib/api';
 import type { ChatThread } from '@/types/api';
+
+/** Match the conversation's alternating message layout while a thread loads. */
+function ChatHistorySkeleton() {
+  const bubbles = [
+    { align: 'justify-start', width: 'w-[72%]', lines: ['w-1/4', 'w-full', 'w-4/5'] },
+    { align: 'justify-end', width: 'w-[58%]', lines: ['w-1/3', 'w-full'] },
+    { align: 'justify-start', width: 'w-[66%]', lines: ['w-1/4', 'w-full', 'w-5/6', 'w-2/3'] },
+    { align: 'justify-end', width: 'w-[48%]', lines: ['w-1/3', 'w-full', 'w-3/4'] },
+  ];
+
+  return (
+    <div className="space-y-5 py-3" role="status" aria-label="Loading conversation" aria-live="polite">
+      <span className="sr-only">Loading conversation messages</span>
+      {bubbles.map((bubble, index) => (
+        <div key={index} className={cx('flex', bubble.align)}>
+          <div className={cx('space-y-3 rounded-xl border border-line-soft bg-panel-alt/60 px-4 py-3', bubble.width)}>
+            <Skeleton className="h-2.5 w-14" />
+            <div className="space-y-2">
+              {bubble.lines.map((width, line) => <Skeleton key={line} className={cx('h-3', width)} />)}
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 /**
  * Render the project chat surface.
@@ -41,16 +67,27 @@ export default function ChatPage() {
   const [deleting, setDeleting] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
+  /** Switch transcripts immediately and show the loading skeleton for the target. */
+  function selectThread(id: string | null): void {
+    setThread(null);
+    setOpening(Boolean(id));
+    setActiveId(id);
+  }
+
   // Load the rail whenever the project changes.
   useEffect(() => {
     if (!projectId) {
       setThreads([]);
       setThread(null);
       setActiveId(null);
+      setOpening(false);
       return undefined;
     }
     let live = true;
     setLoading(true);
+    setThread(null);
+    setActiveId(null);
+    setOpening(true);
     setError(null);
     api
       .get<ChatThread[]>('/api/v1/projects/' + projectId + '/chat/threads?include_archived=true')
@@ -58,14 +95,14 @@ export default function ChatPage() {
         (rows) => {
           if (!live) return;
           setThreads(rows);
-          setActiveId((current) => (
-            current && rows.some((row) => row.id === current)
-              ? current
-              : (rows.find((row) => !row.archived)?.id ?? rows[0]?.id ?? null)
-          ));
+          const nextId = rows.find((row) => !row.archived)?.id ?? rows[0]?.id ?? null;
+          setThread(null);
+          setOpening(Boolean(nextId));
+          setActiveId(nextId);
         },
         (caught: unknown) => {
           if (live) {
+            setOpening(false);
             setError(caught instanceof Error ? caught.message : 'Could not load threads');
           }
         },
@@ -82,6 +119,7 @@ export default function ChatPage() {
   useEffect(() => {
     if (!projectId || !activeId) {
       setThread(null);
+      setOpening(false);
       return undefined;
     }
     let live = true;
@@ -122,7 +160,7 @@ export default function ChatPage() {
         { title: 'New project chat' },
       );
       setThreads((current) => [created, ...current]);
-      setActiveId(created.id);
+      selectThread(created.id);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not create the thread');
     }
@@ -211,8 +249,7 @@ export default function ChatPage() {
       const remaining = threads.filter((row) => row.id !== pendingDelete.id);
       setThreads(remaining);
       if (activeId === pendingDelete.id) {
-        setActiveId(remaining.find((row) => !row.archived)?.id ?? remaining[0]?.id ?? null);
-        setThread(null);
+        selectThread(remaining.find((row) => !row.archived)?.id ?? remaining[0]?.id ?? null);
       }
       setPendingDelete(null);
     } catch (caught) {
@@ -222,7 +259,10 @@ export default function ChatPage() {
     }
   }
 
-  const messages = thread?.messages ?? [];
+  const currentThread = thread?.id === activeId ? thread : null;
+  const selectedThread = threads.find((row) => row.id === activeId) ?? null;
+  const openingThread = Boolean(activeId && opening);
+  const messages = currentThread?.messages ?? [];
 
   if (!project && !isLoadingProject) {
     return (
@@ -254,8 +294,8 @@ export default function ChatPage() {
             </button>
           ))}
         </div>
-        {view === 'conversation' && thread ? (
-          <span className="truncate text-[10.5px] text-text-mute">{thread.title}</span>
+        {view === 'conversation' && (currentThread || selectedThread) ? (
+          <span className="truncate text-[10.5px] text-text-mute">{currentThread?.title || selectedThread?.title}</span>
         ) : null}
       </div>
 
@@ -269,7 +309,7 @@ export default function ChatPage() {
         threads={threads}
         activeId={activeId}
         loading={loading}
-        onSelect={setActiveId}
+        onSelect={selectThread}
         onCreate={() => void createThread()}
         onRename={(id, title) => void renameThread(id, title)}
         onArchive={(row) => void archiveThread(row)}
@@ -279,12 +319,12 @@ export default function ChatPage() {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="shrink-0 px-4 pt-4">
           <PageHeader
-            title={thread?.title || 'New conversation'}
+            title={currentThread?.title || selectedThread?.title || 'New conversation'}
             description="Answers cite the endpoints, Hub pages, and reviewed facts they used."
             actions={
               <>
                 <Badge tone="neutral">{String(messages.length) + ' messages'}</Badge>
-                {thread?.archived ? <Badge tone="warn">archived</Badge> : null}
+                {currentThread?.archived ? <Badge tone="warn">archived</Badge> : null}
               </>
             }
           />
@@ -292,8 +332,8 @@ export default function ChatPage() {
         </div>
 
         <div className="aa-scroll min-h-0 flex-1 overflow-y-auto px-4 py-2">
-          {opening ? <Spinner label="Opening thread" /> : null}
-          {!opening && messages.length === 0 ? (
+          {openingThread ? <ChatHistorySkeleton /> : null}
+          {!openingThread && currentThread && messages.length === 0 ? (
             <Card tone="quiet" className="p-4">
               <p className="text-[12px] text-text-dim">
                 No messages yet. Ask about a requirement, an endpoint, or a gap in the Hub.
@@ -301,7 +341,7 @@ export default function ChatPage() {
             </Card>
           ) : null}
           <div className="flex flex-col gap-2">
-            {messages.map((message, index, rows) => {
+            {!openingThread ? messages.map((message, index, rows) => {
               const stamp = typeof rows[index ?? 0].created_at === 'string'
                 ? String(rows[index ?? 0].created_at)
                 : '';
@@ -319,7 +359,7 @@ export default function ChatPage() {
                   <MessageBubble message={message} />
                 </React.Fragment>
               );
-            })}
+            }) : null}
             {sending ? (
               <div className="mr-auto max-w-[75%] rounded-lg border border-line bg-panel-alt px-3 py-2 text-[11.5px] text-text-dim" role="status" aria-live="polite">
                 <div className="flex items-center gap-2">
@@ -346,8 +386,8 @@ export default function ChatPage() {
           onSend={() => void send()}
           busy={sending}
           archived={Boolean(thread?.archived)}
-          disabled={!activeId}
-          disabledReason={!activeId ? 'Create or select a thread first.' : undefined}
+          disabled={!activeId || openingThread}
+          disabledReason={!activeId ? 'Create or select a thread first.' : openingThread ? 'Loading this conversation…' : undefined}
         />
       </div>
 
