@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 
-import { Badge, Button, Input, Menu, cx } from '@/components/ui/primitives';
+import { Badge, Button, Input, Menu, Skeleton, cx } from '@/components/ui/primitives';
 import { relativeTime } from '@/lib/format';
 import type { ChatThread } from '@/types/api';
 
@@ -88,7 +88,7 @@ export default function ThreadRail({
       </div>
 
       <div className="aa-scroll min-h-0 flex-1 overflow-y-auto p-1.5">
-        {loading ? <p className="px-1 text-[10.5px] text-text-mute">Loading threads</p> : null}
+        {loading ? <div className="space-y-2 p-1" role="status" aria-label="Loading threads">{[0, 1, 2, 3].map((row) => <Skeleton key={row} className="h-11 w-full" />)}</div> : null}
         {!loading && visible.length === 0 ? (
           <p className="px-1 text-[10.5px] text-text-mute">No threads match.</p>
         ) : null}

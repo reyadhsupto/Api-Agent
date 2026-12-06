@@ -5,7 +5,7 @@ import Link from 'next/link';
 
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
 import Icon, { type IconName } from '@/components/ui/Icon';
-import { Card, EmptyState, cx } from '@/components/ui/primitives';
+import { Card, EmptyState, Skeleton, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 
 interface Module {
@@ -48,7 +48,7 @@ export default function WorkspacePage() {
       ) : (
         <>
           <div className="mb-4 grid grid-cols-3 gap-2 sm:max-w-md">
-            {stats.map((stat) => (
+            {isLoadingProject ? Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-14 rounded-md" />) : stats.map((stat) => (
               <Card key={stat.label} tone="quiet" className="px-3 py-2 text-center">
                 <span className="block text-[17px] font-bold leading-none text-text">{stat.value}</span>
                 <span className="mt-1 block text-[9.5px] font-semibold uppercase tracking-[0.07em] text-text-mute">

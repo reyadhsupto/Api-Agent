@@ -5,7 +5,7 @@ import React, { useEffect, useState } from 'react';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
 import ActivityDetail from '@/components/activity/ActivityDetail';
 import {
-  Badge, Button, Card, EmptyState, Modal, Notice, Select, Spinner, cx,
+  Badge, Button, Card, EmptyState, Modal, Notice, Select, TableSkeleton, cx,
 } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { api } from '@/lib/api';
@@ -225,7 +225,7 @@ export default function ActivityPage() {
       {error ? <div className="mb-3"><Notice tone="bad">{error}</Notice></div> : null}
 
       <Card className="overflow-hidden p-0">
-        {loading ? <div className="p-3"><Spinner label="Loading activity" /></div> : null}
+        {loading ? <div className="p-3"><TableSkeleton rows={6} columns={5} /></div> : null}
 
         {!loading && rows.length === 0 ? (
           <div className="p-3">

@@ -7,7 +7,8 @@ PIP := $(VENV_PYTHON) -m pip
 .PHONY: help venv install install-web setup \
         run-backend run-local-backend run-local-web serve-web \
         test gen-tokens gen-types check-tokens check-types check-web build-web \
-        docker-up docker-up-build docker-down docker-db-up docker-db-reset docker-logs \
+        docker-up docker-up-build docker-up-remote-db docker-down docker-down-remote-db \
+        docker-db-up docker-db-reset docker-logs \
         clean-cache clean
 
 help:
@@ -24,7 +25,9 @@ help:
 	@echo "  make docker-db-up       PostgreSQL only, for local app processes"
 	@echo "  make docker-up          Start postgres, backend, and Next.js web"
 	@echo "  make docker-up-build    Rebuild images and start the stack"
+	@echo "  make docker-up-remote-db Build and start only backend and web using DATABASE_URL_DOCKER"
 	@echo "  make docker-down        Stop services and keep PostgreSQL data"
+	@echo "  make docker-down-remote-db  Stop the remote-Neon Docker stack"
 	@echo "  make docker-logs        Follow service logs"
 	@echo ""
 	@echo "Generate and check:"
@@ -96,6 +99,9 @@ docker-up:
 docker-up-build:
 	@docker compose up --build -d
 
+docker-up-remote-db:
+	@docker compose -p api-agent-remote -f docker-compose.remote-db.yml up --build -d
+
 docker-db-up:
 	@docker compose up -d postgres
 
@@ -104,6 +110,9 @@ docker-db-reset:
 
 docker-down:
 	@docker compose down
+
+docker-down-remote-db:
+	@docker compose -p api-agent-remote -f docker-compose.remote-db.yml down
 
 docker-logs:
 	@docker compose logs -f

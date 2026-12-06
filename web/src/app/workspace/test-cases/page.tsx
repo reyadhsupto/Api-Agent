@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
+import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
 import Icon from '@/components/ui/Icon';
 import TestCaseCard from '@/components/test-cases/TestCaseCard';
 import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
@@ -55,6 +56,8 @@ export default function TestCasesPage() {
   const [generalName, setGeneralName] = useState('General scenarios');
 
   const [phase, setPhase] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
+  const [generationTaskTitle, setGenerationTaskTitle] = useState('Generating test cases with AI');
+  const [progressVisible, setProgressVisible] = useState(false);
   const [note, setNote] = useState('');
   const [generated, setGenerated] = useState<TestCase[]>([]);
   const [questions, setQuestions] = useState<ClarificationQuestion[]>([]);
@@ -71,11 +74,17 @@ export default function TestCasesPage() {
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [runErrors, setRunErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [runningCases, setRunningCases] = useState(false);
+  const [runProgressVisible, setRunProgressVisible] = useState(false);
   const [cooldown, setCooldown] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
   const [loadedRunId, setLoadedRunId] = useState<string | null>(null);
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [clearArmed, setClearArmed] = useState(false);
+
+  useEffect(() => {
+    setProgressVisible(phase === 'running');
+  }, [phase]);
 
   const threads = useAsync<ChatThread[]>(
     () => (projectId
@@ -303,6 +312,7 @@ export default function TestCasesPage() {
   /** Ask the configured providers for a new suite. */
   const generate = async () => {
     if (!projectId || (mode !== 'General' && selectedEndpoints.length === 0) || phase === 'running') return;
+    setGenerationTaskTitle('Generating test cases with AI');
     setPhase('running');
     setNote('Generating with the configured providers.');
     setFlash(null);
@@ -337,6 +347,7 @@ export default function TestCasesPage() {
   /** Send clarification answers and merge the refined suite. */
   const submitAnswers = async () => {
     if (!activityId) return;
+    setGenerationTaskTitle('Refining test cases with AI');
     setPhase('running');
     setNote('Refining with your answers.');
     try {
@@ -365,6 +376,8 @@ export default function TestCasesPage() {
       return;
     }
     setBusy(true);
+    setRunningCases(true);
+    setRunProgressVisible(true);
     setRunErrors([]);
     setFlash(null);
     setProgress({ done: 0, total: runnable.length });
@@ -381,6 +394,7 @@ export default function TestCasesPage() {
       setProgress({ done: index + 1, total: runnable.length });
     }
     setRunErrors(errors);
+    setRunningCases(false);
     setBusy(false);
     setFlash('Ran ' + String(runnable.length) + ' case(s).'
       + (skipped ? ' Skipped ' + String(skipped) + ' manual case(s).' : ''));
@@ -443,6 +457,7 @@ export default function TestCasesPage() {
   };
 
   return (
+    <>
     <PageShell>
       <PageHeader
         title="Test Cases"
@@ -718,23 +733,6 @@ export default function TestCasesPage() {
                 {phase === 'running' ? 'Generating…' : cooldown ? 'Wait a moment' : 'Generate cases'}
               </Button>
             </div>
-
-            {phase === 'running' ? (
-              <div className="mt-3 overflow-hidden rounded-md border border-accent/25 bg-accent/5 p-3" role="status" aria-live="polite">
-                <div className="flex items-center gap-2 text-[11.5px] font-semibold text-text">
-                  <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-accent border-r-transparent" aria-hidden="true" />
-                  Generating test cases with the configured model. This may take a few minutes.
-                  <span aria-hidden="true" className="inline-flex gap-0.5 text-accent">
-                    {[0, 1, 2].map((dot) => (
-                      <span key={dot} className="animate-bounce font-bold" style={{ animationDelay: `${dot * 120}ms` }}>·</span>
-                    ))}
-                  </span>
-                </div>
-                <div className="mt-2 h-1 overflow-hidden rounded-full bg-line">
-                  <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />
-                </div>
-              </div>
-            ) : null}
 
             {note ? (
               <p
@@ -1021,5 +1019,24 @@ export default function TestCasesPage() {
         onCreated={afterRevision}
       />
     </PageShell>
+    <LoadingModal
+      open={phase === 'running' && progressVisible}
+      title={generationTaskTitle}
+      description={generationTaskTitle.startsWith('Refining') ? 'Applying your clarification answers to the generated suite.' : 'Building the suite from the selected endpoints, requirements, and project knowledge.'}
+      onClose={() => setProgressVisible(false)}
+    />
+    <LoadingModal
+      open={runningCases && runProgressVisible}
+      title="Executing selected test cases"
+      description={progress ? `Completed ${progress.done} of ${progress.total} requests. Execution history is saved as each case finishes.` : 'Running selected requests and recording their results.'}
+      onClose={() => setRunProgressVisible(false)}
+    />
+    {phase === 'running' && !progressVisible ? (
+      <TaskProgressStatus label="Test case generation is still running" onClick={() => setProgressVisible(true)} />
+    ) : null}
+    {runningCases && !runProgressVisible ? (
+      <TaskProgressStatus label="Test execution is still running" onClick={() => setRunProgressVisible(true)} />
+    ) : null}
+    </>
   );
 }

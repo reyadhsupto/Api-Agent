@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
+import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
 import AssertionsEditor, { countEnabled, emptyAssertions, flattenAssertions } from '@/components/ui/AssertionsEditor';
 import {
   Badge, Button, Card, Checkbox, EmptyState, Field, IconButton, Input, Menu, MethodBadge, Modal,
@@ -18,6 +19,7 @@ import { buildCurlCommand } from '@/lib/curl';
 import {
   evaluateClientAssertions, resolveProjectVariables, sendBrowserRequest,
 } from '@/lib/http-client';
+import { interpolateValue } from '@/lib/http-client';
 import { formatBytes, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
 import type {
   ApiRequest, Assertions, Collection, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
@@ -543,6 +545,8 @@ export default function ApiWorkspacePage() {
   const [collapsedCollections, setCollapsedCollections] = useState<Record<string, boolean>>({});
   const [tab, setTab] = useState('params');
   const [busy, setBusy] = useState(false);
+  const [longTaskLabel, setLongTaskLabel] = useState<string | null>(null);
+  const [progressVisible, setProgressVisible] = useState(false);
   const [flash, setFlash] = useState<{ tone: 'ok' | 'bad' | 'info'; text: string } | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirmCollection, setConfirmCollection] = useState<{ id: string; name: string } | null>(null);
@@ -825,9 +829,11 @@ export default function ApiWorkspacePage() {
   };
 
   /** Copy a draft or saved request as a cURL command. */
-  const copyAsCurl = async (source: { method: string; url: string; headers?: ValueRow[] | Record<string, unknown>; query_params?: ValueRow[] | Record<string, unknown>; body?: unknown; include_body?: boolean }) => {
+  const copyAsCurl = async (source: { method: string; url: string; headers?: ValueRow[] | Record<string, unknown>; query_params?: ValueRow[] | Record<string, unknown>; body?: unknown; include_body?: boolean }, collectionId?: string) => {
     try {
-      const cmd = buildCurlCommand(source);
+      const variables = resolveProjectVariables(project, collectionId);
+      const resolved = interpolateValue(source, variables);
+      const cmd = buildCurlCommand(resolved);
       await navigator.clipboard.writeText(cmd);
       showToast('Copied as cURL.', 'success');
     } catch {
@@ -1161,6 +1167,8 @@ export default function ApiWorkspacePage() {
   }): Promise<boolean> => {
     if (!project) return false;
     setBusy(true);
+    setLongTaskLabel('Saving imported endpoints');
+    setProgressVisible(true);
     try {
       await api.post(
         '/api/v1/projects/' + project.id + '/contracts/import',
@@ -1174,6 +1182,7 @@ export default function ApiWorkspacePage() {
       fail(reason);
       return false;
     } finally {
+      setLongTaskLabel(null);
       setBusy(false);
     }
   };
@@ -1183,6 +1192,8 @@ export default function ApiWorkspacePage() {
     if (!project || (importSourceType === 'file' && !importFile)
       || (importSourceType !== 'file' && !importContent.trim())) return;
     setBusy(true);
+    setLongTaskLabel('Reading the API definition');
+    setProgressVisible(true);
     setImportPreview(null);
     setImportSelected(new Set());
     try {
@@ -1214,6 +1225,7 @@ export default function ApiWorkspacePage() {
     } catch (reason) {
       fail(reason);
     } finally {
+      setLongTaskLabel(null);
       setBusy(false);
     }
   };
@@ -1303,6 +1315,8 @@ export default function ApiWorkspacePage() {
   const generateDependencyFlows = async () => {
     if (!project || !dependencySourceId || dependencySelected.size === 0) return;
     setDependencyBusy(true);
+    setLongTaskLabel('Generating dependency flows');
+    setProgressVisible(true);
     try {
       const result = await api.post<{ test_cases?: unknown[] }>(
         '/api/v1/projects/' + project.id + '/contracts/generate-flows',
@@ -1323,6 +1337,7 @@ export default function ApiWorkspacePage() {
     } catch (reason) {
       fail(reason);
     } finally {
+      setLongTaskLabel(null);
       setDependencyBusy(false);
     }
   };
@@ -1690,7 +1705,7 @@ export default function ApiWorkspacePage() {
                         query_params: active.query,
                         body: active.body,
                         include_body: active.includeBody,
-                      })}
+                      }, active.collectionId)}
                     >
                       Copy as cURL
                     </Button>
@@ -2081,7 +2096,7 @@ export default function ApiWorkspacePage() {
                                             label={'Actions for ' + request.name}
                                             items={[
                                               { label: 'Open', icon: 'external', onSelect: () => openSaved(request) },
-                                              { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request) },
+                                              { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request, collection.id) },
                                               { label: 'Move to root', icon: 'layers', onSelect: () => void moveEndpointToFolder(request.id, collection.id, null) },
                                               { label: 'Duplicate', icon: 'copy', onSelect: () => void duplicateSaved(request) },
                                               { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteSaved(request) },
@@ -2135,7 +2150,7 @@ export default function ApiWorkspacePage() {
                                     label={'Actions for ' + request.name}
                                     items={[
                                       { label: 'Open', icon: 'external', onSelect: () => openSaved(request) },
-                                      { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request) },
+                                      { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request, collection.id) },
                                       { label: 'Duplicate', icon: 'copy', onSelect: () => void duplicateSaved(request) },
                                       { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteSaved(request) },
                                     ]}
@@ -2575,6 +2590,15 @@ export default function ApiWorkspacePage() {
             : 'Click "Save endpoint now" to persist this endpoint, then click Save response again.'}
         </p>
       </Modal>
+      <LoadingModal
+        open={Boolean(longTaskLabel) && progressVisible}
+        title={longTaskLabel || 'Working'}
+        description="This operation may take a moment. You can continue using this page while it finishes."
+        onClose={() => setProgressVisible(false)}
+      />
+      {longTaskLabel && !progressVisible ? (
+        <TaskProgressStatus label={longTaskLabel + ' is in progress'} onClick={() => setProgressVisible(true)} />
+      ) : null}
     </PageShell>
   );
 }

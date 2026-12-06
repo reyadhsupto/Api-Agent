@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 
+import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
 import {
   Badge, Button, Checkbox, Field, Input, Modal, Notice, Select, Textarea,
 } from '@/components/ui/primitives';
@@ -67,6 +68,7 @@ export default function RevisionDialog({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [progressVisible, setProgressVisible] = useState(false);
 
   const [sourceId, setSourceId] = useState('');
   const [baselineIds, setBaselineIds] = useState<string[]>([]);
@@ -173,6 +175,7 @@ export default function RevisionDialog({
       return;
     }
     setBusy(true);
+    setProgressVisible(true);
     setError(null);
     try {
       const created = await createRevision(projectId, {
@@ -198,10 +201,12 @@ export default function RevisionDialog({
       setError(caught instanceof Error ? caught.message : 'Could not create the revision');
     } finally {
       setBusy(false);
+      setProgressVisible(false);
     }
   }
 
   return (
+    <>
     <Modal
       open={open}
       title="Create release revision"
@@ -467,5 +472,15 @@ export default function RevisionDialog({
         </section>
       </div>
     </Modal>
+    <LoadingModal
+      open={busy && progressVisible}
+      title="Creating release revision"
+      description="Updating the selected baseline with current endpoints, requirements, and project knowledge."
+      onClose={() => setProgressVisible(false)}
+    />
+    {busy && !progressVisible ? (
+      <TaskProgressStatus label="Release revision is still running" onClick={() => setProgressVisible(true)} />
+    ) : null}
+    </>
   );
 }

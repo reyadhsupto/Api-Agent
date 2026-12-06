@@ -7,7 +7,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import Icon, { type IconName } from '@/components/ui/Icon';
 import { Badge, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
-import { api } from '@/lib/api';
+import { useSession } from '@/context/AuthContext';
 import ThemeToggle from './ThemeToggle';
 
 const LINKS: { href: string; label: string; icon: IconName }[] = [
@@ -34,15 +34,9 @@ export default function Header() {
   const pathname = usePathname();
   const router = useRouter();
   const { project } = useProject();
-  const [me, setMe] = useState<{ username: string; role?: string } | null>(null);
+  const { identity } = useSession();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    api.get<{ username: string; role?: string }>('/api/v1/auth/me')
-      .then((data) => setMe(data || null))
-      .catch(() => undefined);
-  }, []);
 
   useEffect(() => {
     const onPointerDown = (event: MouseEvent) => {
@@ -110,9 +104,9 @@ export default function Header() {
               className="flex items-center gap-2 rounded-full border border-line bg-panel py-1 pl-1 pr-2.5 text-[11.5px] font-semibold text-text transition-colors hover:border-line-accent hover:bg-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
             >
               <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent-soft text-[10px] font-bold text-accent">
-                {userInitials(me?.username || 'U')}
+                {userInitials(identity?.username || 'U')}
               </span>
-              <span className="hidden max-w-[8rem] truncate sm:inline">{me?.username || 'Account'}</span>
+              <span className="hidden max-w-[8rem] truncate sm:inline">{identity?.username || 'Account'}</span>
               <Icon name="chevronDown" size={11} className="text-text-mute" />
             </button>
 
@@ -123,9 +117,9 @@ export default function Header() {
               >
                 <div className="overflow-hidden rounded-lg border border-line bg-elevated shadow-3">
                   <div className="border-b border-line-soft px-3 py-2">
-                    <p className="truncate text-[12px] font-bold text-text">{me?.username || 'Account'}</p>
-                    <Badge tone={me?.role === 'super_admin' ? 'accent' : 'neutral'} className="mt-1">
-                      {me?.role || 'user'}
+                    <p className="truncate text-[12px] font-bold text-text">{identity?.username || 'Account'}</p>
+                    <Badge tone={identity?.role === 'super_admin' ? 'accent' : 'neutral'} className="mt-1">
+                      {identity?.role || 'user'}
                     </Badge>
                   </div>
                   <div className="flex flex-col p-1">

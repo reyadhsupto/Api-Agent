@@ -83,4 +83,6 @@ flowchart TD
 
 ## Local database reset
 
-`make docker-db-reset` deletes the current Docker Compose project's PostgreSQL volume after the user types `RESET`, then starts the stack so backend initialization creates the schema and built-in Default Project. This is a destructive local development command; it does not target an arbitrary `DATABASE_URL`. `make docker-down` stops services without deleting database data.
+`make docker-db-reset` deletes the current local Docker Compose project's PostgreSQL volume after the user types `RESET`, then starts the stack so backend initialization creates the schema and built-in Default Project. This is a destructive local development command; it does not target an arbitrary `DATABASE_URL`. `make docker-down` stops local services without deleting database data. To use Neon from Docker without starting local PostgreSQL, set `DATABASE_URL_DOCKER` and run `make docker-up-remote-db`; stop those containers with `make docker-down-remote-db`. That separate stack never includes or resets a database service.
+
+For Neon, the backend's optional psycopg pool can retire idle client connections. Set `DATABASE_POOLING=true`, `DATABASE_POOL_MIN_SIZE=0`, and `DATABASE_POOL_MAX_IDLE_SECONDS=60` in `.env` (the timeout is configurable in seconds), then recreate the backend container. A minimum size above zero intentionally keeps that many connections open. Neon controls compute suspension; the app timeout only closes its own idle pool connections and cannot suspend compute while other clients or active work remain.
