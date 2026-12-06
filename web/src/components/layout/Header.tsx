@@ -4,18 +4,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 
-import Icon, { type IconName } from '@/components/ui/Icon';
+import Icon from '@/components/ui/Icon';
 import { Badge, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { useSession } from '@/context/AuthContext';
 import ThemeToggle from './ThemeToggle';
+import { WORKSPACE_MODULES } from '@/lib/navigation';
 
-const LINKS: { href: string; label: string; icon: IconName }[] = [
-  { href: '/workspace/api', label: 'API Workspace', icon: 'plug' },
-  { href: '/workspace/test-cases', label: 'Test Cases', icon: 'flask' },
-  { href: '/workspace/chat', label: 'Project Chat', icon: 'chat' },
-  { href: '/workspace/activity', label: 'Activity', icon: 'pulse' },
-];
+const LINKS = WORKSPACE_MODULES;
 
 function userInitials(username: string): string {
   const clean = username.trim();
@@ -64,6 +60,14 @@ export default function Header() {
         ? 'Change Password'
         : pathname === '/workspace/admin'
           ? 'Admin'
+          : pathname.startsWith('/workspace/test-plans')
+            ? 'Test Plans'
+            : pathname.startsWith('/workspace/bugs')
+              ? 'Bug Reports'
+            : pathname.startsWith('/workspace/runs')
+              ? 'Test Runs'
+              : pathname.startsWith('/workspace/rtm')
+                ? 'Requirements Traceability'
           : 'Workspace';
 
   const signOut = async () => {

@@ -4,23 +4,10 @@ import React from 'react';
 import Link from 'next/link';
 
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
-import Icon, { type IconName } from '@/components/ui/Icon';
+import Icon from '@/components/ui/Icon';
 import { Card, EmptyState, Skeleton, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
-
-interface Module {
-  href: string;
-  label: string;
-  icon: IconName;
-  body: string;
-}
-
-const MODULES: Module[] = [
-  { href: '/workspace/api', label: 'API Workspace', icon: 'plug', body: 'Compose requests, keep collections, and inspect raw responses.' },
-  { href: '/workspace/test-cases', label: 'Test Cases', icon: 'flask', body: 'Generate suites from saved requests, edit assertions, and run them.' },
-  { href: '/workspace/chat', label: 'Project Chat', icon: 'chat', body: 'Discuss behavior with the project context, then turn it into knowledge.' },
-  { href: '/workspace/activity', label: 'Activity', icon: 'pulse', body: 'Audit generation and knowledge-extraction runs with their full payloads.' },
-];
+import { WORKSPACE_MODULES as MODULES } from '@/lib/navigation';
 
 /**
  * Render the workspace landing surface with project statistics.
@@ -58,7 +45,7 @@ export default function WorkspacePage() {
             ))}
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
             {MODULES.map((module) => (
               <Link key={module.href} href={module.href} className="group">
                 <Card className={cx('h-full p-4 transition-colors', 'hover:border-line-accent hover:bg-panel-alt')}>

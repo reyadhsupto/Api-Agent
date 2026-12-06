@@ -55,6 +55,15 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 - Activity Logs has Generation and Knowledge activity streams with pagination and a detail view.
 - Details separate summary, evidence, LLM prompt, raw LLM response, and raw JSON. Large payloads load from project-scoped detail endpoints.
 
+### Project QA planning and tracking
+
+- Project-scoped workspace records cover requirements, test-case collections, Test Plans, Bug Reports, QA Release Mail drafts, and Test Runs.
+- RTM coverage means one or more cases are linked to the requirement; latest execution outcomes are displayed separately and do not determine requirement coverage.
+- Test Plans select cases and requirements across project collections and revisions. Runs persist ordered progress and outcomes, link to a plan when started from one, and pause for a tester's Passed/Failed decision at General cases. A run passes only when every result passes; any failure or execution error makes it failed.
+- Manual Single, Flow, and General cases can be added to collections and named suites. Adding a manual case to a revision creates a new revision with copied membership; earlier revisions remain unchanged.
+- Bug Reports capture reproduction steps, expected and actual results, environment, priority, severity, status, and related cases. QA Release Mail has a separate **Release Mail** sidebar page. The generated email follows the user's greeting, scope, validated areas, known issues, clarifications, metrics, and reference-link order as editable plain text that can be copied into Gmail.
+- Browser access and refresh tokens remain HttpOnly cookies. The Next.js server proxy sends only the access token as Bearer to FastAPI; it sends the refresh token only to the refresh route.
+
 ## Local development
 
 - Use `make setup` to install backend and web dependencies. Activate the Python environment of choice before local backend commands.
@@ -79,6 +88,7 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - Dark is the first-visit theme; light/dark preference and collapsed sidebar state persist across reloads.
 - Keep project navigation collapsible, collection/request lists compact, and long outputs in independent scroll areas.
+- The Home workspace overview links to every core module; maintain its cards, desktop sidebar, and mobile navigation from `web/src/lib/navigation.ts` so they stay aligned.
 - The sidebar **Project flow** information action explains each workspace page and the usual request-to-generation-to-review workflow; keep it usable in both expanded and collapsed navigation modes.
 - Success and error notices use a shared top-right toast with a three-second lifetime; hovering, focusing, or pressing pauses its timer, and users can dismiss it directly. Knowledge Hub page editing and rendered Markdown preview share one tabbed panel.
 - Long generation, revision, chat, Hub-draft, and import tasks use dismissible progress dialogs with a reopenable status chip on the current page. Initial data loads use shimmer skeletons; task progress does not claim to survive navigation.

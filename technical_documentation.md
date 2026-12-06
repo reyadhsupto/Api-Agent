@@ -24,7 +24,7 @@ Next.js web (port 3000) ── server-side API proxy ── FastAPI (port 8000)
                                                       └── target APIs
 ```
 
-Next.js stores access and refresh credentials in HttpOnly cookies. Its Route Handlers attach the access token to requests sent to FastAPI. On a `401`, the proxy rotates the refresh credential and retries the original request once. A rejected refresh or a second `401` expires both cookies, and the frontend routes the user to sign-in. Backend/network failures return a retryable `503` and preserve the cookies. The browser never receives bearer tokens in JavaScript and does not call the backend origin directly. Session checks and logout expire legacy cookies whose names use Streamlit's prefix; provider API keys remain server-side in environment configuration. FastAPI is the authorization boundary for persisted project data.
+Next.js stores access and refresh credentials in HttpOnly cookies. Its Route Handlers attach only the access token as `Authorization: Bearer <access>` to requests sent to FastAPI. The refresh token is sent only in the refresh request body, never in an API authorization header. On a `401`, the proxy rotates the refresh credential and retries the original request once. A rejected refresh or a second `401` expires both cookies, and the frontend routes the user to sign-in. Backend/network failures return a retryable `503` and preserve the cookies. The browser never receives bearer tokens in JavaScript and does not call the backend origin directly. Session checks and logout expire legacy cookies whose names use Streamlit's prefix; provider API keys remain server-side in environment configuration. FastAPI is the authorization boundary for persisted project data.
 
 ## 3. Module Responsibilities
 
@@ -291,6 +291,16 @@ Test Cases supports Single, Flow, General, release revisions, and clarification 
 Project Chat persists multiple threads per project. Chat turns do not invoke knowledge extraction. Users can prepare an explicit Knowledge Hub update from a conversation, review and edit page drafts, inspect changes, and save immutable versions. The Hub has project, feature, and microservice scopes; each feature can link multiple reusable microservice pages. Generation always includes the project page, accepts selected feature pages and their linked services, and keeps run-specific business requirements separate. Activity records retain the exact Hub versions and generation prompt/response used.
 
 Activity Logs provide paged Generation and Knowledge activity streams. Detail views separate summary, evidence, prompt, raw model response, and JSON payloads. The API list endpoints return summaries; detail endpoints load large prompt/response records on demand.
+
+### Project QA planning and tracking
+
+Project workflow records use `project_workspace_records`, keyed by project, record type, and UUID. The allowlisted API is `/api/v1/projects/{project_id}/workspace-records/{record_type}` for requirements, test-case collections, test plans, bug reports, QA release mail drafts, and execution runs. Every operation is project scoped by the authenticated project ACL.
+
+Test Plans store a scope description, requirement IDs, and ordered case IDs. Cases can be selected across saved collections and revisions. The Test Cases workspace creates a durable execution-run record before execution and updates progress after each case. Each HTTP execution is also saved through the existing execution-history route. General cases pause a mixed run; a manual verdict is saved as an execution, and the client continues the remaining cases. Overall run status is `passed` only when every result passes; any failed/error result produces `failed`. A paused run is `waiting_manual`.
+
+Bug Reports retain title, reproduction steps, expected/actual results, environment, priority, severity, status, and related case IDs. RTM requirement coverage means at least one linked saved case; the most recent case outcomes are displayed separately and do not determine requirement coverage. QA Release Mail has its own sidebar route. It uses the configured shared LLM provider dispatcher with structured scope, platform, validation, issue, clarification, metric, and link fields, and instructs the model to return plain text in the user's established section order. The editable text can be copied into Gmail; project drafts and provider/prompt metadata are stored without adding chat history or project knowledge implicitly.
+
+Manual Single, Flow, and General cases can be placed in a test-case collection or named suite. Appending a manual case to a revision creates a new revision and copies the prior revision membership to new case IDs; the source revision remains immutable. Access and refresh tokens remain HttpOnly cookies in the browser; the Next.js proxy sends only the access token as `Authorization: Bearer ...` to FastAPI and uses the refresh token only in the refresh request body.
 
 ## 12. Typed frontend/backend boundary
 

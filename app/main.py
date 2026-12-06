@@ -3052,6 +3052,166 @@ def delete_project_test_run(project_id: str, run_id: str) -> dict:
     return {"message": "Test run deleted"}
 
 
+# Project QA records use a shared JSON-backed repository table. Keep the record
+# types allowlisted here so callers cannot address internal database categories.
+_WORKSPACE_RECORD_TYPES = {
+    "requirements", "test-case-collections", "test-plans", "bug-reports",
+    "qa-release-mails", "test-execution-runs",
+}
+
+
+@app.get("/api/v1/projects/{project_id}/workspace-records/{record_type}")
+def list_workspace_records(project_id: str, record_type: str) -> list[dict]:
+    """List one allowlisted category of project QA records."""
+    if record_type not in _WORKSPACE_RECORD_TYPES:
+        raise HTTPException(status_code=404, detail="Workspace record type not found")
+    rows = database.list_workspace_records(project_id, record_type)
+    if rows is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return rows
+
+
+@app.post("/api/v1/projects/{project_id}/workspace-records/{record_type}")
+def save_workspace_record(project_id: str, record_type: str, request: dict) -> dict:
+    """Create or update a project-scoped QA record after basic shape validation."""
+    if record_type not in _WORKSPACE_RECORD_TYPES:
+        raise HTTPException(status_code=404, detail="Workspace record type not found")
+    if not isinstance(request, dict):
+        raise HTTPException(status_code=422, detail="Record body must be an object")
+    name_fields = {
+        "requirements": "title", "test-case-collections": "name", "test-plans": "name",
+        "bug-reports": "title", "qa-release-mails": "project_name", "test-execution-runs": "name",
+    }
+    field = name_fields[record_type]
+    if not str(request.get(field) or "").strip():
+        raise HTTPException(status_code=422, detail=f"{field} is required")
+    if record_type == "requirements":
+        request = {**request, "status": request.get("status") or "active"}
+    elif record_type == "bug-reports":
+        request = {
+            **request,
+            "status": request.get("status") or "Open",
+            "priority": request.get("priority") or "Medium",
+            "severity": request.get("severity") or "Major",
+        }
+    elif record_type == "test-execution-runs":
+        allowed = {"queued", "running", "waiting_manual", "passed", "failed", "error", "cancelled"}
+        if request.get("status") not in allowed:
+            raise HTTPException(status_code=422, detail="Invalid execution run status")
+    saved = database.save_workspace_record(project_id, record_type, request)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return saved
+
+
+@app.delete("/api/v1/projects/{project_id}/workspace-records/{record_type}/{record_id}")
+def delete_workspace_record(project_id: str, record_type: str, record_id: str) -> dict:
+    """Delete one project-owned draft or record without touching related cases."""
+    if record_type not in _WORKSPACE_RECORD_TYPES:
+        raise HTTPException(status_code=404, detail="Workspace record type not found")
+    if database.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if not database.delete_workspace_record(project_id, record_type, record_id):
+        raise HTTPException(status_code=404, detail="Workspace record not found")
+    return {"deleted": True, "id": record_id}
+
+
+@app.post("/api/v1/projects/{project_id}/test-case-revisions/{revision_id}/append-manual")
+def append_manual_case_to_revision(project_id: str, revision_id: str, request: dict) -> dict:
+    """Create a new immutable revision containing a copied baseline plus a manual case."""
+    project = database.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    source = next((item for item in project.get("test_case_revisions", []) if item.get("id") == revision_id), None)
+    if source is None:
+        raise HTTPException(status_code=404, detail="Revision not found")
+    case = request.get("test_case")
+    if not isinstance(case, dict) or not str(case.get("name") or "").strip():
+        raise HTTPException(status_code=422, detail="A named manual test case is required")
+    cases_by_id = {str(item.get("id")): item for item in project.get("test_cases", [])}
+    copied = []
+    for old_id in source.get("case_ids", []):
+        original = cases_by_id.get(str(old_id))
+        if original is None:
+            continue
+        clone = copy.deepcopy(original)
+        clone["id"] = str(uuid.uuid4())
+        clone["source_case_id"] = str(original.get("source_case_id") or original["id"])
+        clone["revision_id"] = None
+        copied.append(clone)
+    new_case = copy.deepcopy(case)
+    new_case["id"] = str(uuid.uuid4())
+    new_case["revision_id"] = None
+    copied.append(new_case)
+    label = str(request.get("label") or (str(source.get("label") or "Release") + " + manual case")).strip()
+    saved = database.save_test_case_revision(project_id, {
+        "label": label,
+        "source_activity_id": "manual:" + revision_id,
+        "previous_requirements": source.get("previous_requirements", ""),
+        "previous_release_notes": source.get("release_notes", ""),
+        "release_notes": "Manual case added from revision " + str(source.get("label") or revision_id),
+    }, copied)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    for item in copied:
+        item["revision_id"] = saved["id"]
+    database.save_test_cases(project_id, copied)
+    return {"revision": saved, "test_cases": copied}
+
+
+@app.post("/api/v1/projects/{project_id}/qa-release-mails/generate")
+def generate_qa_release_mail(project_id: str, request: dict) -> dict:
+    """Draft release QA communication from the user's structured release inputs."""
+    project = database.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    fields = [
+        "project_name", "in_scope", "out_of_scope", "test_strategy", "automated_coverage",
+        "known_issues", "overall_summary", "platforms_covered", "validated_areas", "clarifications",
+        "scenarios_executed", "requirements_coverage", "test_scenarios", "release_recommendation",
+        "test_case_documentation_link", "regression_cases_link", "work_ticket_link",
+    ]
+    context = {key: str(request.get(key) or "").strip() for key in fields}
+    if not context["project_name"]:
+        context["project_name"] = project.get("name", "")
+    if not context["in_scope"] and not context["test_strategy"]:
+        raise HTTPException(status_code=422, detail="Add in-scope details or a test strategy before drafting")
+    messages = [
+        {"role": "system", "content": (
+            "Write a professional QA release email that follows this exact plain-text structure and order:\n"
+            "Hi Team,\n\n"
+            "Testing of [project] has been completed across [platforms], aligning with the defined requirements.\n\n"
+            "[overall result summary]\n\n"
+            "In Scope:\n[numbered scope and endpoint list]\n"
+            "Out of Scope:\n[numbered exclusions]\n"
+            "The following areas have been validated:\n[grouped platform headings and nested hyphen bullets]\n"
+            "Known issues and limitations:\n[hyphen bullets]\n"
+            "The following items require further confirmation/clarification:\n[hyphen bullets]\n"
+            "Total Test Scenarios Executed: [value]\n"
+            "Requirements Coverage: [value]\n"
+            "Platforms Covered: [value]\n"
+            "Test Scenarios: [value]\n"
+            "Test Cases: [label and exact documentation URL]\n"
+            "Regression Suite: [label and exact URL]\n"
+            "Work Ticket: [label and exact URL]\n\n"
+            "[release recommendation]\n\n"
+            "Keep the greeting, section headings, hierarchy, and metrics as shown. Use ordinary text, numbering, and hyphen bullets only; do not use Markdown bold, headings, tables, HTML, or code fences so the result pastes cleanly into Gmail. Preserve the user's supplied ordering and wording where practical. Group validation details by the supplied platform/service names. Include every supplied known issue and clarification without softening or omitting it. Use only facts from the input; never invent a passed result, zero blockers, percentage, count, approval, deployment readiness, date, or platform. For missing values, leave a clear editable placeholder such as [Add test count] or [Add release recommendation]. Do not invent endpoint details."
+        )},
+        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+    ]
+    try:
+        result = openrouter_chat(messages, return_details=True)
+    except Exception as exc:
+        logger.exception("QA release mail draft failed for project=%s", project_id)
+        raise HTTPException(status_code=502, detail="Could not draft the QA release email") from exc
+    return {
+        **context,
+        "content": result.get("content", "") if isinstance(result, dict) else str(result or ""),
+        "prompt_messages": messages,
+        "provider_metadata": result.get("provider_metadata", {}) if isinstance(result, dict) else {},
+    }
+
+
 @app.delete("/api/v1/projects/{project_id}")
 def delete_project(project_id: str) -> dict:
     """

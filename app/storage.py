@@ -187,6 +187,17 @@ class Database:
                     ON test_runs(project_id, LOWER(name));
                 CREATE INDEX IF NOT EXISTS idx_test_runs_project_updated
                     ON test_runs(project_id, updated_at);
+                CREATE TABLE IF NOT EXISTS project_workspace_records (
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    record_type TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(project_id,record_type,id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_workspace_records_type_updated
+                    ON project_workspace_records(project_id,record_type,updated_at DESC);
                 CREATE TABLE IF NOT EXISTS executions (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1907,6 +1918,48 @@ class Database:
                     )
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
             return True
+
+    def list_workspace_records(self, project_id: str, record_type: str) -> list[dict] | None:
+        """List project-owned workflow records in most recently updated order."""
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(connection,
+                "SELECT payload_json FROM project_workspace_records WHERE project_id=? AND record_type=? ORDER BY updated_at DESC,id",
+                (project_id, record_type),
+            ).fetchall()
+        return [self._decode(row["payload_json"]) for row in rows]
+
+    def save_workspace_record(self, project_id: str, record_type: str, record: dict) -> dict | None:
+        """Create or update a project-scoped workflow record without changing its identity."""
+        now = _now()
+        item = dict(record)
+        item_id = str(item.get("id") or uuid.uuid4())
+        item["id"] = item_id
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            existing = _execute(connection,
+                "SELECT created_at FROM project_workspace_records WHERE project_id=? AND record_type=? AND id=?",
+                (project_id, record_type, item_id),
+            ).fetchone()
+            item["project_id"] = project_id
+            item["created_at"] = (existing["created_at"] if existing else item.get("created_at")) or now
+            item["updated_at"] = now
+            _execute(connection,
+                "INSERT INTO project_workspace_records(project_id,record_type,id,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(project_id,record_type,id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at",
+                (project_id, record_type, item_id, self._encode(item), item["created_at"], now),
+            )
+        return item
+
+    def delete_workspace_record(self, project_id: str, record_type: str, record_id: str) -> bool:
+        """Delete one workflow record, always scoped to its project and type."""
+        with self.session() as connection:
+            return bool(_execute(connection,
+                "DELETE FROM project_workspace_records WHERE project_id=? AND record_type=? AND id=?",
+                (project_id, record_type, record_id),
+            ).rowcount)
 
     def save_follow_up_generation(
         self, project_id: str, test_cases: list[dict], activity: dict,

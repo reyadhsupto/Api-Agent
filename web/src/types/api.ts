@@ -166,6 +166,8 @@ export interface TestCase {
   case_kind?: string;
   case_collection_id?: string;
   case_collection_name?: string;
+  test_collection_id?: string;
+  test_collection_name?: string;
   manual_steps?: string[];
   manual_status?: string;
   manual_failure_reason?: string;
@@ -191,6 +193,18 @@ export interface TestRun {
   id: string;
   name: string;
   case_ids: string[];
+  [key: string]: unknown;
+}
+
+/** Project-owned requirement used by plans, bug links, and the RTM. */
+export interface ProjectRequirement {
+  id: string;
+  key?: string;
+  title: string;
+  description?: string;
+  priority?: string;
+  status?: string;
+  case_ids?: string[];
   [key: string]: unknown;
 }
 
