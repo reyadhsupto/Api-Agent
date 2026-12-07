@@ -88,6 +88,7 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - Dark is the first-visit theme; light/dark preference and collapsed sidebar state persist across reloads.
 - Keep project navigation collapsible, collection/request lists compact, and long outputs in independent scroll areas.
+- Keep manual case creation and test suite management collapsed behind compact, clearly labeled actions at the top of Test Cases; show success toasts after creating cases/suites and saving case details.
 - The Home workspace overview links to every core module; maintain its cards, desktop sidebar, and mobile navigation from `web/src/lib/navigation.ts` so they stay aligned.
 - The sidebar **Project flow** information action explains each workspace page and the usual request-to-generation-to-review workflow; keep it usable in both expanded and collapsed navigation modes.
 - Success and error notices use a shared top-right toast with a three-second lifetime; hovering, focusing, or pressing pauses its timer, and users can dismiss it directly. Knowledge Hub page editing and rendered Markdown preview share one tabbed panel.

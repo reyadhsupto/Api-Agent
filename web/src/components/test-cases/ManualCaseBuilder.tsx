@@ -173,11 +173,18 @@ export default function ManualCaseBuilder({
         </p>
       ) : null}
 
-      {mode === 'general' ? <div className="mt-2 space-y-2">
-        <Input value={name} onChange={(event) => setName(event.target.value)} placeholder="Scenario name" aria-label="Scenario name" />
-        <Input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Scenario context (optional)" aria-label="Scenario context" />
-        <textarea value={manualSteps} onChange={(event) => setManualSteps(event.target.value)} rows={5} placeholder={'One manual step per line\n1. Sign in as…\n2. Verify…'} aria-label="Manual test steps" className="w-full rounded-md border border-line-strong bg-panel px-3 py-2 text-xs text-text placeholder:text-text-mute" />
-      </div> : null}
+      {mode === 'general' ? (
+        <div className="mt-2 space-y-2">
+          <Input value={name} onChange={(event) => setName(event.target.value)} placeholder="Scenario name" aria-label="Scenario name" />
+          <Input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Scenario context (optional)" aria-label="Scenario context" />
+          <textarea value={manualSteps} onChange={(event) => setManualSteps(event.target.value)} rows={5} placeholder={'One manual step per line\n1. Sign in as…\n2. Verify…'} aria-label="Manual test steps" className="w-full rounded-md border border-line-strong bg-panel px-3 py-2 text-xs text-text placeholder:text-text-mute" />
+          <div className="flex justify-end">
+            <Button small icon="plus" disabled={busy || !manualSteps.trim()} onClick={() => void create()}>
+              {busy ? 'Adding…' : 'Add general case'}
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       {mode === 'single' && endpoints.length > 0 ? (
         <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-[1.4fr_1.4fr_auto]">
