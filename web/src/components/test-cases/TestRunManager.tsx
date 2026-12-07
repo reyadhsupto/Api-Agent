@@ -5,6 +5,7 @@ import React, { useState } from 'react';
 import Icon from '@/components/ui/Icon';
 import { Badge, Button, Card, Checkbox, Input, Notice, Select } from '@/components/ui/primitives';
 import { createRun, deleteRun, updateRun } from '@/lib/runs';
+import { showToast } from '@/components/ui/toast';
 import type { TestRun } from '@/types/api';
 
 /**
@@ -53,6 +54,7 @@ export default function TestRunManager({
       const saved = chosen
         ? await updateRun(projectId, chosen.id, title, selectedIds)
         : await createRun(projectId, title, selectedIds);
+      showToast(chosen ? 'Test suite updated.' : 'Test suite created.', 'success');
       setName('');
       setConfirmDelete(false);
       onLoad(saved.id);

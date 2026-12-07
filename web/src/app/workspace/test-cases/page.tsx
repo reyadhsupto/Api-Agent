@@ -81,6 +81,8 @@ export default function TestCasesPage() {
   const [flash, setFlash] = useState<string | null>(null);
   const [loadedRunId, setLoadedRunId] = useState<string | null>(null);
   const [revisionOpen, setRevisionOpen] = useState(false);
+  const [manualBuilderOpen, setManualBuilderOpen] = useState(false);
+  const [suiteManagerOpen, setSuiteManagerOpen] = useState(false);
   const [clearArmed, setClearArmed] = useState(false);
   const [testCollections, setTestCollections] = useState<Array<{ id: string; name: string }>>([]);
   const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> } | null>(null);
@@ -179,7 +181,7 @@ export default function TestCasesPage() {
    */
   const afterCreated = useCallback(async (): Promise<void> => {
     await refreshProject();
-    setFlash('Added a manual case to the project.');
+    showToast('Manual test case added.', 'success');
   }, [refreshProject]);
 
   /**
@@ -573,7 +575,37 @@ export default function TestCasesPage() {
         <Spinner label="Loading project" />
       ) : (
         <div className="flex flex-col gap-3">
-          <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-2">
+            <Button
+              small
+              icon={manualBuilderOpen ? 'chevronDown' : 'plus'}
+              tone={manualBuilderOpen ? 'secondary' : 'ghost'}
+              aria-expanded={manualBuilderOpen}
+              onClick={() => {
+                setManualBuilderOpen((open) => !open);
+                setSuiteManagerOpen(false);
+              }}
+            >
+              {manualBuilderOpen ? 'Close manual case form' : 'Add manual case'}
+            </Button>
+            <Button
+              small
+              icon={suiteManagerOpen ? 'chevronDown' : 'layers'}
+              tone={suiteManagerOpen ? 'secondary' : 'ghost'}
+              aria-expanded={suiteManagerOpen}
+              onClick={() => {
+                setSuiteManagerOpen((open) => !open);
+                setManualBuilderOpen(false);
+              }}
+            >
+              {suiteManagerOpen ? 'Close suite manager' : 'Create or manage test suites'}
+            </Button>
+            <span className="ml-auto text-[10.5px] text-text-mute">
+              {String(cases.length) + ' cases · ' + String(runs.length) + ' suites'}
+            </span>
+          </div>
+
+          {manualBuilderOpen ? (
             <ManualCaseBuilder
               projectId={projectId}
               endpoints={endpoints}
@@ -581,6 +613,8 @@ export default function TestCasesPage() {
               runs={runs}
               onCreated={afterCreated}
             />
+          ) : null}
+          {suiteManagerOpen ? (
             <TestRunManager
               projectId={projectId}
               runs={runs}
@@ -593,7 +627,7 @@ export default function TestCasesPage() {
               }}
               onChanged={() => refreshProject()}
             />
-          </div>
+          ) : null}
 
           <Card className="p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">

@@ -11,6 +11,7 @@ import {
 import { formatLatency, prettyPayload, truncate } from '@/lib/format';
 import { api } from '@/lib/api';
 import { deleteCase, executeCase, recordManualOutcome, saveCases } from '@/lib/testcases';
+import { showToast } from '@/components/ui/toast';
 import type { Assertions, ExecutionResult, TestCase } from '@/types/api';
 
 /** Presentation tone for a generated case type. */
@@ -142,6 +143,7 @@ export default function TestCaseCard({
         request,
       }]);
       setSaveState('saved');
+      showToast('Test case details saved.', 'success');
       onSaved();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not save the case');
