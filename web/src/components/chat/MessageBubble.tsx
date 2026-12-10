@@ -77,7 +77,7 @@ function knowledgeLabel(source: ChatSource): string {
  * @param props - Message to render.
  * @returns Message row with role, time, ordinal, citations, and a copy control.
  */
-export default function MessageBubble({ message }: { message: ChatMessage }) {
+export default function MessageBubble({ message, pending = false }: { message: ChatMessage; pending?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const isUser = message.role === 'user';
@@ -121,6 +121,9 @@ export default function MessageBubble({ message }: { message: ChatMessage }) {
           <span className="font-mono text-[9px] text-text-mute">
             {'#' + String(message.ordinal)}
           </span>
+          {pending ? (
+            <span className="ml-1 text-[9px] font-semibold text-text-mute">Sending…</span>
+          ) : null}
           {model ? (
             <span
               className="ml-1 max-w-[14rem] truncate rounded-pill border border-chip-line bg-chip-fill px-1.5 py-0.5 font-mono text-[9px] text-text-mute"

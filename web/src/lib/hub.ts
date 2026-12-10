@@ -154,7 +154,11 @@ export async function draftFromThread(
     base(projectId)
       + '/chat/threads/' + encodeURIComponent(threadId) + '/knowledge-draft',
     { scope_ids: scopeIds },
-    { timeoutMs: LLM_TIMEOUT_MS, signal },
+    {
+      timeoutMs: LLM_TIMEOUT_MS,
+      signal,
+      authContext: 'preparing the Knowledge Hub draft',
+    },
   );
 }
 
