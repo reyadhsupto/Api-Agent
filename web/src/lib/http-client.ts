@@ -1,8 +1,125 @@
 // Direct browser fetch() runner with {{variable}} interpolation and client-side assertions.
 
-import type { ApiRequest, AssertionResult, HttpResult, Project } from '@/types/api';
+import type { ApiRequest, AssertionResult, HttpResult, Project, VariableType } from '@/types/api';
 
 const VAR_REGEX = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
+
+export interface ResolvedVariableDetail {
+  key: string;
+  value: string | number | boolean | null | undefined;
+  type?: VariableType;
+  source: 'environment' | 'collection' | 'unset';
+  environmentId?: string;
+  environmentName?: string;
+  collectionId?: string;
+  collectionName?: string;
+}
+
+/** Resolve a stored Postman-style string, retaining legacy explicit type metadata when present. */
+export function coerceVariableValue(value: unknown, type?: VariableType): string | number | boolean | null {
+  if (!type) {
+    if (typeof value === 'boolean' || typeof value === 'number') return value;
+    const normalized = String(value ?? '').trim();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+    if (normalized === 'null') return null;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(normalized)) {
+      const parsed = Number(normalized);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return String(value ?? '');
+  }
+  if (type === 'boolean') {
+    if (typeof value === 'boolean') return value;
+    const normalized = String(value ?? '').trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+    return String(value ?? '');
+  }
+  if (type === 'integer' || type === 'float') {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return type === 'integer' && !Number.isInteger(value) ? String(value) : value;
+    }
+    const parsed = Number(String(value ?? '').trim());
+    if (Number.isFinite(parsed) && (type === 'float' || Number.isInteger(parsed))) return parsed;
+    return String(value ?? '');
+  }
+  if (value === null) return null;
+  return String(value ?? '');
+}
+
+/**
+ * Extract unique {{variable}} placeholder names from one or more strings.
+ */
+export function extractVariableNames(...texts: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  for (const text of texts) {
+    if (!text) continue;
+    const matches = text.matchAll(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g);
+    for (const match of matches) {
+      if (match[1]) seen.add(match[1]);
+    }
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Resolve one variable's value and its active source (environment overrides collection).
+ */
+export function resolveVariableDetails(
+  project: Project | null | undefined,
+  collectionId: string | undefined,
+  key: string,
+): ResolvedVariableDetail {
+  const activeEnv = (project?.environments || []).find((e) => e.is_active);
+  const col = collectionId ? (project?.collections || []).find((c) => c.id === collectionId) : undefined;
+
+  if (activeEnv) {
+    const envRow = (activeEnv.variables || []).find(
+      (r) => r && r.enabled !== false && String(r.key || '').trim() === key,
+    );
+    if (envRow) {
+      return {
+        key,
+        value: coerceVariableValue(envRow.value, envRow.type),
+        type: envRow.type,
+        source: 'environment',
+        environmentId: activeEnv.id,
+        environmentName: activeEnv.name,
+        collectionId: col?.id,
+        collectionName: col?.name,
+      };
+    }
+  }
+
+  if (col) {
+    const colRow = (col.variables || []).find(
+      (r) => r && r.enabled !== false && String(r.key || '').trim() === key,
+    );
+    if (colRow) {
+      return {
+        key,
+        value: coerceVariableValue(colRow.value, colRow.type),
+        type: colRow.type,
+        source: 'collection',
+        environmentId: activeEnv?.id,
+        environmentName: activeEnv?.name,
+        collectionId: col.id,
+        collectionName: col.name,
+      };
+    }
+  }
+
+  return {
+    key,
+    value: undefined,
+    source: 'unset',
+    environmentId: activeEnv?.id,
+    environmentName: activeEnv?.name,
+    collectionId: col?.id,
+    collectionName: col?.name,
+  };
+}
 
 /**
  * Merge enabled collection variables and active environment variables from the loaded project.
@@ -10,14 +127,14 @@ const VAR_REGEX = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
 export function resolveProjectVariables(
   project?: Project | null,
   collectionId?: string,
-): Record<string, string> {
-  const merged: Record<string, string> = {};
+): Record<string, string | number | boolean | null> {
+  const merged: Record<string, string | number | boolean | null> = {};
   if (!project) return merged;
   if (collectionId) {
     const col = (project.collections || []).find((c) => c.id === collectionId);
     for (const row of col?.variables || []) {
       if (row && row.enabled !== false && String(row.key || '').trim()) {
-        merged[String(row.key).trim()] = String(row.value ?? '');
+        merged[String(row.key).trim()] = coerceVariableValue(row.value, row.type);
       }
     }
   }
@@ -25,7 +142,7 @@ export function resolveProjectVariables(
   if (activeEnv) {
     for (const row of activeEnv.variables || []) {
       if (row && row.enabled !== false && String(row.key || '').trim()) {
-        merged[String(row.key).trim()] = String(row.value ?? '');
+        merged[String(row.key).trim()] = coerceVariableValue(row.value, row.type);
       }
     }
   }
@@ -35,11 +152,15 @@ export function resolveProjectVariables(
 /**
  * Recursively substitute {{var}} placeholders across strings, arrays, and objects.
  */
-export function interpolateValue<T>(value: T, variables: Record<string, string>): T {
+export function interpolateValue<T>(value: T, variables: Record<string, string | number | boolean | null>): T {
   if (!variables || Object.keys(variables).length === 0) return value;
   if (typeof value === 'string') {
+    const exact = value.match(/^\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}$/);
+    if (exact && Object.prototype.hasOwnProperty.call(variables, exact[1])) {
+      return variables[exact[1]] as unknown as T;
+    }
     return value.replace(VAR_REGEX, (full, key: string) => (
-      Object.prototype.hasOwnProperty.call(variables, key) ? variables[key] : full
+      Object.prototype.hasOwnProperty.call(variables, key) ? String(variables[key] ?? '') : full
     )) as unknown as T;
   }
   if (Array.isArray(value)) {
@@ -55,18 +176,27 @@ export function interpolateValue<T>(value: T, variables: Record<string, string>)
   return value;
 }
 
+/** Convert interpolated URL/header/query values back to HTTP text; bodies keep JSON primitives. */
+function stringifyHttpValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => stringifyHttpValue(item));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, stringifyHttpValue(item)]));
+  }
+  return value === null || value === undefined ? '' : String(value);
+}
+
 /**
  * Apply variable interpolation to an ApiRequest copy.
  */
 export function interpolateApiRequest(
   request: ApiRequest,
-  variables: Record<string, string>,
+  variables: Record<string, string | number | boolean | null>,
 ): ApiRequest {
   return {
     ...request,
-    url: interpolateValue(request.url, variables),
-    headers: interpolateValue(request.headers || {}, variables),
-    query_params: interpolateValue(request.query_params || {}, variables),
+    url: String(interpolateValue(request.url, variables) || ''),
+    headers: stringifyHttpValue(interpolateValue(request.headers || {}, variables)) as Record<string, string>,
+    query_params: stringifyHttpValue(interpolateValue(request.query_params || {}, variables)) as Record<string, unknown>,
     body: interpolateValue(request.body, variables),
   };
 }
@@ -77,7 +207,7 @@ export function interpolateApiRequest(
  */
 export async function sendBrowserRequest(
   request: ApiRequest,
-  variables: Record<string, string>,
+  variables: Record<string, string | number | boolean | null>,
   timeoutMs = 60_000,
 ): Promise<HttpResult> {
   const resolved = interpolateApiRequest(request, variables);

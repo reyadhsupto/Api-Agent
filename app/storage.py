@@ -31,6 +31,49 @@ def _execute(connection, query: str, params=()):
     return connection.execute(query.replace("?", "%s"), params)
 
 
+def _coerce_variable_value(value, value_type: str | None):
+    """Resolve a Postman-style value, retaining legacy explicit type metadata."""
+    kind = str(value_type or "").lower()
+    if not kind:
+        if isinstance(value, (bool, int, float)):
+            return value
+        normalized = str(value or "").strip()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+        if normalized == "null":
+            return None
+        if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", normalized, re.IGNORECASE):
+            try:
+                number = float(normalized)
+                if number == number and number not in {float("inf"), float("-inf")}:
+                    return int(number) if number.is_integer() else number
+            except (TypeError, ValueError):
+                pass
+        return str(value or "")
+    if kind == "boolean":
+        if isinstance(value, bool):
+            return value
+        normalized = str(value or "").strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+        return str(value or "")
+    if kind in {"integer", "float"}:
+        try:
+            number = float(value)
+            if number != number or number in {float("inf"), float("-inf")}:
+                raise ValueError
+            if kind == "integer" and not number.is_integer():
+                return str(value or "")
+            return int(number) if kind == "integer" else number
+        except (TypeError, ValueError):
+            return str(value or "")
+    return "" if value is None else str(value)
+
+
 class Database:
     """PostgreSQL repository that keeps the API's nested JSON payloads intact."""
 
@@ -142,6 +185,7 @@ class Database:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     ordinal INTEGER NOT NULL,
+                    auth_json TEXT NOT NULL DEFAULT '{"mode":"none"}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -491,6 +535,7 @@ class Database:
             _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS collection_id TEXT")
             _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS folder_id TEXT")
             _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS variables_json TEXT NOT NULL DEFAULT '[]'")
+            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS auth_json TEXT NOT NULL DEFAULT '{\"mode\":\"none\"}'")
             _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS draft_event_id TEXT")
             _execute(connection, "ALTER TABLE test_case_revisions ADD COLUMN IF NOT EXISTS previous_release_notes TEXT NOT NULL DEFAULT ''")
             _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS sources_json TEXT NOT NULL DEFAULT '[]'")
@@ -1069,8 +1114,46 @@ class Database:
         """Encode an API payload as compact UTF-8 JSON."""
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
-    def list_collections(self, project_id: str) -> list[dict]:
-        """Return project collections with their ordered saved requests."""
+    def project_exists(self, project_id: str) -> bool:
+        """Return whether a project exists without loading any child records."""
+        with self.session() as connection:
+            return bool(_execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone())
+
+    def get_project_summary(self, project_id: str) -> dict | None:
+        """Return project metadata and child counts without loading payload JSON."""
+        with self.session() as connection:
+            project = _execute(
+                connection,
+                "SELECT id,name,description,created_at,updated_at,generation_order_json FROM projects WHERE id=?",
+                (project_id,),
+            ).fetchone()
+            if not project:
+                return None
+            summary = dict(project)
+            try:
+                summary["generation_order_ids"] = json.loads(summary.pop("generation_order_json", "[]") or "[]")
+            except (TypeError, json.JSONDecodeError):
+                summary["generation_order_ids"] = []
+                summary.pop("generation_order_json", None)
+            counts = {}
+            for key, table in (
+                ("collections", "collections"),
+                ("endpoints", "endpoints"),
+                ("test_cases", "test_cases"),
+                ("revisions", "test_case_revisions"),
+                ("suites", "test_runs"),
+                ("executions", "executions"),
+            ):
+                counts[key] = _execute(
+                    connection,
+                    f"SELECT COUNT(*) AS count FROM {table} WHERE project_id=?",
+                    (project_id,),
+                ).fetchone()["count"]
+            summary["counts"] = counts
+            return summary
+
+    def list_collections(self, project_id: str, include_requests: bool = True) -> list[dict]:
+        """Return collection metadata, optionally including ordered request payloads."""
         with self.session() as connection:
             collections = _execute(
                 connection,
@@ -1080,16 +1163,172 @@ class Database:
             result = []
             for collection in collections:
                 item = dict(collection)
-                item["requests"] = [
-                    self._decode(row["payload_json"])
-                    for row in _execute(
+                try:
+                    item["auth"] = json.loads(item.pop("auth_json", "{\"mode\":\"none\"}") or "{\"mode\":\"none\"}")
+                    if not isinstance(item["auth"], dict):
+                        item["auth"] = {"mode": "none"}
+                except (TypeError, json.JSONDecodeError):
+                    item["auth"] = {"mode": "none"}
+                    item.pop("auth_json", None)
+                try:
+                    item["variables"] = json.loads(item.pop("variables_json", "[]") or "[]")
+                    if not isinstance(item["variables"], list):
+                        item["variables"] = []
+                except (TypeError, json.JSONDecodeError):
+                    item["variables"] = []
+                    item.pop("variables_json", None)
+                item["folders"] = [
+                    dict(folder_row) for folder_row in _execute(
                         connection,
-                        "SELECT payload_json FROM endpoints WHERE collection_id=? ORDER BY ordinal,id",
+                        "SELECT id,project_id,collection_id,name,ordinal,created_at,updated_at "
+                        "FROM collection_folders WHERE collection_id=? ORDER BY ordinal,id",
                         (item["id"],),
                     ).fetchall()
                 ]
+                item["request_count"] = _execute(
+                    connection,
+                    "SELECT COUNT(*) AS count FROM endpoints WHERE collection_id=?",
+                    (item["id"],),
+                ).fetchone()["count"]
+                item["requests"] = []
+                if include_requests:
+                    item["requests"] = [
+                        {**self._decode(row["payload_json"]), "folder_id": row["folder_id"]}
+                        for row in _execute(
+                            connection,
+                            "SELECT payload_json,folder_id FROM endpoints WHERE collection_id=? ORDER BY ordinal,id",
+                            (item["id"],),
+                        ).fetchall()
+                    ]
                 result.append(item)
             return result
+
+    def list_project_endpoints(
+        self, project_id: str, collection_id: str | None = None,
+        limit: int = 5000, offset: int = 0, search: str | None = None,
+    ) -> dict | None:
+        """Return saved endpoints as an independent, paginated project slice."""
+        limit = max(1, min(int(limit), 5000))
+        offset = max(0, int(offset))
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            clauses = ["e.project_id=?"]
+            params: list[object] = [project_id]
+            if collection_id:
+                clauses.append("e.collection_id=?")
+                params.append(collection_id)
+            if search:
+                clauses.append("LOWER(e.payload_json) LIKE ?")
+                params.append("%" + search.casefold() + "%")
+            where = " AND ".join(clauses)
+            total = _execute(connection, f"SELECT COUNT(*) AS count FROM endpoints e WHERE {where}", params).fetchone()["count"]
+            rows = _execute(
+                connection,
+                f"SELECT e.id,e.collection_id,e.folder_id,e.payload_json FROM endpoints e WHERE {where} "
+                "ORDER BY e.ordinal,e.id LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+            endpoints = [
+                {**self._decode(row["payload_json"]), "id": row["id"], "collection_id": row["collection_id"], "folder_id": row["folder_id"]}
+                for row in rows
+            ]
+            return {"endpoints": endpoints, "total": total, "limit": limit, "offset": offset}
+
+    def list_project_test_cases(self, project_id: str, limit: int = 5000, offset: int = 0) -> dict | None:
+        """Return saved test cases as an independent paginated project slice."""
+        limit = max(1, min(int(limit), 5000))
+        offset = max(0, int(offset))
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            total = _execute(connection, "SELECT COUNT(*) AS count FROM test_cases WHERE project_id=?", (project_id,)).fetchone()["count"]
+            rows = _execute(
+                connection,
+                "SELECT payload_json FROM test_cases WHERE project_id=? ORDER BY ordinal,id LIMIT ? OFFSET ?",
+                (project_id, limit, offset),
+            ).fetchall()
+            return {
+                "test_cases": [self._decode(row["payload_json"]) for row in rows],
+                "total": total, "limit": limit, "offset": offset,
+            }
+
+    def list_project_test_cases_json(
+        self, project_id: str, limit: int = 5000, offset: int = 0, include_total: bool = True,
+    ) -> str | None:
+        """Return the test-case envelope without decoding and re-encoding each case.
+
+        Test-case payloads are already stored as JSON. The normal repository
+        method remains useful to Python callers, while this HTTP path avoids a
+        second full serialization pass for large suites.
+        """
+        limit = max(1, min(int(limit), 5000))
+        offset = max(0, int(offset))
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            total = None
+            if include_total:
+                total = _execute(
+                    connection,
+                    "SELECT COUNT(*) AS count FROM test_cases WHERE project_id=?",
+                    (project_id,),
+                ).fetchone()["count"]
+            rows = _execute(
+                connection,
+                "SELECT payload_json FROM test_cases WHERE project_id=? ORDER BY ordinal,id LIMIT ? OFFSET ?",
+                (project_id, limit, offset),
+            ).fetchall()
+            payloads = []
+            for row in rows:
+                raw = str(row["payload_json"] or "{}").strip()
+                # Stored payloads are written by the application and should
+                # already be valid JSON objects. Keep a safe fallback for an
+                # old malformed row rather than corrupting the response body.
+                if not (raw.startswith("{") and raw.endswith("}")):
+                    try:
+                        raw = json.dumps(self._decode(raw), ensure_ascii=False, separators=(",", ":"))
+                    except (TypeError, json.JSONDecodeError):
+                        raw = "{}"
+                payloads.append(raw)
+            fields = [f'"test_cases":[{",".join(payloads)}]']
+            if include_total:
+                fields.append(f'"total":{int(total or 0)}')
+            fields.extend((f'"limit":{limit}', f'"offset":{offset}'))
+            return "{" + ",".join(fields) + "}"
+
+    def list_project_revisions(self, project_id: str) -> list[dict] | None:
+        """Return project revisions without loading cases, endpoints, or executions."""
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(
+                connection,
+                "SELECT * FROM test_case_revisions WHERE project_id=? ORDER BY ordinal,id",
+                (project_id,),
+            ).fetchall()
+            return [self._decode_revision(row) for row in rows]
+
+    def list_project_executions(self, project_id: str, limit: int = 5000, offset: int = 0) -> dict | None:
+        """Return execution records only when a history view explicitly requests them."""
+        limit = max(1, min(int(limit), 5000))
+        offset = max(0, int(offset))
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            total = _execute(connection, "SELECT COUNT(*) AS count FROM executions WHERE project_id=?", (project_id,)).fetchone()["count"]
+            rows = _execute(
+                connection,
+                "SELECT id,created_at,payload_json FROM executions WHERE project_id=? ORDER BY created_at,id LIMIT ? OFFSET ?",
+                (project_id, limit, offset),
+            ).fetchall()
+            return {
+                "executions": [
+                    {**self._decode(row["payload_json"]), "execution_id": row["id"], "created_at": row["created_at"]}
+                    for row in rows
+                ],
+                "total": total, "limit": limit, "offset": offset,
+            }
 
     def get_collection(self, project_id: str, collection_id: str) -> dict | None:
         """Return one collection and its saved requests, scoped to its project."""
@@ -1124,6 +1363,19 @@ class Database:
                 connection,
                 "UPDATE collections SET name=?,updated_at=? WHERE id=? AND project_id=?",
                 (updates.get("name", "").strip(), _now(), collection_id, project_id),
+            ).rowcount
+            if not updated:
+                return None
+            _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
+        return self.get_collection(project_id, collection_id)
+
+    def update_collection_auth(self, project_id: str, collection_id: str, auth: dict) -> dict | None:
+        """Replace a collection's parent authentication configuration."""
+        with self.session() as connection:
+            updated = _execute(
+                connection,
+                "UPDATE collections SET auth_json=?,updated_at=? WHERE id=? AND project_id=?",
+                (self._encode(auth), _now(), collection_id, project_id),
             ).rowcount
             if not updated:
                 return None
@@ -1481,6 +1733,13 @@ class Database:
                 except (TypeError, json.JSONDecodeError):
                     collection["variables"] = []
                     collection.pop("variables_json", None)
+                try:
+                    collection["auth"] = json.loads(collection.pop("auth_json", "{\"mode\":\"none\"}") or "{\"mode\":\"none\"}")
+                    if not isinstance(collection["auth"], dict):
+                        collection["auth"] = {"mode": "none"}
+                except (TypeError, json.JSONDecodeError):
+                    collection["auth"] = {"mode": "none"}
+                    collection.pop("auth_json", None)
                 collection["folders"] = [
                     dict(folder_row)
                     for folder_row in _execute(
@@ -3214,9 +3473,9 @@ class Database:
                 return cur.rowcount > 0
             return True
 
-    def get_project_variables(self, project_id: str, collection_id: str | None = None) -> dict[str, str]:
+    def get_project_variables(self, project_id: str, collection_id: str | None = None) -> dict[str, object]:
         """Load merged collection and active environment variables without loading full project data."""
-        merged: dict[str, str] = {}
+        merged: dict[str, object] = {}
         with self.session() as connection:
             if collection_id:
                 col = _execute(
@@ -3227,7 +3486,7 @@ class Database:
                 if col:
                     for row in self._decode_list(col["variables_json"]):
                         if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
-                            merged[str(row["key"]).strip()] = str(row.get("value") or "")
+                            merged[str(row["key"]).strip()] = _coerce_variable_value(row.get("value"), row.get("type"))
             env = _execute(
                 connection,
                 "SELECT variables_json FROM project_environments WHERE project_id=? AND is_active=TRUE LIMIT 1",
@@ -3236,7 +3495,7 @@ class Database:
             if env:
                 for row in self._decode_list(env["variables_json"]):
                     if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
-                        merged[str(row["key"]).strip()] = str(row.get("value") or "")
+                        merged[str(row["key"]).strip()] = _coerce_variable_value(row.get("value"), row.get("type"))
         return merged
 
     # --- Collection Folders & Endpoint Move ---

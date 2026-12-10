@@ -8,11 +8,15 @@
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS' | 'TRACE';
 
+/** Supported Postman-style variable value coercions. */
+export type VariableType = 'string' | 'integer' | 'float' | 'boolean';
+
 /** One editable key/value row, as stored by the backend. */
 export interface ValueRow {
   enabled: boolean;
   key: string;
-  value: string;
+  value: string | number | boolean | null;
+  type?: VariableType;
   description?: string;
 }
 
@@ -46,8 +50,24 @@ export interface SavedRequest {
   deprecated?: boolean;
   collection_id?: string;
   folder_id?: string | null;
+  auth?: RequestAuth;
   [key: string]: unknown;
 }
+
+/** Authentication configuration stored on a request or its containing collection. */
+export interface RequestAuth {
+  mode: 'inherit' | 'none' | 'bearer' | 'basic' | 'apiKey';
+  token?: string;
+  username?: string;
+  password?: string;
+  apiKeyHeader?: string;
+  apiKey?: string;
+}
+
+/** Authentication configuration that can be saved on a collection. */
+export type CollectionAuth = Omit<RequestAuth, 'mode'> & {
+  mode: 'none' | 'bearer' | 'basic' | 'apiKey';
+};
 
 /** A folder inside a collection. */
 export interface CollectionFolder {
@@ -67,6 +87,7 @@ export interface Collection {
   requests: SavedRequest[];
   folders?: CollectionFolder[];
   variables?: ValueRow[];
+  auth?: CollectionAuth;
   [key: string]: unknown;
 }
 

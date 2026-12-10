@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { Button } from '@/components/ui/primitives';
 
 /** Pretty-print an XML string with indentation for the Raw beautified view. */
 export function beautifyXml(xmlText: string): string | null {
@@ -229,10 +228,15 @@ function XmlNodeView({
 /**
  * Interactive collapsible tree viewer for JSON and XML responses with breakpoints.
  */
-export default function ResponseTree({ text }: { text: string }) {
-  const [expandAllSignal, setExpandAllSignal] = useState(0);
-  const [collapseAllSignal, setCollapseAllSignal] = useState(0);
-
+export default function ResponseTree({
+  text,
+  expandAllSignal = 0,
+  collapseAllSignal = 0,
+}: {
+  text: string;
+  expandAllSignal?: number;
+  collapseAllSignal?: number;
+}) {
   const parsedJson = useMemo(() => {
     const trimmed = text.trim();
     if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
@@ -257,11 +261,9 @@ export default function ResponseTree({ text }: { text: string }) {
   }
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-1.5">
-        <Button small onClick={() => setExpandAllSignal((n) => n + 1)}>Expand all</Button>
-        <Button small onClick={() => setCollapseAllSignal((n) => n + 1)}>Collapse all</Button>
-        <span className="ml-auto text-[10.5px] text-text-mute">
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center justify-end">
+        <span className="text-[10.5px] text-text-mute">
           {parsedJson ? 'JSON breakpoints' : 'XML breakpoints'}
         </span>
       </div>

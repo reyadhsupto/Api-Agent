@@ -82,6 +82,7 @@ export default function TestCaseCard({
   const [manualBusy, setManualBusy] = useState(false);
   const [manualDialogOpen, setManualDialogOpen] = useState(false);
   const [manualOutcome, setManualOutcome] = useState<'passed' | 'failed' | null>(null);
+  const [showAllTags, setShowAllTags] = useState(false);
   const [saveState, setSaveState] = useState<'idle' | 'saved' | 'dirty'>('idle');
 
   const flag = isFlaky(history || undefined);
@@ -237,12 +238,17 @@ export default function TestCaseCard({
         {isGeneral ? <Badge tone="warn">general</Badge> : null}
         {flag ? <Badge tone="warn">flaky</Badge> : null}
         {saveState === 'dirty' ? <Badge tone="neutral">unsaved</Badge> : null}
-        {(testCase.technique_tags || []).map((tag) => (
+        {(showAllTags ? (testCase.technique_tags || []) : (testCase.technique_tags || []).slice(0, 2)).map((tag) => (
           <Badge key={`tech-${tag}`} tone="accent" dot={false}>{tag}</Badge>
         ))}
-        {(testCase.requirement_refs || []).map((reqRef) => (
+        {(showAllTags ? (testCase.requirement_refs || []) : (testCase.requirement_refs || []).slice(0, 2)).map((reqRef) => (
           <Badge key={`req-${reqRef}`} tone="neutral" dot={false}>{reqRef}</Badge>
         ))}
+        {((testCase.technique_tags || []).length + (testCase.requirement_refs || []).length) > 4 ? (
+          <button type="button" className="text-[10px] font-semibold text-accent hover:underline" onClick={() => setShowAllTags((value) => !value)}>
+            {showAllTags ? 'Show fewer' : '+' + String((testCase.technique_tags || []).length + (testCase.requirement_refs || []).length - 4) + ' more'}
+          </button>
+        ) : null}
         <span className="ml-auto flex items-center gap-1.5">
           {visibleLatestStatus ? (
             <span className="sr-only">Latest execution: {visibleLatestStatus}</span>

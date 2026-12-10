@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { Suspense } from 'react';
 
 import { ProjectProvider } from '@/context/ProjectContext';
 import { THEME_BOOT_SCRIPT, ThemeProvider } from '@/lib/theme';
@@ -27,10 +28,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body className="min-h-screen bg-canvas text-text antialiased">
         <ThemeProvider>
-          <ProjectProvider>
-            {children}
-            <ToastViewport />
-          </ProjectProvider>
+          <Suspense fallback={null}>
+            <ProjectProvider>
+              {children}
+              <ToastViewport />
+            </ProjectProvider>
+          </Suspense>
         </ThemeProvider>
       </body>
     </html>

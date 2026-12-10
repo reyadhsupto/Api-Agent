@@ -32,6 +32,7 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
   const [selectedRevisions, setSelectedRevisions] = useState<string[]>([]);
   const [selectedCollections, setSelectedCollections] = useState<string[]>([]);
   const [caseCollections, setCaseCollections] = useState<WorkspaceRecord[]>([]);
+  const [executionRecords, setExecutionRecords] = useState<Array<Record<string, unknown>>>([]);
   const [status, setStatus] = useState('Open');
   const [priority, setPriority] = useState('Medium');
   const [severity, setSeverity] = useState('Major');
@@ -62,13 +63,23 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
 
   useEffect(() => { void load().catch((error) => showToast(error instanceof Error ? error.message : 'Could not load records', 'error')); }, [load]);
 
+  useEffect(() => {
+    if (!projectId) {
+      setExecutionRecords([]);
+      return;
+    }
+    api.get<{ executions: Array<Record<string, unknown>> }>(`/api/v1/projects/${projectId}/executions?limit=5000`)
+      .then((result) => setExecutionRecords(Array.isArray(result.executions) ? result.executions : []))
+      .catch(() => setExecutionRecords([]));
+  }, [projectId]);
+
   const toggle = (values: string[], value: string) => values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
   const caseIndex = useMemo(() => new Map(cases.map((item) => [item.id, item])), [cases]);
   const suites = project?.test_runs || [];
   const revisions = project?.test_case_revisions || [];
   const apiCollections = project?.collections || [];
   const latestExecution = useMemo(() => {
-    const rows = (project?.executions as Array<Record<string, unknown>> | undefined) || [];
+    const rows = executionRecords;
     const index = new Map<string, string>();
     rows.forEach((row) => {
       const id = typeof row.test_case_id === 'string' ? row.test_case_id : '';
@@ -76,7 +87,7 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
       if (id && outcome) index.set(id, outcome);
     });
     return index;
-  }, [project?.executions]);
+  }, [executionRecords]);
 
   async function save(payload: Record<string, unknown>) {
     setBusy(true);
