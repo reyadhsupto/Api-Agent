@@ -11,7 +11,7 @@ import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingMod
 import { Badge, Button, Card, EmptyState, Modal, Notice, Skeleton, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { api, LLM_TIMEOUT_MS } from '@/lib/api';
-import type { ChatThread } from '@/types/api';
+import type { ChatMessage, ChatThread } from '@/types/api';
 
 /** Match the conversation's alternating message layout while a thread loads. */
 function ChatHistorySkeleton() {
@@ -65,11 +65,13 @@ export default function ChatPage() {
   const [view, setView] = useState<'conversation' | 'briefs'>('conversation');
   const [pendingDelete, setPendingDelete] = useState<ChatThread | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [pendingMessage, setPendingMessage] = useState<ChatMessage | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
   /** Switch transcripts immediately and show the loading skeleton for the target. */
   function selectThread(id: string | null): void {
     setThread(null);
+    setPendingMessage(null);
     setOpening(Boolean(id));
     setActiveId(id);
   }
@@ -79,6 +81,7 @@ export default function ChatPage() {
     if (!projectId) {
       setThreads([]);
       setThread(null);
+      setPendingMessage(null);
       setActiveId(null);
       setOpening(false);
       return undefined;
@@ -86,6 +89,7 @@ export default function ChatPage() {
     let live = true;
     setLoading(true);
     setThread(null);
+    setPendingMessage(null);
     setActiveId(null);
     setOpening(true);
     setError(null);
@@ -147,7 +151,7 @@ export default function ChatPage() {
   // Follow the newest message.
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: 'end' });
-  }, [thread?.messages?.length, sending]);
+  }, [thread?.messages?.length, pendingMessage?.id, sending]);
 
   /**
    * Create a thread and select it.
@@ -214,12 +218,20 @@ export default function ChatPage() {
     setProgressVisible(true);
     setError(null);
     setDraft('');
+    setPendingMessage({
+      id: 'pending-' + String(Date.now()),
+      role: 'user',
+      content: body,
+      ordinal: (thread?.messages?.length || 0) + 1,
+      created_at: new Date().toISOString(),
+    });
     try {
       const result = await api.post<{ thread: ChatThread }>(
         '/api/v1/projects/' + projectId + '/chat/threads/' + activeId + '/messages',
         { content: body },
         { timeoutMs: LLM_TIMEOUT_MS },
       );
+      setPendingMessage(null);
       setThread(result.thread);
       setThreads((current) => current.map((row) => (
         row.id === result.thread.id
@@ -228,6 +240,7 @@ export default function ChatPage() {
       )));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'The assistant could not answer');
+      setPendingMessage(null);
       setDraft(body);
     } finally {
       setSending(false);
@@ -263,6 +276,7 @@ export default function ChatPage() {
   const selectedThread = threads.find((row) => row.id === activeId) ?? null;
   const openingThread = Boolean(activeId && opening);
   const messages = currentThread?.messages ?? [];
+  const visibleMessageCount = messages.length + (pendingMessage ? 1 : 0);
 
   if (!project && !isLoadingProject) {
     return (
@@ -323,7 +337,7 @@ export default function ChatPage() {
             description="Answers cite the endpoints, Hub pages, and reviewed facts they used."
             actions={
               <>
-                <Badge tone="neutral">{String(messages.length) + ' messages'}</Badge>
+                <Badge tone="neutral">{String(visibleMessageCount) + ' messages'}</Badge>
                 {currentThread?.archived ? <Badge tone="warn">archived</Badge> : null}
               </>
             }
@@ -341,7 +355,7 @@ export default function ChatPage() {
             </Card>
           ) : null}
           <div className="flex flex-col gap-2">
-            {!openingThread ? messages.map((message, index, rows) => {
+            {!openingThread ? [...messages, ...(pendingMessage ? [pendingMessage] : [])].map((message, index, rows) => {
               const stamp = typeof rows[index ?? 0].created_at === 'string'
                 ? String(rows[index ?? 0].created_at)
                 : '';
@@ -356,7 +370,7 @@ export default function ChatPage() {
                       {day}
                     </div>
                   ) : null}
-                  <MessageBubble message={message} />
+                  <MessageBubble message={message} pending={message.id === pendingMessage?.id} />
                 </React.Fragment>
               );
             }) : null}

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { FormEvent, Suspense, useState } from 'react';
+import React, { FormEvent, Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 
 import Icon from '@/components/ui/Icon';
@@ -14,6 +14,18 @@ function LoginForm() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    try {
+      const sessionError = window.sessionStorage.getItem('aa-auth-error');
+      if (sessionError) {
+        setError(sessionError);
+        window.sessionStorage.removeItem('aa-auth-error');
+      }
+    } catch {
+      // Storage can be unavailable in private or restricted browser contexts.
+    }
+  }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

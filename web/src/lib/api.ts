@@ -9,8 +9,16 @@ export const LLM_TIMEOUT_MS = 1200000;
 let isRedirectingToLogin = false;
 
 /** Redirect once when the server-side session has expired. */
-function redirectToLogin(): void {
+function redirectToLogin(context?: string): void {
   if (typeof window === 'undefined' || isRedirectingToLogin) return;
+  const message = context
+    ? 'Your session expired while ' + context + '. Please sign in again.'
+    : 'Your session expired. Please sign in again.';
+  try {
+    window.sessionStorage.setItem('aa-auth-error', message);
+  } catch {
+    // Storage can be unavailable in private or restricted browser contexts.
+  }
   if (window.location.pathname === '/login') return;
   isRedirectingToLogin = true;
   const next = window.location.pathname + window.location.search;
@@ -79,6 +87,8 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Human-readable operation used when an expired session forces sign-in. */
+  authContext?: string;
 }
 
 /**
@@ -96,6 +106,7 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
     headers = {},
     signal,
     timeoutMs = REQUEST_TIMEOUT_MS,
+    authContext,
   } = options;
 
   const controller = new AbortController();
@@ -143,7 +154,7 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
       const message = messageFromDetail(detail)
         || messageFromDetail(payload)
         || 'Request failed (' + response.status + ')';
-      if (response.status === 401) redirectToLogin();
+      if (response.status === 401) redirectToLogin(authContext);
       throw new ApiError(response.status, message, detail ?? payload);
     }
 
@@ -178,7 +189,7 @@ export async function apiDownload(
   const response = await fetch(endpoint, { cache: 'no-store' });
   if (!response.ok) {
     const text = await response.text();
-    if (response.status === 401) redirectToLogin();
+    if (response.status === 401) redirectToLogin('downloading the requested file');
     throw new ApiError(response.status, text || 'Download failed (' + response.status + ')', text);
   }
   const disposition = response.headers.get('content-disposition') || '';

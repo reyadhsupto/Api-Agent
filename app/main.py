@@ -1984,15 +1984,20 @@ def draft_knowledge_hub_update(
             {"role": "user", "content": prompt},
         ]
         try:
+            # A Hub page must be returned as a complete consolidated document,
+            # so it needs a larger completion budget than ordinary chat or
+            # single-case generation. The shared provider ceiling still
+            # applies through openrouter_chat.
             completion = openrouter_chat(
-                prompt_messages, thread.get("model"), max_tokens=8000, return_details=True,
+                prompt_messages, thread.get("model"), max_tokens=50000, return_details=True,
             )
             draft = str(completion.get("content") or "") if isinstance(completion, dict) else str(completion or "")
             provider_metadata = completion.get("provider_metadata", {}) if isinstance(completion, dict) else {}
             if provider_metadata.get("finish_reason") in {"length", "max_tokens"}:
                 raise ValueError(
                     "The model stopped at its output-token limit. Increase "
-                    "API_AGENT_LLM_MAX_OUTPUT_TOKENS and prepare the update again."
+                    "API_AGENT_LLM_MAX_OUTPUT_TOKENS to at least 16000 and "
+                    "prepare the update again."
                 )
         except Exception as exc:
             page_runs.append({
