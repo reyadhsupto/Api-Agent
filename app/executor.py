@@ -21,11 +21,14 @@ from jsonschema import Draft202012Validator
 _VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 
 
-def interpolate_value(value: Any, variables: dict[str, str]) -> Any:
-    """Recursively replace {{var_name}} placeholders in strings, dicts, and lists."""
+def interpolate_value(value: Any, variables: dict[str, Any]) -> Any:
+    """Recursively replace placeholders, preserving native values for exact JSON tokens."""
     if not variables:
         return value
     if isinstance(value, str):
+        exact = _VAR_PATTERN.fullmatch(value.strip())
+        if exact and exact.group(1) in variables:
+            return variables[exact.group(1)]
         return _VAR_PATTERN.sub(
             lambda m: str(variables[m.group(1)]) if m.group(1) in variables else m.group(0),
             value,
@@ -37,15 +40,23 @@ def interpolate_value(value: Any, variables: dict[str, str]) -> Any:
     return value
 
 
-def interpolate_request(request: dict, variables: dict[str, str]) -> dict:
+def interpolate_request(request: dict, variables: dict[str, Any]) -> dict:
     """Apply collection/environment variable substitution to a request dict copy."""
     if not variables or not isinstance(request, dict):
         return request
+
+    def as_text(value: Any) -> Any:
+        if isinstance(value, list):
+            return [as_text(item) for item in value]
+        if isinstance(value, dict):
+            return {key: as_text(item) for key, item in value.items()}
+        return "" if value is None else str(value)
+
     return {
         **request,
-        "url": interpolate_value(request.get("url", ""), variables),
-        "headers": interpolate_value(request.get("headers", {}), variables),
-        "query_params": interpolate_value(request.get("query_params", {}), variables),
+        "url": as_text(interpolate_value(request.get("url", ""), variables)),
+        "headers": as_text(interpolate_value(request.get("headers", {}), variables)),
+        "query_params": as_text(interpolate_value(request.get("query_params", {}), variables)),
         "body": interpolate_value(request.get("body"), variables),
     }
 

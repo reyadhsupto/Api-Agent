@@ -8,11 +8,15 @@
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS' | 'TRACE';
 
+/** Supported Postman-style variable value coercions. */
+export type VariableType = 'string' | 'integer' | 'float' | 'boolean';
+
 /** One editable key/value row, as stored by the backend. */
 export interface ValueRow {
   enabled: boolean;
   key: string;
-  value: string;
+  value: string | number | boolean | null;
+  type?: VariableType;
   description?: string;
 }
 

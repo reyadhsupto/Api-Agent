@@ -31,6 +31,31 @@ def _execute(connection, query: str, params=()):
     return connection.execute(query.replace("?", "%s"), params)
 
 
+def _coerce_variable_value(value, value_type: str | None):
+    """Resolve a stored variable to the declared JSON-friendly primitive type."""
+    kind = str(value_type or "string").lower()
+    if kind == "boolean":
+        if isinstance(value, bool):
+            return value
+        normalized = str(value or "").strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+        return str(value or "")
+    if kind in {"integer", "float"}:
+        try:
+            number = float(value)
+            if number != number or number in {float("inf"), float("-inf")}:
+                raise ValueError
+            if kind == "integer" and not number.is_integer():
+                return str(value or "")
+            return int(number) if kind == "integer" else number
+        except (TypeError, ValueError):
+            return str(value or "")
+    return "" if value is None else str(value)
+
+
 class Database:
     """PostgreSQL repository that keeps the API's nested JSON payloads intact."""
 
@@ -3214,9 +3239,9 @@ class Database:
                 return cur.rowcount > 0
             return True
 
-    def get_project_variables(self, project_id: str, collection_id: str | None = None) -> dict[str, str]:
+    def get_project_variables(self, project_id: str, collection_id: str | None = None) -> dict[str, object]:
         """Load merged collection and active environment variables without loading full project data."""
-        merged: dict[str, str] = {}
+        merged: dict[str, object] = {}
         with self.session() as connection:
             if collection_id:
                 col = _execute(
@@ -3227,7 +3252,7 @@ class Database:
                 if col:
                     for row in self._decode_list(col["variables_json"]):
                         if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
-                            merged[str(row["key"]).strip()] = str(row.get("value") or "")
+                            merged[str(row["key"]).strip()] = _coerce_variable_value(row.get("value"), row.get("type"))
             env = _execute(
                 connection,
                 "SELECT variables_json FROM project_environments WHERE project_id=? AND is_active=TRUE LIMIT 1",
@@ -3236,7 +3261,7 @@ class Database:
             if env:
                 for row in self._decode_list(env["variables_json"]):
                     if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
-                        merged[str(row["key"]).strip()] = str(row.get("value") or "")
+                        merged[str(row["key"]).strip()] = _coerce_variable_value(row.get("value"), row.get("type"))
         return merged
 
     # --- Collection Folders & Endpoint Move ---

@@ -859,7 +859,7 @@ def _validate_outbound_url(url: str) -> None:
         raise HTTPException(status_code=422, detail="Requests to cloud metadata endpoints are blocked.")
 
 
-def _resolve_project_variables(project_id: str | None, collection_id: str | None = None) -> dict[str, str]:
+def _resolve_project_variables(project_id: str | None, collection_id: str | None = None) -> dict[str, object]:
     """Merge collection variables and active environment variables for a project."""
     if not project_id:
         return {}
@@ -869,18 +869,18 @@ def _resolve_project_variables(project_id: str | None, collection_id: str | None
     project = database.get_project(project_id)
     if not project:
         return {}
-    merged: dict[str, str] = {}
+    merged: dict[str, object] = {}
     if collection_id:
         col = next((c for c in project.get("collections", []) if c.get("id") == collection_id), None)
         if col:
             for row in col.get("variables", []):
                 if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
-                    merged[str(row["key"]).strip()] = str(row.get("value") or "")
+                    merged[str(row["key"]).strip()] = row.get("value")
     for env in project.get("environments", []):
         if env.get("is_active"):
             for row in env.get("variables", []):
                 if isinstance(row, dict) and row.get("enabled", True) and str(row.get("key") or "").strip():
-                    merged[str(row["key"]).strip()] = str(row.get("value") or "")
+                    merged[str(row["key"]).strip()] = row.get("value")
             break
     return merged
 
