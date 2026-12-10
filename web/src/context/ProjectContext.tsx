@@ -1,9 +1,10 @@
 'use client';
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { usePathname } from 'next/navigation';
 
 import { api } from '@/lib/api';
-import type { Project, SavedRequest } from '@/types/api';
+import type { CollectionAuth, Project, SavedRequest, ValueRow } from '@/types/api';
 
 const STORAGE_KEY = 'aa-project';
 const ELIGIBILITY_STORAGE_PREFIX = 'aa-generation-eligibility:';
@@ -21,10 +22,13 @@ interface ProjectContextValue {
   project: Project | null;
   isLoading: boolean;
   isLoadingProject: boolean;
+  isLoadingTestCases: boolean;
   error: string | null;
   refreshProjects: () => Promise<void>;
   refreshProject: () => Promise<void>;
   applyGenerationEligibility: (requestIds: string[], enabled: boolean) => void;
+  applyProjectVariableUpdate: (scope: 'environment' | 'collection', scopeId: string, variables: ValueRow[]) => void;
+  applyCollectionAuthUpdate: (collectionId: string, auth: CollectionAuth) => void;
 }
 
 const ProjectContext = createContext<ProjectContextValue | undefined>(undefined);
@@ -40,11 +44,13 @@ const ProjectContext = createContext<ProjectContextValue | undefined>(undefined)
  * @returns Provider element.
  */
 export function ProjectProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedId] = useState<string | null>(null);
   const [project, setProject] = useState<Project | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingProject, setIsLoadingProject] = useState(false);
+  const [isLoadingTestCases, setIsLoadingTestCases] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const setSelectedProjectId = useCallback((id: string | null) => {
@@ -75,12 +81,29 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
     const id = selectedProjectId;
     if (!id) {
       setProject(null);
+      setIsLoadingTestCases(false);
       return;
     }
+    const needsQualityData = [
+      '/workspace/test-cases',
+      '/workspace/test-plans',
+      '/workspace/bugs',
+      '/workspace/rtm',
+      '/workspace/runs',
+    ].some((route) => pathname === route || pathname.startsWith(route + '/'));
+    setIsLoadingTestCases(needsQualityData);
     setIsLoadingProject(true);
     try {
-      const loaded = await api.get<Project>('/api/v1/projects/' + id);
-      const endpoints = loaded.endpoints || [];
+      // API Workspace only needs these four slices. Publish them as soon as
+      // they are available so a large test-case payload cannot delay request
+      // editing, collections, variables, or environments.
+      const [summary, collectionRows, endpointSlice, environments] = await Promise.all([
+        api.get<Project>('/api/v1/projects/' + id + '/summary'),
+        api.get<Project['collections']>('/api/v1/projects/' + id + '/collections?include_requests=false'),
+        api.get<{ endpoints: SavedRequest[] }>('/api/v1/projects/' + id + '/endpoints?limit=5000'),
+        api.get<Project['environments']>('/api/v1/projects/' + id + '/environments'),
+      ]);
+      const endpoints = endpointSlice.endpoints || [];
       const storageKey = ELIGIBILITY_STORAGE_PREFIX + id;
       let stored: EligibilityStorage | null = null;
       try {
@@ -122,20 +145,60 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
         include_for_generation: selected.has(item.id),
         include: selected.has(item.id),
       });
-      loaded.endpoints = endpoints.map(withLocalEligibility);
-      loaded.collections = (loaded.collections || []).map((collection) => ({
+      const loaded: Project = {
+        ...summary,
+        endpoints: endpoints.map(withLocalEligibility),
+        environments: environments || [],
+        test_cases: [],
+        test_case_revisions: [],
+        test_runs: [],
+        general_case_collections: [],
+      };
+      loaded.collections = (collectionRows || []).map((collection) => ({
         ...collection,
-        requests: (collection.requests || []).map(withLocalEligibility),
+        requests: endpoints.filter((request) => request.collection_id === collection.id).map(withLocalEligibility),
       }));
       setProject(loaded);
       setError(null);
+
+      // Test cases, revisions, suites, and general-case collections are not
+      // required by API Workspace. Do not request those large slices there;
+      // load them only on pages that render or manage test-case data.
+      setIsLoadingProject(false);
+      if (!needsQualityData) {
+        setIsLoadingTestCases(false);
+        return;
+      }
+      setIsLoadingTestCases(true);
+      void Promise.all([
+        api.get<{ test_cases: Project['test_cases'] }>('/api/v1/projects/' + id + '/test-cases?limit=5000&include_total=false'),
+        api.get<Project['test_case_revisions']>('/api/v1/projects/' + id + '/test-case-revisions'),
+        api.get<Project['test_runs']>('/api/v1/projects/' + id + '/test-runs'),
+        api.get<Project['general_case_collections']>('/api/v1/projects/' + id + '/general-case-collections'),
+      ]).then(([caseSlice, revisions, runs, generalCollections]) => {
+        setProject((current) => current?.id === id ? {
+          ...current,
+          test_cases: caseSlice.test_cases || [],
+          test_case_revisions: revisions || [],
+          test_runs: runs || [],
+          general_case_collections: generalCollections || [],
+        } : current);
+      }).catch((reason) => {
+        // Keep the API Workspace usable if a large or temporarily unavailable
+        // test-case slice fails. A later project refresh can retry these
+        // deferred slices without blocking the API Workspace.
+        console.warn('Could not load deferred test-case project data', reason);
+      }).finally(() => {
+        setIsLoadingTestCases(false);
+      });
     } catch (reason) {
       setProject(null);
       setError(reason instanceof Error ? reason.message : 'Could not load project');
+      setIsLoadingTestCases(false);
     } finally {
       setIsLoadingProject(false);
     }
-  }, [selectedProjectId]);
+  }, [pathname, selectedProjectId]);
 
   /** Persist browser-local eligibility and update the cached project immediately. */
   const applyGenerationEligibility = useCallback((requestIds: string[], enabled: boolean) => {
@@ -193,6 +256,37 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
     });
   }, [project]);
 
+  /** Update persisted variable rows in the local project cache without a reload. */
+  const applyProjectVariableUpdate = useCallback((scope: 'environment' | 'collection', scopeId: string, variables: ValueRow[]) => {
+    setProject((current) => {
+      if (!current) return current;
+      if (scope === 'environment') {
+        return {
+          ...current,
+          environments: (current.environments || []).map((environment) => (
+            environment.id === scopeId ? { ...environment, variables } : environment
+          )),
+        };
+      }
+      return {
+        ...current,
+        collections: (current.collections || []).map((collection) => (
+          collection.id === scopeId ? { ...collection, variables } : collection
+        )),
+      };
+    });
+  }, []);
+
+  /** Update collection authentication in the local project cache immediately. */
+  const applyCollectionAuthUpdate = useCallback((collectionId: string, auth: CollectionAuth) => {
+    setProject((current) => current ? {
+      ...current,
+      collections: (current.collections || []).map((collection) => (
+        collection.id === collectionId ? { ...collection, auth } : collection
+      )),
+    } : current);
+  }, []);
+
   useEffect(() => {
     void refreshProjects();
   }, [refreshProjects]);
@@ -218,11 +312,14 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
     project,
     isLoading,
     isLoadingProject,
+    isLoadingTestCases,
     error,
     refreshProjects,
     refreshProject,
     applyGenerationEligibility,
-  }), [projects, selectedProjectId, setSelectedProjectId, project, isLoading, isLoadingProject, error, refreshProjects, refreshProject, applyGenerationEligibility]);
+    applyProjectVariableUpdate,
+    applyCollectionAuthUpdate,
+  }), [projects, selectedProjectId, setSelectedProjectId, project, isLoading, isLoadingProject, isLoadingTestCases, error, refreshProjects, refreshProject, applyGenerationEligibility, applyProjectVariableUpdate, applyCollectionAuthUpdate]);
 
   return <ProjectContext.Provider value={value}>{children}</ProjectContext.Provider>;
 }

@@ -10,7 +10,7 @@ import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
 import RevisionDialog from '@/components/test-cases/RevisionDialog';
 import TestRunManager from '@/components/test-cases/TestRunManager';
 import {
-  Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Modal, Notice, Select,
+  Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Modal, Notice, Select, Skeleton,
   Spinner, Textarea, cx,
 } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
@@ -42,7 +42,7 @@ function downloadBlob(blob: Blob, filename: string): void {
  * @returns Test cases page element.
  */
 export default function TestCasesPage() {
-  const { project, isLoadingProject, refreshProject } = useProject();
+  const { project, isLoadingProject, isLoadingTestCases, refreshProject } = useProject();
   const projectId = project?.id || '';
 
   const [mode, setMode] = useState<'Single' | 'General' | 'Flow'>('Single');
@@ -88,6 +88,7 @@ export default function TestCasesPage() {
   const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> } | null>(null);
   const [pendingManualCase, setPendingManualCase] = useState<TestCase | null>(null);
   const [manualFailureReason, setManualFailureReason] = useState('');
+  const [executionRecords, setExecutionRecords] = useState<Array<Record<string, unknown>>>([]);
 
   useEffect(() => {
     setProgressVisible(phase === 'running');
@@ -132,6 +133,16 @@ export default function TestCasesPage() {
   }, [projectId]);
 
   useEffect(() => {
+    if (!projectId) {
+      setExecutionRecords([]);
+      return;
+    }
+    api.get<{ executions: Array<Record<string, unknown>> }>(`/api/v1/projects/${projectId}/executions?limit=5000`)
+      .then((result) => setExecutionRecords(Array.isArray(result.executions) ? result.executions : []))
+      .catch(() => setExecutionRecords([]));
+  }, [projectId]);
+
+  useEffect(() => {
     if (!projectId || typeof window === 'undefined') return;
     const planId = new URLSearchParams(window.location.search).get('test_plan');
     if (!planId) return;
@@ -163,7 +174,7 @@ export default function TestCasesPage() {
   // Seed the result filter from recorded executions. Without this a reload reports
   // every saved case as unrun, including cases that failed and are still failing.
   useEffect(() => {
-    const records = (project?.executions as Array<Record<string, unknown>> | undefined) || [];
+    const records = executionRecords;
     const seeded: Record<string, string> = {};
     records.forEach((item) => {
       const caseId = typeof item.test_case_id === 'string' ? item.test_case_id : '';
@@ -171,7 +182,7 @@ export default function TestCasesPage() {
       if (caseId && status) seeded[caseId] = status;
     });
     setStatuses(seeded);
-  }, [project]);
+  }, [executionRecords]);
 
   /** True when the view shows history, which is read only. */
   const isReadOnly = revisionFilter !== 'latest' && revisionFilter !== 'all';
@@ -573,6 +584,15 @@ export default function TestCasesPage() {
         />
       ) : !project ? (
         <Spinner label="Loading project" />
+      ) : isLoadingTestCases ? (
+        <div className="space-y-3" role="status" aria-label="Loading test cases">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {Array.from({ length: 4 }, (_, index) => <Skeleton key={index} className="h-14 rounded-lg" />)}
+          </div>
+          <div className="space-y-2">
+            {Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-24 rounded-lg" />)}
+          </div>
+        </div>
       ) : (
         <div className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-2">

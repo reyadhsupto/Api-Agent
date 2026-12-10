@@ -26,7 +26,7 @@ from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.schemas import (
@@ -2906,6 +2906,34 @@ def get_project(project_id: str) -> dict:
     return project
 
 
+@app.get("/api/v1/projects/{project_id}/summary")
+def get_project_summary(project_id: str) -> dict:
+    """Return project metadata and child counts without loading project payloads."""
+    summary = database.get_project_summary(project_id)
+    if not summary:
+        raise HTTPException(status_code=404, detail="Project not found")
+    database.set_current_project(project_id)
+    return summary
+
+
+@app.get("/api/v1/projects/{project_id}/test-case-revisions")
+def list_project_revisions(project_id: str) -> list[dict]:
+    """Return revision metadata and memberships as a separate project slice."""
+    revisions = database.list_project_revisions(project_id)
+    if revisions is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return revisions
+
+
+@app.get("/api/v1/projects/{project_id}/executions")
+def list_project_executions(project_id: str, limit: int = 5000, offset: int = 0) -> dict:
+    """Return execution records only for explicit history/activity consumers."""
+    executions = database.list_project_executions(project_id, limit=limit, offset=offset)
+    if executions is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return executions
+
+
 @app.put("/api/v1/projects/{project_id}")
 def update_project(project_id: str, request: dict) -> dict:
     """
@@ -3263,11 +3291,28 @@ def parse_curl_endpoint(request: CurlParseRequest) -> dict:
 
 
 @app.get("/api/v1/projects/{project_id}/collections")
-def list_collections(project_id: str) -> list:
-    """List a project's saved request collections."""
-    if not database.get_project(project_id):
+def list_collections(project_id: str, include_requests: bool = True) -> list:
+    """List collection metadata, optionally including saved request payloads."""
+    if not database.project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
-    return database.list_collections(project_id)
+    return database.list_collections(project_id, include_requests=include_requests)
+
+
+@app.get("/api/v1/projects/{project_id}/endpoints")
+def list_project_endpoints(
+    project_id: str,
+    collection_id: str | None = None,
+    limit: int = 5000,
+    offset: int = 0,
+    search: str | None = None,
+) -> dict:
+    """List saved endpoint payloads independently from collection metadata."""
+    endpoints = database.list_project_endpoints(
+        project_id, collection_id=collection_id, limit=limit, offset=offset, search=search,
+    )
+    if endpoints is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return endpoints
 
 
 @app.post("/api/v1/projects/{project_id}/collections")
@@ -3373,6 +3418,25 @@ def update_collection_variables(project_id: str, collection_id: str, body: dict)
     if not updated:
         raise HTTPException(status_code=404, detail="Collection not found")
     return updated
+
+
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/auth")
+def update_collection_auth(project_id: str, collection_id: str, body: dict) -> dict:
+    """Replace the saved parent authentication for one collection."""
+    auth = body.get("auth")
+    if not isinstance(auth, dict):
+        raise HTTPException(status_code=422, detail="auth must be an object.")
+    mode = str(auth.get("mode") or "none")
+    if mode not in {"none", "bearer", "basic", "apiKey"}:
+        raise HTTPException(status_code=422, detail="Unsupported collection authentication mode.")
+    normalized = {"mode": mode}
+    for field in ("token", "username", "password", "apiKeyHeader", "apiKey"):
+        if field in auth:
+            normalized[field] = str(auth.get(field) or "")
+    updated = database.update_collection_auth(project_id, collection_id, normalized)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return {"id": collection_id, "project_id": project_id, "auth": updated.get("auth", normalized)}
 
 
 @app.get("/api/v1/projects/{project_id}/environments")
@@ -4397,7 +4461,7 @@ def create_general_case_collection(project_id: str, request: dict) -> dict:
 
 
 @app.get("/api/v1/projects/{project_id}/test-cases")
-def get_test_cases(project_id: str, limit: int = 50, offset: int = 0) -> dict:
+def get_test_cases(project_id: str, limit: int = 50, offset: int = 0, include_total: bool = True) -> Response:
     """
     Get paginated test cases for a project.
 
@@ -4412,18 +4476,12 @@ def get_test_cases(project_id: str, limit: int = 50, offset: int = 0) -> dict:
     Raises:
         HTTPException: If project not found.
     """
-    project = database.get_project(project_id)
-    if not project:
+    cases = database.list_project_test_cases_json(
+        project_id, limit=limit, offset=offset, include_total=include_total,
+    )
+    if cases is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    all_cases = project.get("test_cases", [])
-    total = len(all_cases)
-    paginated = all_cases[offset:offset + limit]
-    return {
-        "test_cases": paginated,
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-    }
+    return Response(content=cases, media_type="application/json")
 
 @app.get("/api/v1/projects/{project_id}/test-cases/export")
 def export_test_cases(

@@ -23,8 +23,8 @@ import {
 import { interpolateValue } from '@/lib/http-client';
 import { formatBytes, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
 import type {
-  ApiRequest, Assertions, Collection, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
-  ParsedCurl, Project, ProjectEnvironment, SavedRequest, ValueRow, VariableType,
+  ApiRequest, Assertions, Collection, CollectionAuth, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
+  ParsedCurl, Project, ProjectEnvironment, RequestAuth, SavedRequest, ValueRow, VariableType,
 } from '@/types/api';
 
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
@@ -53,7 +53,7 @@ interface Draft {
   body: string;
   includeBody: boolean;
   bodyType: 'json' | 'text' | 'xml';
-  authType: 'none' | 'bearer' | 'basic' | 'apiKey';
+  authType: RequestAuth['mode'];
   token: string;
   username: string;
   password: string;
@@ -183,27 +183,52 @@ function rowsToObject(rows: Row[]): Record<string, string> {
 }
 
 /** Return the authorization header implied by the auth fields, if any. */
-function authHeader(draft: Draft): [string, string] | null {
-  if (draft.authType === 'bearer' && draft.token.trim()) {
-    return ['Authorization', 'Bearer ' + draft.token.trim()];
+function authHeader(config: Pick<Draft, 'authType' | 'token' | 'username' | 'password' | 'apiKeyHeader' | 'apiKey'>): [string, string] | null {
+  if (config.authType === 'bearer' && config.token.trim()) {
+    return ['Authorization', 'Bearer ' + config.token.trim()];
   }
-  if (draft.authType === 'basic' && (draft.username || draft.password)) {
+  if (config.authType === 'basic' && (config.username || config.password)) {
     try {
-      return ['Authorization', 'Basic ' + btoa(draft.username + ':' + draft.password)];
+      return ['Authorization', 'Basic ' + btoa(config.username + ':' + config.password)];
     } catch {
       return null;
     }
   }
-  if (draft.authType === 'apiKey' && draft.apiKey) {
-    return [draft.apiKeyHeader.trim() || 'X-API-Key', draft.apiKey];
+  if (config.authType === 'apiKey' && config.apiKey) {
+    return [config.apiKeyHeader.trim() || 'X-API-Key', config.apiKey];
   }
   return null;
+}
+
+/** Resolve request or inherited collection auth immediately before sending. */
+function effectiveAuthHeader(
+  draft: Draft,
+  collectionAuth: CollectionAuth | undefined,
+  project?: Project | null,
+): [string, string] | null {
+  const inherited = draft.authType === 'inherit';
+  const source = inherited ? collectionAuth : draft;
+  const mode = inherited ? collectionAuth?.mode : draft.authType;
+  if (!source || !mode || mode === 'none' || mode === 'inherit') return null;
+  const variables = resolveProjectVariables(project, draft.collectionId);
+  const resolve = (value: unknown, fallback = '') => String(interpolateValue(String(value ?? fallback), variables));
+  return authHeader({
+    authType: mode,
+    token: resolve(source.token),
+    username: resolve(source.username),
+    password: resolve(source.password),
+    apiKeyHeader: resolve(source.apiKeyHeader, 'X-API-Key'),
+    apiKey: resolve(source.apiKey),
+  });
 }
 
 /** Build the JSON payload the backend proxy should send. */
 function buildRequest(draft: Draft, project?: Project | null): ApiRequest {
   const headers = rowsToObject(draft.headers);
-  const auth = authHeader(draft);
+  const collection = draft.collectionId
+    ? (project?.collections || []).find((item) => item.id === draft.collectionId)
+    : undefined;
+  const auth = effectiveAuthHeader(draft, collection?.auth, project);
   if (auth) {
     const existing = Object.keys(headers).find((name) => name.toLowerCase() === auth[0].toLowerCase());
     if (!existing) headers[auth[0]] = auth[1];
@@ -248,12 +273,12 @@ function newDraft(saved?: SavedRequest, collectionId?: string): Draft {
     body: bodyText(saved?.body),
     includeBody: saved ? saved.include_body !== false && saved?.body != null : false,
     bodyType: 'json',
-    authType: 'none',
-    token: '',
-    username: '',
-    password: '',
-    apiKeyHeader: 'X-API-Key',
-    apiKey: '',
+    authType: saved ? ((saved.auth?.mode || 'none') as Draft['authType']) : 'inherit',
+    token: String(saved?.auth?.token || ''),
+    username: String(saved?.auth?.username || ''),
+    password: String(saved?.auth?.password || ''),
+    apiKeyHeader: String(saved?.auth?.apiKeyHeader || 'X-API-Key'),
+    apiKey: String(saved?.auth?.apiKey || ''),
     assertions: normalizeAssertions(saved?.assertions),
     response: undefined,
     baseline: '',
@@ -273,6 +298,7 @@ function RowEditor({
   collectionId,
   onSaved,
   onSubmit,
+  showDescription = false,
 }: {
   rows: Row[];
   onChange: (next: Row[]) => void;
@@ -280,8 +306,9 @@ function RowEditor({
   valuePlaceholder: string;
   project?: Project | null;
   collectionId?: string;
-  onSaved?: () => Promise<void> | void;
+  onSaved?: (scope: 'environment' | 'collection', scopeId: string, variables: ValueRow[]) => Promise<void> | void;
   onSubmit?: () => void;
+  showDescription?: boolean;
 }) {
   const patch = (index: number, next: Partial<Row>) => {
     onChange(rows.map((row, position) => (position === index ? { ...row, ...next } : row)));
@@ -292,7 +319,12 @@ function RowEditor({
       {rows.map((row, index) => (
         <div
           key={String(index)}
-          className="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-1.5"
+          className={cx(
+            'grid items-center gap-1.5',
+            showDescription
+              ? 'grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto]'
+              : 'grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto]',
+          )}
         >
           <Checkbox
             checked={row.enabled}
@@ -345,6 +377,16 @@ function RowEditor({
               onChange={(event) => patch(index, { value: event.target.value })}
             />
           )}
+          {showDescription ? (
+            <Input
+              value={row.description}
+              placeholder="Remark"
+              aria-label={'Remark ' + String(index + 1)}
+              title="Optional note describing this header or query parameter."
+              className="h-8 min-w-0 font-mono"
+              onChange={(event) => patch(index, { description: event.target.value })}
+            />
+          ) : null}
           <IconButton
             icon="trash"
             label={'Remove row ' + String(index + 1)}
@@ -601,7 +643,8 @@ function downloadBlob(blob: Blob, filename: string): void {
 export default function ApiWorkspacePage() {
   const router = useRouter();
   const {
-    project, isLoadingProject, refreshProject, refreshProjects, applyGenerationEligibility,
+    project, isLoadingProject, refreshProject, refreshProjects,
+    applyGenerationEligibility, applyProjectVariableUpdate, applyCollectionAuthUpdate,
   } = useProject();
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -660,6 +703,8 @@ export default function ApiWorkspacePage() {
   const [envRows, setEnvRows] = useState<Row[]>([blankRow()]);
   const [colVarsModal, setColVarsModal] = useState<{ id: string; name: string } | null>(null);
   const [colVarsRows, setColVarsRows] = useState<Row[]>([blankRow()]);
+  const [colAuthModal, setColAuthModal] = useState<{ id: string; name: string } | null>(null);
+  const [colAuthDraft, setColAuthDraft] = useState<CollectionAuth>({ mode: 'none' });
   const [folderModal, setFolderModal] = useState<{ collectionId: string; folder?: CollectionFolder } | null>(null);
   const [folderNameInput, setFolderNameInput] = useState('');
   const [saveRespOpen, setSaveRespOpen] = useState(false);
@@ -856,6 +901,14 @@ export default function ApiWorkspacePage() {
       query_params: active.query.filter((row) => row.key.trim()),
       body,
       include_body: active.includeBody,
+      auth: {
+        mode: active.authType,
+        token: active.token,
+        username: active.username,
+        password: active.password,
+        apiKeyHeader: active.apiKeyHeader,
+        apiKey: active.apiKey,
+      },
       assertions: active.assertions,
       folder_id: active.folderId ?? null,
     };
@@ -971,9 +1024,35 @@ export default function ApiWorkspacePage() {
         `/api/v1/projects/${project.id}/collections/${colVarsModal.id}/variables`,
         { variables: cleaned },
       );
+      applyProjectVariableUpdate('collection', colVarsModal.id, cleaned);
       setColVarsModal(null);
-      await refreshProject();
       showToast('Collection variables saved.', 'success');
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveCollectionAuth = async () => {
+    if (!project || !colAuthModal) return;
+    setBusy(true);
+    try {
+      const cleaned: CollectionAuth = {
+        mode: colAuthDraft.mode,
+        ...(colAuthDraft.token ? { token: colAuthDraft.token } : {}),
+        ...(colAuthDraft.username ? { username: colAuthDraft.username } : {}),
+        ...(colAuthDraft.password ? { password: colAuthDraft.password } : {}),
+        ...(colAuthDraft.apiKeyHeader ? { apiKeyHeader: colAuthDraft.apiKeyHeader } : {}),
+        ...(colAuthDraft.apiKey ? { apiKey: colAuthDraft.apiKey } : {}),
+      };
+      await api.put(
+        `/api/v1/projects/${project.id}/collections/${colAuthModal.id}/auth`,
+        { auth: cleaned },
+      );
+      applyCollectionAuthUpdate(colAuthModal.id, cleaned);
+      setColAuthModal(null);
+      showToast('Collection authentication saved.', 'success');
     } catch (reason) {
       fail(reason);
     } finally {
@@ -1001,6 +1080,7 @@ export default function ApiWorkspacePage() {
           name: envDraftName.trim(),
           variables: cleaned,
         });
+        applyProjectVariableUpdate('environment', envEditing.id, cleaned);
       } else {
         await api.post(`/api/v1/projects/${project.id}/environments`, {
           name: envDraftName.trim(),
@@ -1010,7 +1090,7 @@ export default function ApiWorkspacePage() {
       setEnvEditing(null);
       setEnvDraftName('');
       setEnvRows([blankRow()]);
-      await refreshProject();
+      if (!envEditing) await refreshProject();
       showToast('Environment saved.', 'success');
     } catch (reason) {
       fail(reason);
@@ -1445,7 +1525,10 @@ export default function ApiWorkspacePage() {
     }
   }, [active, project]);
 
-  const auth = active ? authHeader(active) : null;
+  const activeCollection = active?.collectionId
+    ? collections.find((collection) => collection.id === active.collectionId)
+    : undefined;
+  const auth = active ? effectiveAuthHeader(active, activeCollection?.auth, project) : null;
 
   /** Reformat a JSON body in place, leaving invalid JSON untouched. */
   const beautify = () => {
@@ -1742,7 +1825,7 @@ export default function ApiWorkspacePage() {
                       placeholder="https://api.example.com/resource or paste a cURL command"
                       project={project}
                       collectionId={active.collectionId}
-                      onSaved={refreshProject}
+                      onSaved={applyProjectVariableUpdate}
                       onSubmit={() => void send()}
                       onChange={(url) => update({ url })}
                     />
@@ -1847,8 +1930,9 @@ export default function ApiWorkspacePage() {
                           valuePlaceholder="Value"
                           project={project}
                           collectionId={active.collectionId}
-                          onSaved={refreshProject}
+                          onSaved={applyProjectVariableUpdate}
                           onSubmit={() => void send()}
+                          showDescription
                         />
                       </div>
                     ) : null}
@@ -1865,8 +1949,9 @@ export default function ApiWorkspacePage() {
                           valuePlaceholder="Value"
                           project={project}
                           collectionId={active.collectionId}
-                          onSaved={refreshProject}
+                          onSaved={applyProjectVariableUpdate}
                           onSubmit={() => void send()}
+                          showDescription
                         />
                       </div>
                     ) : null}
@@ -1927,7 +2012,7 @@ export default function ApiWorkspacePage() {
                           disabled={!active.includeBody}
                           project={project}
                           collectionId={active.collectionId}
-                          onSaved={refreshProject}
+                          onSaved={applyProjectVariableUpdate}
                           onSubmit={() => void send()}
                           onChange={(body) => update({ body })}
                         />
@@ -1939,17 +2024,27 @@ export default function ApiWorkspacePage() {
                         <Select
                           value={active.authType}
                           aria-label="Auth type"
-                          title="Choose the authentication scheme to add to this request."
+                          title="Choose request authentication or inherit it from the containing collection."
                           className="h-8 w-48"
                           onChange={(event) => update({
                             authType: event.target.value as Draft['authType'],
                           })}
                         >
+                          <option value="inherit">Inherit from collection</option>
                           <option value="none">No auth</option>
                           <option value="bearer">Bearer token</option>
                           <option value="basic">Basic auth</option>
                           <option value="apiKey">API key</option>
                         </Select>
+
+                        {active.authType === 'inherit' ? (
+                          <p className="rounded border border-line-soft bg-panel-alt px-2 py-1.5 text-[10.5px] text-text-mute">
+                            {activeCollection?.auth && activeCollection.auth.mode !== 'none'
+                              ? `Using ${activeCollection.auth.mode} authentication from ${activeCollection.name}.`
+                              : 'The containing collection has no authentication configured.'}
+                            {' '}Configure it from the collection menu under Auth.
+                          </p>
+                        ) : null}
 
                         {active.authType === 'bearer' ? (
                           <VariableInput
@@ -1958,7 +2053,7 @@ export default function ApiWorkspacePage() {
                             placeholder="Token"
                             project={project}
                             collectionId={active.collectionId}
-                            onSaved={refreshProject}
+                            onSaved={applyProjectVariableUpdate}
                             onSubmit={() => void send()}
                             onChange={(token) => update({ token })}
                           />
@@ -1972,7 +2067,7 @@ export default function ApiWorkspacePage() {
                               placeholder="Username"
                               project={project}
                               collectionId={active.collectionId}
-                              onSaved={refreshProject}
+                              onSaved={applyProjectVariableUpdate}
                               onSubmit={() => void send()}
                               onChange={(username) => update({ username })}
                             />
@@ -1995,7 +2090,7 @@ export default function ApiWorkspacePage() {
                               placeholder="X-API-Key"
                               project={project}
                               collectionId={active.collectionId}
-                              onSaved={refreshProject}
+                              onSaved={applyProjectVariableUpdate}
                               onSubmit={() => void send()}
                               onChange={(apiKeyHeader) => update({ apiKeyHeader })}
                             />
@@ -2005,7 +2100,7 @@ export default function ApiWorkspacePage() {
                               placeholder="Key"
                               project={project}
                               collectionId={active.collectionId}
-                              onSaved={refreshProject}
+                              onSaved={applyProjectVariableUpdate}
                               onSubmit={() => void send()}
                               onChange={(apiKey) => update({ apiKey })}
                             />
@@ -2139,6 +2234,14 @@ export default function ApiWorkspacePage() {
                                 }));
                                 setColVarsRows(existing.length ? existing : [blankRow()]);
                                 setColVarsModal({ id: collection.id, name: collection.name });
+                              },
+                            },
+                            {
+                              label: 'Auth',
+                              icon: 'lock',
+                              onSelect: () => {
+                                setColAuthDraft({ mode: collection.auth?.mode || 'none', ...collection.auth });
+                                setColAuthModal({ id: collection.id, name: collection.name });
                               },
                             },
                             { label: 'Rename', icon: 'edit', onSelect: () => setRenaming({ id: collection.id, name: collection.name }) },
@@ -2637,6 +2740,97 @@ export default function ApiWorkspacePage() {
           keyPlaceholder="Variable name"
           valuePlaceholder="Value"
         />
+      </Modal>
+
+      <Modal
+        open={Boolean(colAuthModal)}
+        title={`Collection authentication — ${colAuthModal?.name || ''}`}
+        description="Requests set to Inherit from collection use this configuration at send time."
+        wide
+        onClose={() => setColAuthModal(null)}
+        footer={(
+          <>
+            <Button onClick={() => setColAuthModal(null)}>Cancel</Button>
+            <Button tone="primary" icon="save" disabled={busy} onClick={() => void saveCollectionAuth()}>
+              Save authentication
+            </Button>
+          </>
+        )}
+      >
+        <div className="flex flex-col gap-2">
+          <Select
+            value={colAuthDraft.mode}
+            aria-label="Collection auth type"
+            title="Authentication inherited by requests in this collection."
+            className="h-8 w-48"
+            onChange={(event) => setColAuthDraft((current) => ({
+              ...current,
+              mode: event.target.value as CollectionAuth['mode'],
+            }))}
+          >
+            <option value="none">No auth</option>
+            <option value="bearer">Bearer token</option>
+            <option value="basic">Basic auth</option>
+            <option value="apiKey">API key</option>
+          </Select>
+
+          {colAuthDraft.mode === 'bearer' ? (
+            <VariableInput
+              value={colAuthDraft.token || ''}
+              aria-label="Collection bearer token"
+              placeholder="Token"
+              project={project}
+              collectionId={colAuthModal?.id}
+              onSaved={applyProjectVariableUpdate}
+              onChange={(token) => setColAuthDraft((current) => ({ ...current, token }))}
+            />
+          ) : null}
+
+          {colAuthDraft.mode === 'basic' ? (
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              <VariableInput
+                value={colAuthDraft.username || ''}
+                aria-label="Collection basic username"
+                placeholder="Username"
+                project={project}
+                collectionId={colAuthModal?.id}
+                onSaved={applyProjectVariableUpdate}
+                onChange={(username) => setColAuthDraft((current) => ({ ...current, username }))}
+              />
+              <Input
+                type="password"
+                value={colAuthDraft.password || ''}
+                aria-label="Collection basic password"
+                placeholder="Password"
+                className="font-mono"
+                onChange={(event) => setColAuthDraft((current) => ({ ...current, password: event.target.value }))}
+              />
+            </div>
+          ) : null}
+
+          {colAuthDraft.mode === 'apiKey' ? (
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              <VariableInput
+                value={colAuthDraft.apiKeyHeader || ''}
+                aria-label="Collection API key header"
+                placeholder="X-API-Key"
+                project={project}
+                collectionId={colAuthModal?.id}
+                onSaved={applyProjectVariableUpdate}
+                onChange={(apiKeyHeader) => setColAuthDraft((current) => ({ ...current, apiKeyHeader }))}
+              />
+              <VariableInput
+                value={colAuthDraft.apiKey || ''}
+                aria-label="Collection API key"
+                placeholder="Key"
+                project={project}
+                collectionId={colAuthModal?.id}
+                onSaved={applyProjectVariableUpdate}
+                onChange={(apiKey) => setColAuthDraft((current) => ({ ...current, apiKey }))}
+              />
+            </div>
+          ) : null}
+        </div>
       </Modal>
 
       <Modal

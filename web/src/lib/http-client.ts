@@ -15,8 +15,20 @@ export interface ResolvedVariableDetail {
   collectionName?: string;
 }
 
-/** Convert a stored variable according to its declared type without losing invalid user input. */
+/** Resolve a stored Postman-style string, retaining legacy explicit type metadata when present. */
 export function coerceVariableValue(value: unknown, type?: VariableType): string | number | boolean | null {
+  if (!type) {
+    if (typeof value === 'boolean' || typeof value === 'number') return value;
+    const normalized = String(value ?? '').trim();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+    if (normalized === 'null') return null;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(normalized)) {
+      const parsed = Number(normalized);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return String(value ?? '');
+  }
   if (type === 'boolean') {
     if (typeof value === 'boolean') return value;
     const normalized = String(value ?? '').trim().toLowerCase();

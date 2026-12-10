@@ -16,11 +16,14 @@ import { WORKSPACE_MODULES as MODULES } from '@/lib/navigation';
  */
 export default function WorkspacePage() {
   const { project, isLoadingProject } = useProject();
+  const counts = project?.counts && typeof project.counts === 'object'
+    ? project.counts as { test_cases?: number }
+    : undefined;
 
   const stats = [
     { label: 'Collections', value: project?.collections?.length ?? 0 },
     { label: 'Saved requests', value: project?.endpoints?.length ?? 0 },
-    { label: 'Test cases', value: project?.test_cases?.length ?? 0 },
+    { label: 'Test cases', value: Number(counts?.test_cases ?? project?.test_cases?.length ?? 0) },
   ];
 
   return (

@@ -50,8 +50,24 @@ export interface SavedRequest {
   deprecated?: boolean;
   collection_id?: string;
   folder_id?: string | null;
+  auth?: RequestAuth;
   [key: string]: unknown;
 }
+
+/** Authentication configuration stored on a request or its containing collection. */
+export interface RequestAuth {
+  mode: 'inherit' | 'none' | 'bearer' | 'basic' | 'apiKey';
+  token?: string;
+  username?: string;
+  password?: string;
+  apiKeyHeader?: string;
+  apiKey?: string;
+}
+
+/** Authentication configuration that can be saved on a collection. */
+export type CollectionAuth = Omit<RequestAuth, 'mode'> & {
+  mode: 'none' | 'bearer' | 'basic' | 'apiKey';
+};
 
 /** A folder inside a collection. */
 export interface CollectionFolder {
@@ -71,6 +87,7 @@ export interface Collection {
   requests: SavedRequest[];
   folders?: CollectionFolder[];
   variables?: ValueRow[];
+  auth?: CollectionAuth;
   [key: string]: unknown;
 }
 

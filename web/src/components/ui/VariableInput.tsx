@@ -2,11 +2,11 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Badge, Button, Input, Select, cx } from '@/components/ui/primitives';
+import { Badge, IconButton, Input, Select, cx } from '@/components/ui/primitives';
 import { showToast } from '@/components/ui/toast';
 import { api } from '@/lib/api';
 import { resolveVariableDetails } from '@/lib/http-client';
-import type { Project, ValueRow, VariableType } from '@/types/api';
+import type { Project, ValueRow } from '@/types/api';
 
 interface TokenSegment {
   text: string;
@@ -34,7 +34,7 @@ function splitVariableSegments(text: string): TokenSegment[] {
 function useVariableEditorState(
   project: Project | null | undefined,
   collectionId: string | undefined,
-  onSaved: () => Promise<void> | void,
+  onSaved: (scope: 'environment' | 'collection', scopeId: string, variables: ValueRow[]) => Promise<void> | void,
 ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
@@ -42,7 +42,6 @@ function useVariableEditorState(
 
   const [openState, setOpenState] = useState<{ key: string; left: number; top?: number } | null>(null);
   const [draftValue, setDraftValue] = useState('');
-  const [draftType, setDraftType] = useState<VariableType>('string');
   const [target, setTarget] = useState<'environment' | 'collection'>('environment');
   const [busy, setBusy] = useState(false);
 
@@ -94,12 +93,11 @@ function useVariableEditorState(
         ? 'environment'
         : detail.source === 'collection'
           ? 'collection'
-          : activeEnv
-            ? 'environment'
-            : 'collection';
+          : activeCol
+            ? 'collection'
+            : 'environment';
     setTarget(defaultTarget);
     setDraftValue(detail.value === null || detail.value === undefined ? '' : String(detail.value));
-    setDraftType(detail.type || 'string');
     setOpenState({ key, left: leftPx, top: topPx });
   };
 
@@ -141,9 +139,9 @@ function useVariableEditorState(
         const list = [...(rows || [])];
         const idx = list.findIndex((r) => String(r.key || '').trim() === key);
         if (idx >= 0) {
-          list[idx] = { ...list[idx], key, value: draftValue, type: draftType, enabled: true };
+          list[idx] = { ...list[idx], key, value: draftValue, enabled: true };
         } else {
-          list.push({ key, value: draftValue, type: draftType, description: '', enabled: true });
+          list.push({ key, value: draftValue, description: '', enabled: true });
         }
         return list;
       };
@@ -165,7 +163,11 @@ function useVariableEditorState(
         return;
       }
 
-      await onSaved();
+      await onSaved(
+        target,
+        target === 'environment' ? activeEnv?.id || '' : activeCol?.id || '',
+        upsert(target === 'environment' ? activeEnv?.variables : activeCol?.variables),
+      );
       setOpenState(null);
     } catch (caught) {
       showToast(caught instanceof Error ? caught.message : 'Could not update variable.', 'error');
@@ -180,8 +182,6 @@ function useVariableEditorState(
     openState,
     draftValue,
     setDraftValue,
-    draftType,
-    setDraftType,
     target,
     setTarget,
     busy,
@@ -204,8 +204,6 @@ function VariablePopover({
   setTarget,
   draftValue,
   setDraftValue,
-  draftType,
-  setDraftType,
   busy,
   onSave,
   onMouseEnter,
@@ -220,15 +218,12 @@ function VariablePopover({
   setTarget: (next: 'environment' | 'collection') => void;
   draftValue: string;
   setDraftValue: (next: string) => void;
-  draftType: VariableType;
-  setDraftType: (next: VariableType) => void;
   busy: boolean;
   onSave: (key: string) => Promise<void>;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
 }) {
   const detail = resolveVariableDetails(project, collectionId, openState.key);
-  const resolved = detail.source !== 'unset';
   const canEditTarget = (target === 'environment' && Boolean(activeEnv)) || (target === 'collection' && Boolean(activeCol));
 
   return (
@@ -254,30 +249,6 @@ function VariablePopover({
               : 'Unset'}
         </Badge>
       </div>
-
-      <div className="mt-2 rounded border border-line-soft bg-panel-alt px-2.5 py-2 font-mono text-[11.5px]">
-        <span className="text-[10px] uppercase tracking-wide text-text-mute">Resolved value: </span>
-        <span className={resolved ? 'aa-wrap-anywhere text-text' : 'text-warn'}>
-          {resolved ? (detail.value === '' ? '(empty string)' : String(detail.value)) : 'Unset'}
-        </span>
-      </div>
-
-        {canEditTarget ? (
-          <div className="mt-2 flex items-center gap-2">
-            <span className="shrink-0 text-[11px] font-semibold text-text-mute">Type:</span>
-            <Select
-              value={draftType}
-              aria-label={`Type for ${openState.key}`}
-              className="h-7 flex-1 text-[11.5px]"
-              onChange={(e) => setDraftType(e.target.value as VariableType)}
-            >
-              <option value="string">String</option>
-              <option value="integer">Integer</option>
-              <option value="float">Float</option>
-              <option value="boolean">Boolean</option>
-            </Select>
-          </div>
-        ) : null}
 
       <div className="mt-3 flex flex-col gap-2">
         <div className="flex items-center gap-2">
@@ -316,14 +287,13 @@ function VariablePopover({
                 }
               }}
             />
-            <Button
-              small
+            <IconButton
+              icon="memory"
+              label={`Save {{${openState.key}}} to ${target === 'environment' ? 'environment' : 'collection'}`}
               tone="primary"
               disabled={busy}
               onClick={() => void onSave(openState.key)}
-            >
-              {busy ? '...' : 'Save'}
-            </Button>
+            />
           </div>
         ) : (
           <p className="text-[11px] text-text-mute">
@@ -340,7 +310,7 @@ interface VariableInputProps {
   onChange: (value: string) => void;
   project: Project | null | undefined;
   collectionId?: string;
-  onSaved: () => Promise<void> | void;
+  onSaved: (scope: 'environment' | 'collection', scopeId: string, variables: ValueRow[]) => Promise<void> | void;
   placeholder?: string;
   'aria-label'?: string;
   title?: string;
@@ -373,8 +343,6 @@ export default function VariableInput({
     openState,
     draftValue,
     setDraftValue,
-    draftType,
-    setDraftType,
     target,
     setTarget,
     busy,
@@ -464,8 +432,6 @@ export default function VariableInput({
           setTarget={setTarget}
           draftValue={draftValue}
           setDraftValue={setDraftValue}
-          draftType={draftType}
-          setDraftType={setDraftType}
           busy={busy}
           onSave={saveVariable}
           onMouseEnter={cancelClose}
@@ -481,7 +447,7 @@ interface VariableTextareaProps {
   onChange: (value: string) => void;
   project: Project | null | undefined;
   collectionId?: string;
-  onSaved: () => Promise<void> | void;
+  onSaved: (scope: 'environment' | 'collection', scopeId: string, variables: ValueRow[]) => Promise<void> | void;
   rows?: number;
   disabled?: boolean;
   placeholder?: string;
@@ -516,8 +482,6 @@ export function VariableTextarea({
     openState,
     draftValue,
     setDraftValue,
-    draftType,
-    setDraftType,
     target,
     setTarget,
     busy,
@@ -641,8 +605,6 @@ export function VariableTextarea({
           setTarget={setTarget}
           draftValue={draftValue}
           setDraftValue={setDraftValue}
-          draftType={draftType}
-          setDraftType={setDraftType}
           busy={busy}
           onSave={saveVariable}
           onMouseEnter={cancelClose}
