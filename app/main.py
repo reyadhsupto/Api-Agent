@@ -2054,6 +2054,62 @@ def draft_knowledge_hub_update(
     return {"source_thread_id": thread_id, "draft_event_id": event["id"], "pages": drafts}
 
 
+def _run_knowledge_hub_draft_job(project_id: str, thread_id: str, job_id: str) -> None:
+    """Prepare a Hub draft after returning the job ID to the frontend."""
+    try:
+        database.update_test_case_generation_job(project_id, job_id, "running")
+        payload = database.get_test_case_generation_job_payload(project_id, job_id)
+        if not isinstance(payload, dict):
+            database.update_test_case_generation_job(
+                project_id, job_id, "failed", error="Knowledge draft job payload is unavailable.",
+            )
+            return
+        request = KnowledgeHubDraftRequest.model_validate(payload.get("payload", {}))
+        result = draft_knowledge_hub_update(project_id, thread_id, request)
+        database.update_test_case_generation_job(project_id, job_id, "succeeded", result=result)
+        logger.info("Knowledge Hub draft completed project_id=%s job_id=%s", project_id, job_id)
+    except HTTPException as exc:
+        message = str(exc.detail)
+        database.update_test_case_generation_job(project_id, job_id, "failed", error=message)
+        logger.exception("Knowledge Hub draft failed project_id=%s job_id=%s", project_id, job_id)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        database.update_test_case_generation_job(project_id, job_id, "failed", error=message)
+        logger.exception("Unexpected Knowledge Hub draft failure project_id=%s job_id=%s", project_id, job_id)
+
+
+@app.post(
+    "/api/v1/projects/{project_id}/chat/threads/{thread_id}/knowledge-draft-jobs",
+    status_code=202,
+)
+def start_knowledge_hub_draft_job(
+    project_id: str,
+    thread_id: str,
+    request: KnowledgeHubDraftRequest,
+    background_tasks: BackgroundTasks,
+) -> dict:
+    """Queue a Hub draft and return immediately so frontend proxies stay short-lived."""
+    if database.get_chat_thread(project_id, thread_id) is None:
+        raise HTTPException(status_code=404, detail="Chat thread not found in this project.")
+    job = database.create_test_case_generation_job(project_id, "KnowledgeDraft", {
+        "mode": "KnowledgeDraft",
+        "payload": {"scope_ids": list(dict.fromkeys(request.scope_ids))},
+    })
+    if job is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    background_tasks.add_task(_run_knowledge_hub_draft_job, project_id, thread_id, job["id"])
+    return job
+
+
+@app.get("/api/v1/projects/{project_id}/knowledge-draft-jobs/{job_id}")
+def get_knowledge_hub_draft_job(project_id: str, job_id: str) -> dict:
+    """Return status and result for a draft job owned by the requested project."""
+    job = database.get_test_case_generation_job(project_id, job_id)
+    if job is None or job.get("mode") != "KnowledgeDraft":
+        raise HTTPException(status_code=404, detail="Knowledge draft job not found.")
+    return job
+
+
 @app.post("/api/v1/projects/{project_id}/knowledge-hub/updates")
 def save_knowledge_hub_update(project_id: str, request: KnowledgeHubUpdateRequest) -> dict:
     """Save all user-reviewed page versions in one database transaction."""

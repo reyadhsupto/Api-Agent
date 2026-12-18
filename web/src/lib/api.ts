@@ -89,6 +89,8 @@ export interface RequestOptions {
   timeoutMs?: number;
   /** Human-readable operation used when an expired session forces sign-in. */
   authContext?: string;
+  /** Let the caller render a local recovery state instead of redirecting on 401. */
+  redirectOnUnauthorized?: boolean;
 }
 
 /**
@@ -107,6 +109,7 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
     signal,
     timeoutMs = REQUEST_TIMEOUT_MS,
     authContext,
+    redirectOnUnauthorized = true,
   } = options;
 
   const controller = new AbortController();
@@ -154,7 +157,7 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
       const message = messageFromDetail(detail)
         || messageFromDetail(payload)
         || 'Request failed (' + response.status + ')';
-      if (response.status === 401) redirectToLogin(authContext);
+      if (response.status === 401 && redirectOnUnauthorized) redirectToLogin(authContext);
       throw new ApiError(response.status, message, detail ?? payload);
     }
 

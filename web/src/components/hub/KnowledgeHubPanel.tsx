@@ -6,13 +6,15 @@ import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import DiffView from '@/components/ui/DiffView';
 import Markdown from '@/components/ui/Markdown';
 import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
+import { ApiError } from '@/lib/api';
 import {
   Badge, Button, Checkbox, EmptyState, Field, Input, Modal, Notice, Select,
   Spinner, Tabs, Textarea, cx,
 } from '@/components/ui/primitives';
 import { formatTimestamp, relativeTime, shortId } from '@/lib/format';
 import {
-  compareVersions, createBrief, draftFromThread, linkFeatureServices, listBriefs, listBriefVersions,
+  compareVersions, createBrief, HubDraftJobFailed, linkFeatureServices, listBriefs, listBriefVersions,
+  pollHubDraftJob, startHubDraftJob,
   restoreBriefVersion, saveBriefVersion, saveHubDraft,
 } from '@/lib/hub';
 import type {
@@ -25,6 +27,7 @@ const SCOPE_LABEL: Record<string, string> = {
   feature: 'Feature',
   microservice: 'Service',
 };
+const RESUME_DRAFT_STORAGE_PREFIX = 'aa-resume-hub-draft:';
 
 /**
  * Render one brief page card in the list.
@@ -71,8 +74,10 @@ export default function KnowledgeHubPanel({
   const [linkIds, setLinkIds] = useState<string[]>([]);
 
   const [draftOpen, setDraftOpen] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [draftThreadId, setDraftThreadId] = useState('');
   const [draftScopeIds, setDraftScopeIds] = useState<string[]>([]);
+  const [draftJobId, setDraftJobId] = useState<string | null>(null);
   const [draftResult, setDraftResult] = useState<HubDraftResponse | null>(null);
   const [draftInclude, setDraftInclude] = useState<Record<string, boolean>>({});
   const [draftBodies, setDraftBodies] = useState<Record<string, string>>({});
@@ -112,6 +117,28 @@ export default function KnowledgeHubPanel({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Restore the selected thread and pages after sign-in so the user can retry.
+  useEffect(() => {
+    if (!projectId) return;
+    const key = RESUME_DRAFT_STORAGE_PREFIX + projectId;
+    try {
+      const raw = window.sessionStorage.getItem(key);
+      if (!raw) return;
+      const saved: unknown = JSON.parse(raw);
+      if (!saved || typeof saved !== 'object') return;
+      const value = saved as { threadId?: unknown; scopeIds?: unknown; jobId?: unknown };
+      if (typeof value.threadId !== 'string' || !Array.isArray(value.scopeIds)) return;
+      const scopeIds = value.scopeIds.filter((id): id is string => typeof id === 'string');
+      if (!scopeIds.length) return;
+      setDraftThreadId(value.threadId);
+      setDraftScopeIds(scopeIds);
+      setDraftJobId(typeof value.jobId === 'string' ? value.jobId : null);
+      setDraftOpen(true);
+    } catch {
+      // If storage is unavailable or malformed, the user can select the context again.
+    }
+  }, [projectId]);
 
   /**
    * Reload versions for one page.
@@ -270,10 +297,23 @@ export default function KnowledgeHubPanel({
       return;
     }
     setBusy(true);
+    setDrafting(true);
+    setProgressVisible(true);
     setError(null);
-    setDraftResult(null);
+    setSessionExpired(false);
+    let activeJobId = draftJobId;
     try {
-      const result = await draftFromThread(projectId, draftThreadId, draftScopeIds);
+      if (!activeJobId) {
+        setDraftResult(null);
+        const job = await startHubDraftJob(projectId, draftThreadId, draftScopeIds);
+        activeJobId = job.id;
+        setDraftJobId(activeJobId);
+        window.sessionStorage.setItem(
+          RESUME_DRAFT_STORAGE_PREFIX + projectId,
+          JSON.stringify({ threadId: draftThreadId, scopeIds: draftScopeIds, jobId: activeJobId }),
+        );
+      }
+      const result = await pollHubDraftJob(projectId, activeJobId);
       const include: Record<string, boolean> = {};
       const bodies: Record<string, string> = {};
       const drafts: HubDraftPage[] = Array.isArray(result?.pages) ? result.pages : [];
@@ -284,10 +324,35 @@ export default function KnowledgeHubPanel({
       setDraftInclude(include);
       setDraftBodies(bodies);
       setDraftResult({ ...result, pages: drafts });
+      setDraftJobId(null);
+      window.sessionStorage.removeItem(RESUME_DRAFT_STORAGE_PREFIX + projectId);
     } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        setSessionExpired(true);
+        setError(null);
+        try {
+          window.sessionStorage.setItem(
+            RESUME_DRAFT_STORAGE_PREFIX + projectId,
+            JSON.stringify({ threadId: draftThreadId, scopeIds: draftScopeIds, jobId: activeJobId }),
+          );
+          window.sessionStorage.setItem(
+            'aa-auth-error',
+            'Your session expired while preparing the Knowledge Hub draft. Sign in, then retry the draft.',
+          );
+        } catch {
+          // Recovery can still proceed; the user may need to reselect the context.
+        }
+        return;
+      }
+      if (caught instanceof HubDraftJobFailed) {
+        setDraftJobId(null);
+        window.sessionStorage.removeItem(RESUME_DRAFT_STORAGE_PREFIX + projectId);
+      }
       setError(caught instanceof Error ? caught.message : 'Could not prepare an update from the thread');
     } finally {
       setBusy(false);
+      setDrafting(false);
+      setProgressVisible(false);
     }
   }
 
@@ -504,7 +569,7 @@ export default function KnowledgeHubPanel({
               onClick={() => void prepareDraft()}
               disabled={busy || !draftThreadId || draftScopeIds.length === 0}
             >
-              {busy && !draftResult ? 'Preparing' : 'Prepare draft'}
+              {busy && !draftResult ? 'Preparing' : draftJobId ? 'Resume draft' : 'Prepare draft'}
             </Button>
             {draftResult ? (
               <Button
@@ -521,6 +586,23 @@ export default function KnowledgeHubPanel({
         )}
       >
         <div className="flex flex-col gap-2.5">
+          {sessionExpired ? (
+            <Notice tone="warn">
+              <span className="flex flex-wrap items-center gap-2">
+                <span>Your session expired. Sign in again, then retry preparing this draft.</span>
+                <Button
+                  small
+                  tone="primary"
+                  onClick={() => {
+                    const next = '/workspace/chat?resumeHubDraft=1';
+                    window.location.assign('/login?next=' + encodeURIComponent(next));
+                  }}
+                >
+                  Sign in
+                </Button>
+              </span>
+            </Notice>
+          ) : null}
           <Field label="Chat thread">
             <Select
               value={draftThreadId}
