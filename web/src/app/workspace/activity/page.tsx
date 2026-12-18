@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
 import ActivityDetail from '@/components/activity/ActivityDetail';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import {
   Badge, Button, Card, EmptyState, Modal, Notice, Select, TableSkeleton, cx,
 } from '@/components/ui/primitives';
@@ -41,7 +42,7 @@ function toPage(payload: unknown, stream: Stream): Page {
  * @returns Activity page element.
  */
 export default function ActivityPage() {
-  const { project } = useProject();
+  const { project, isLoading, isLoadingProject } = useProject();
   const projectId = project?.id || '';
 
   const [stream, setStream] = useState<Stream>('generation');
@@ -49,7 +50,7 @@ export default function ActivityPage() {
   const [offset, setOffset] = useState(0);
   const [rows, setRows] = useState<Array<Record<string, unknown>>>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
 
@@ -179,6 +180,10 @@ export default function ActivityPage() {
     const label = String(row.mode || row.activity_type || 'generation');
     const status = String(row.status || (row.superseded_by_activity_id ? 'superseded' : 'recorded'));
     return { label, status };
+  }
+
+  if (!project && (isLoading || isLoadingProject)) {
+    return <PageShell><PageHeader title="Activity" description="Generation and knowledge extraction history." /><PageLoadingSkeleton layout="table" /></PageShell>;
   }
 
   if (!project) {

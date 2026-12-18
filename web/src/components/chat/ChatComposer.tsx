@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 
 import { Button, Textarea } from '@/components/ui/primitives';
 
@@ -31,6 +31,18 @@ export default function ChatComposer({
   archived?: boolean;
   disabledReason?: string;
 }) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Keep an empty composer compact, then grow it with wrapped lines until the
+  // cap; longer drafts scroll within the field.
+  useLayoutEffect(() => {
+    const input = textareaRef.current;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 144) + 'px';
+    input.style.overflowY = input.scrollHeight > 144 ? 'auto' : 'hidden';
+  }, [value]);
+
   /**
    * Send on Enter, keep the newline on Shift+Enter, and never send while busy.
    *
@@ -53,6 +65,7 @@ export default function ChatComposer({
       ) : null}
       <div className="flex items-end gap-2">
         <Textarea
+          ref={textareaRef}
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={handleKeyDown}
@@ -61,7 +74,8 @@ export default function ChatComposer({
           aria-label="Message"
           title="Ask about product behavior, share requirements, or clarify an earlier answer in this project thread."
           disabled={disabled || archived}
-          className="min-h-9"
+          className="min-h-10 max-h-36 resize-none overflow-y-hidden"
+          style={{ height: '40px' }}
         />
         <Button
           tone="primary"
