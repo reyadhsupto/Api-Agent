@@ -178,10 +178,12 @@ export function Input(props: React.InputHTMLAttributes<HTMLInputElement>) {
 }
 
 /** Native textarea matching the workbench field style. */
-export function Textarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  const { className, ...rest } = props;
-  return <textarea className={cx(FIELD, 'resize-y py-2 leading-relaxed', className)} {...rest} />;
-}
+export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTMLAttributes<HTMLTextAreaElement>>(
+  function Textarea(props, ref) {
+    const { className, ...rest } = props;
+    return <textarea ref={ref} className={cx(FIELD, 'resize-y py-2 leading-relaxed', className)} {...rest} />;
+  },
+);
 
 /** Native select matching the workbench field style. */
 export function Select(props: React.SelectHTMLAttributes<HTMLSelectElement>) {

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import { Badge, Button, Card, Checkbox, EmptyState, Input, Select, Textarea } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { api } from '@/lib/api';
@@ -18,12 +19,13 @@ function RecordCheck({ checked, onChange, children }: { checked: boolean; onChan
 
 /** Project-scoped quality planning pages sharing consistent record and table behavior. */
 export default function QualityPages({ mode }: { mode: PageMode }) {
-  const { project, refreshProject } = useProject();
+  const { project, isLoading, isLoadingProject, isLoadingTestCases, refreshProject } = useProject();
   const projectId = project?.id || '';
   const [records, setRecords] = useState<WorkspaceRecord[]>([]);
   const [requirements, setRequirements] = useState<WorkspaceRecord[]>([]);
   const [cases, setCases] = useState<TestCase[]>([]);
   const [busy, setBusy] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [selectedCases, setSelectedCases] = useState<string[]>([]);
@@ -61,7 +63,19 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
     setCases((project?.test_cases || []).filter((item) => !item.superseded_by_activity_id));
   }, [projectId, recordType, mode, project?.test_cases]);
 
-  useEffect(() => { void load().catch((error) => showToast(error instanceof Error ? error.message : 'Could not load records', 'error')); }, [load]);
+  useEffect(() => {
+    if (isLoading || isLoadingProject || isLoadingTestCases) return;
+    if (!projectId) {
+      setInitialLoading(false);
+      return;
+    }
+    let live = true;
+    setInitialLoading(true);
+    void load()
+      .catch((error) => showToast(error instanceof Error ? error.message : 'Could not load records', 'error'))
+      .finally(() => { if (live) setInitialLoading(false); });
+    return () => { live = false; };
+  }, [load, isLoading, isLoadingProject, isLoadingTestCases, projectId]);
 
   useEffect(() => {
     if (!projectId) {
@@ -130,7 +144,11 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
   return (
     <PageShell>
       <PageHeader title={heading} description={mode === 'rtm' ? 'Define requirements and link them to cases. Coverage is shown separately from execution results.' : mode === 'plans' ? 'Define release scope, requirements, and the cases that make up a planned run.' : 'Record reproducible defects with severity, priority, status, and linked cases.'} />
-      {mode === 'rtm' ? (
+      {isLoading || isLoadingProject || isLoadingTestCases || initialLoading ? (
+        <PageLoadingSkeleton layout={mode === 'rtm' ? 'table' : 'list'} />
+      ) : !project ? (
+        <EmptyState title="No project selected" body="Pick a project in the rail to manage this workspace." />
+      ) : mode === 'rtm' ? (
         <>
           <Card className="mb-4 p-4">
             <h2 className="text-sm font-bold text-text">Add requirement</h2>

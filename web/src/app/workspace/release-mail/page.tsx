@@ -2,7 +2,8 @@
 
 import React, { useEffect, useState } from 'react';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
-import { Badge, Button, Card, Input, Textarea } from '@/components/ui/primitives';
+import { Badge, Button, Card, EmptyState, Input, Textarea } from '@/components/ui/primitives';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import { useProject } from '@/context/ProjectContext';
 import { api, LLM_TIMEOUT_MS } from '@/lib/api';
 import { showToast } from '@/components/ui/toast';
@@ -58,10 +59,11 @@ const FIELDS: Array<{ key: keyof ReleaseMail; label: string; placeholder: string
 
 /** Compose, revise, and retain editable QA release email drafts for the active project. */
 export default function ReleaseMailPage() {
-  const { project } = useProject();
+  const { project, isLoading, isLoadingProject } = useProject();
   const projectId = project?.id || '';
   const [form, setForm] = useState<ReleaseMail>({ ...EMPTY });
   const [drafts, setDrafts] = useState<ReleaseMail[]>([]);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -69,10 +71,18 @@ export default function ReleaseMailPage() {
   }, [project?.name]);
 
   useEffect(() => {
-    if (!projectId) return;
+    if (!projectId) {
+      if (!isLoading && !isLoadingProject) setLoading(false);
+      return;
+    }
+    let live = true;
+    setLoading(true);
     api.get<ReleaseMail[]>(`/api/v1/projects/${projectId}/workspace-records/qa-release-mails`)
-      .then(setDrafts).catch((error) => showToast(error instanceof Error ? error.message : 'Could not load drafts', 'error'));
-  }, [projectId]);
+      .then((rows) => { if (live) setDrafts(Array.isArray(rows) ? rows : []); })
+      .catch((error) => { if (live) showToast(error instanceof Error ? error.message : 'Could not load drafts', 'error'); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [projectId, isLoading, isLoadingProject]);
 
   function update(key: keyof ReleaseMail, value: string) {
     setForm((current) => ({ ...current, [key]: value }));
@@ -114,7 +124,7 @@ export default function ReleaseMailPage() {
 
   return <PageShell>
     <PageHeader title="QA Release Mail" description="Create a release email using your established QA format. Review the editable plain-text draft, then copy it into Gmail." actions={<Badge tone="info">Gmail-ready text</Badge>} />
-    <div className="grid items-start gap-4 2xl:grid-cols-[minmax(20rem,0.8fr)_minmax(34rem,1.2fr)]">
+    {isLoading || isLoadingProject || loading ? <PageLoadingSkeleton layout="editor" /> : !project ? <EmptyState title="No project selected" body="Pick a project in the rail to create or review release emails." /> : <div className="grid items-start gap-4 2xl:grid-cols-[minmax(20rem,0.8fr)_minmax(34rem,1.2fr)]">
       <Card className="p-4">
         <h2 className="text-sm font-bold text-text">Release details</h2>
         <div className="mt-3 space-y-3">{FIELDS.map((field) => <label key={field.key} className="block text-[11px] font-semibold text-text-dim">{field.label}{field.multiline ? <Textarea className="mt-1" value={String(form[field.key] || '')} onChange={(event) => update(field.key, event.target.value)} placeholder={field.placeholder} /> : <Input className="mt-1" value={String(form[field.key] || '')} onChange={(event) => update(field.key, event.target.value)} placeholder={field.placeholder} />}</label>)}</div>
@@ -126,6 +136,6 @@ export default function ReleaseMailPage() {
         {form.provider_metadata?.model ? <p className="mt-2 text-[10px] text-text-mute">Drafted with {String(form.provider_metadata.provider || 'LLM')} · {String(form.provider_metadata.model)}</p> : null}
         {drafts.length ? <div className="mt-5 border-t border-line pt-4"><h3 className="text-xs font-bold text-text">Saved drafts</h3><div className="mt-2 space-y-1.5">{drafts.map((draft) => <button key={draft.id} type="button" onClick={() => setForm(draft)} className="block w-full truncate rounded border border-line-soft px-3 py-2 text-left text-xs text-text-dim hover:bg-hover">{draft.project_name} · {draft.content.split('\n')[0] || 'Untitled draft'}</button>)}</div></div> : null}
       </Card>
-    </div>
+    </div>}
   </PageShell>;
 }

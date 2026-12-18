@@ -9,6 +9,7 @@ import TestCaseCard from '@/components/test-cases/TestCaseCard';
 import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
 import RevisionDialog from '@/components/test-cases/RevisionDialog';
 import TestRunManager from '@/components/test-cases/TestRunManager';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import {
   Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Modal, Notice, Select, Skeleton,
   Spinner, Textarea, cx,
@@ -42,7 +43,7 @@ function downloadBlob(blob: Blob, filename: string): void {
  * @returns Test cases page element.
  */
 export default function TestCasesPage() {
-  const { project, isLoadingProject, isLoadingTestCases, refreshProject } = useProject();
+  const { project, isLoading, isLoadingProject, isLoadingTestCases, refreshProject } = useProject();
   const projectId = project?.id || '';
 
   const [mode, setMode] = useState<'Single' | 'General' | 'Flow'>('Single');
@@ -553,7 +554,11 @@ export default function TestCasesPage() {
         title="Test Cases"
         description="Generate suites from saved requests, then review and execute them."
         actions={
-          <>
+          isLoading || isLoadingProject || isLoadingTestCases ? (
+            <span className="flex gap-1.5" role="status" aria-label="Loading test case summary">
+              {Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-6 w-16 rounded-pill" />)}
+            </span>
+          ) : <>
             <Badge tone="neutral">{String(cases.length)} total</Badge>
             <Badge tone="ok">{String(statusCounts.passed) + ' passed'}</Badge>
             <Badge tone="bad">{String(statusCounts.failed) + ' failed'}</Badge>
@@ -577,13 +582,13 @@ export default function TestCasesPage() {
         </div>
       ) : null}
 
-      {!project && !isLoadingProject ? (
+      {!project && !isLoading && !isLoadingProject ? (
         <EmptyState
           title="No project selected"
           body="Pick a project in the rail, then save a request in API Workspace."
         />
       ) : !project ? (
-        <Spinner label="Loading project" />
+        <PageLoadingSkeleton layout="list" />
       ) : isLoadingTestCases ? (
         <div className="space-y-3" role="status" aria-label="Loading test cases">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

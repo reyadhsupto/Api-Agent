@@ -96,7 +96,10 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 - The sidebar **Project flow** information action explains each workspace page and the usual request-to-generation-to-review workflow; keep it usable in both expanded and collapsed navigation modes.
 - Success and error notices use a shared top-right toast with a three-second lifetime; hovering, focusing, or pressing pauses its timer, and users can dismiss it directly. Knowledge Hub page editing and rendered Markdown preview share one tabbed panel.
 - Long generation, revision, chat, Hub-draft, and import tasks use dismissible progress dialogs with a reopenable status chip on the current page. Initial data loads use shimmer skeletons; task progress does not claim to survive navigation.
+- Data-backed workspace pages use immediate, page-shaped shimmer skeletons for initial project and page-data loading. Keep skeletons visible until required slices arrive; show empty states only after loading completes, and preserve explicit error states. Static forms without an initial data request do not need loading skeletons.
 - When switching Project Chat threads, replace the previous transcript with a conversation-shaped shimmer skeleton until the newly selected thread response arrives; do not flash the old thread's messages under the new selection.
+- On a full page refresh, show the Project Chat thread rail and conversation skeletons from the first render while project and thread data load. Keep the empty composer one line tall; let it grow with content up to six lines, then scroll internally.
+- In long Project Chat transcripts, show a floating **Go to latest message** arrow when the reader scrolls away from the bottom. Clicking it smoothly returns to the newest conversation message.
 - Profile and admin access management use responsive tables with compact account and role summaries.
 - Keep run-specific inputs distinct from durable project knowledge. Do not save knowledge without explicit review and user action.
 - Use concise tables and drill-down activity detail rather than putting full prompts and responses in list rows.

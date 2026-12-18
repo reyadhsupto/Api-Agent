@@ -9,6 +9,7 @@ import ThreadRail from '@/components/chat/ThreadRail';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
 import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
 import { Badge, Button, Card, EmptyState, Modal, Notice, Skeleton, cx } from '@/components/ui/primitives';
+import Icon from '@/components/ui/Icon';
 import { useProject } from '@/context/ProjectContext';
 import { api, LLM_TIMEOUT_MS } from '@/lib/api';
 import type { ChatMessage, ChatThread } from '@/types/api';
@@ -50,14 +51,14 @@ function ChatHistorySkeleton() {
  * @returns Chat page element.
  */
 export default function ChatPage() {
-  const { project, isLoadingProject } = useProject();
+  const { project, isLoading, isLoadingProject } = useProject();
   const projectId = project?.id || '';
 
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [thread, setThread] = useState<ChatThread | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [opening, setOpening] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [opening, setOpening] = useState(true);
   const [sending, setSending] = useState(false);
   const [progressVisible, setProgressVisible] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,12 +67,17 @@ export default function ChatPage() {
   const [pendingDelete, setPendingDelete] = useState<ChatThread | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [pendingMessage, setPendingMessage] = useState<ChatMessage | null>(null);
+  const [showLatestButton, setShowLatestButton] = useState(false);
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const nearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
 
   /** Switch transcripts immediately and show the loading skeleton for the target. */
   function selectThread(id: string | null): void {
     setThread(null);
     setPendingMessage(null);
+    nearBottomRef.current = true;
+    setShowLatestButton(false);
     setOpening(Boolean(id));
     setActiveId(id);
   }
@@ -148,10 +154,26 @@ export default function ChatPage() {
     };
   }, [projectId, activeId]);
 
-  // Follow the newest message.
+  // Follow new messages only when the reader is already near the bottom.
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: 'end' });
+    if (nearBottomRef.current) endRef.current?.scrollIntoView({ block: 'end' });
   }, [thread?.messages?.length, pendingMessage?.id, sending]);
+
+  /** Keep the latest-message shortcut visible only when the reader is away from the end. */
+  function updateTranscriptPosition(): void {
+    const element = transcriptRef.current;
+    if (!element) return;
+    const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 120;
+    nearBottomRef.current = nearBottom;
+    setShowLatestButton(!nearBottom);
+  }
+
+  /** Return to the newest conversation message. */
+  function scrollToLatest(): void {
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    nearBottomRef.current = true;
+    setShowLatestButton(false);
+  }
 
   /**
    * Create a thread and select it.
@@ -274,11 +296,11 @@ export default function ChatPage() {
 
   const currentThread = thread?.id === activeId ? thread : null;
   const selectedThread = threads.find((row) => row.id === activeId) ?? null;
-  const openingThread = Boolean(activeId && opening);
+  const openingThread = Boolean(isLoading || isLoadingProject || !projectId || opening);
   const messages = currentThread?.messages ?? [];
   const visibleMessageCount = messages.length + (pendingMessage ? 1 : 0);
 
-  if (!project && !isLoadingProject) {
+  if (!project && !isLoading && !isLoadingProject) {
     return (
       <PageShell>
         <PageHeader title="Project Chat" description="Conversation with project context." />
@@ -322,7 +344,7 @@ export default function ChatPage() {
       <ThreadRail
         threads={threads}
         activeId={activeId}
-        loading={loading}
+        loading={loading || isLoading || isLoadingProject || !projectId}
         onSelect={selectThread}
         onCreate={() => void createThread()}
         onRename={(id, title) => void renameThread(id, title)}
@@ -345,7 +367,8 @@ export default function ChatPage() {
           {error ? <div className="pb-2"><Notice tone="bad">{error}</Notice></div> : null}
         </div>
 
-        <div className="aa-scroll min-h-0 flex-1 overflow-y-auto px-4 py-2">
+        <div className="relative min-h-0 flex-1">
+        <div ref={transcriptRef} onScroll={updateTranscriptPosition} className="aa-scroll absolute inset-0 overflow-y-auto px-4 py-2">
           {openingThread ? <ChatHistorySkeleton /> : null}
           {!openingThread && currentThread && messages.length === 0 ? (
             <Card tone="quiet" className="p-4">
@@ -392,6 +415,18 @@ export default function ChatPage() {
             ) : null}
             <div ref={endRef} />
           </div>
+        </div>
+        {view === 'conversation' && showLatestButton && !openingThread ? (
+          <button
+            type="button"
+            onClick={scrollToLatest}
+            aria-label="Go to latest message"
+            title="Go to latest message"
+            className="absolute bottom-3 right-5 z-10 inline-flex h-9 w-9 items-center justify-center rounded-full border border-line-strong bg-elevated text-text shadow-2 transition hover:border-accent hover:text-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          >
+            <Icon name="arrowDown" size={17} />
+          </button>
+        ) : null}
         </div>
 
         <ChatComposer

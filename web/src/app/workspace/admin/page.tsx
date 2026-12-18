@@ -2,8 +2,9 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import {
-  Badge, Button, Card, Checkbox, Field, Input, NotFoundState, Notice, Select, TableSkeleton, Textarea,
+  Badge, Button, Card, Checkbox, Field, Input, NotFoundState, Notice, Select, Textarea,
 } from '@/components/ui/primitives';
 import { showToast } from '@/components/ui/toast';
 import { useProject } from '@/context/ProjectContext';
@@ -190,7 +191,7 @@ export default function AdminPage() {
         description="Manage RBAC user accounts and project-level access control."
       />
       {loading ? (
-        <Card className="p-4"><TableSkeleton rows={5} columns={4} /></Card>
+        <PageLoadingSkeleton layout="dashboard" />
       ) : error ? (
         <Notice tone="bad">{error}</Notice>
       ) : (

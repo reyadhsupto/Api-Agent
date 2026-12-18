@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 
 import DiffView from '@/components/ui/DiffView';
 import Markdown from '@/components/ui/Markdown';
@@ -48,7 +49,7 @@ export default function KnowledgeHubPanel({
   threads: ChatThread[];
 }) {
   const [pages, setPages] = useState<BriefScope[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -360,11 +361,7 @@ export default function KnowledgeHubPanel({
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
 
       {loading && pages.length === 0 ? (
-        <div className="flex flex-col gap-2">
-          <div className="aa-skel h-7" />
-          <div className="aa-skel h-7" />
-          <div className="aa-skel h-7" />
-        </div>
+        <PageLoadingSkeleton layout="list" />
       ) : null}
 
       {!loading && pages.length === 0 ? (

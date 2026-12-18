@@ -8,8 +8,9 @@ import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingMod
 import AssertionsEditor, { countEnabled, emptyAssertions, flattenAssertions } from '@/components/ui/AssertionsEditor';
 import {
   Badge, Button, Card, Checkbox, EmptyState, Field, IconButton, Input, Menu, MethodBadge, Modal,
-  Notice, Select, Spinner, StatusPill, Tabs, Textarea, cx,
+  Notice, Select, StatusPill, Tabs, Textarea, cx,
 } from '@/components/ui/primitives';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import Icon from '@/components/ui/Icon';
 import ResponseTree, { beautifyXml } from '@/components/ui/ResponseTree';
 import VariableInput, { VariableTextarea } from '@/components/ui/VariableInput';
@@ -643,7 +644,7 @@ function downloadBlob(blob: Blob, filename: string): void {
 export default function ApiWorkspacePage() {
   const router = useRouter();
   const {
-    project, isLoadingProject, refreshProject, refreshProjects,
+    project, isLoading, isLoadingProject, refreshProject, refreshProjects,
     applyGenerationEligibility, applyProjectVariableUpdate, applyCollectionAuthUpdate,
   } = useProject();
   const [drafts, setDrafts] = useState<Draft[]>([]);
@@ -1736,10 +1737,10 @@ export default function ApiWorkspacePage() {
         ) : null}
       </Modal>
 
-      {!project && !isLoadingProject ? (
+      {!project && !isLoading && !isLoadingProject ? (
         <EmptyState title="No project selected" body="Pick a project in the rail, or create one there." />
       ) : !project ? (
-        <Spinner label="Loading project" />
+        <PageLoadingSkeleton layout="workspace" />
       ) : (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_21rem]">
           <div className="flex min-w-0 flex-col gap-3">

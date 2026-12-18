@@ -3,7 +3,8 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
-import { Badge, Button, Card, Notice, TableSkeleton } from '@/components/ui/primitives';
+import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
+import { Badge, Button, Card, Notice } from '@/components/ui/primitives';
 import { api } from '@/lib/api';
 import { formatTimestamp } from '@/lib/format';
 
@@ -52,7 +53,7 @@ export default function ProfilePage() {
       />
 
       {loading ? (
-        <Card className="p-4"><TableSkeleton rows={5} columns={3} /></Card>
+        <PageLoadingSkeleton layout="editor" />
       ) : error || !profile ? (
         <Notice tone="bad">{error || 'Profile unavailable.'}</Notice>
       ) : (

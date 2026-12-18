@@ -15,7 +15,8 @@ import { WORKSPACE_MODULES as MODULES } from '@/lib/navigation';
  * @returns Workspace page element.
  */
 export default function WorkspacePage() {
-  const { project, isLoadingProject } = useProject();
+  const { project, isLoading, isLoadingProject } = useProject();
+  const loading = isLoading || isLoadingProject;
   const counts = project?.counts && typeof project.counts === 'object'
     ? project.counts as { test_cases?: number }
     : undefined;
@@ -33,12 +34,12 @@ export default function WorkspacePage() {
         description="Compose API requests, generate test coverage, and review what the model produced."
       />
 
-      {!project && !isLoadingProject ? (
+      {!project && !loading ? (
         <EmptyState title="No project selected" body="Pick a project in the rail, or create one to begin." />
       ) : (
         <>
           <div className="mb-4 grid grid-cols-3 gap-2 sm:max-w-md">
-            {isLoadingProject ? Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-14 rounded-md" />) : stats.map((stat) => (
+            {loading ? Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-14 rounded-md" />) : stats.map((stat) => (
               <Card key={stat.label} tone="quiet" className="px-3 py-2 text-center">
                 <span className="block text-[17px] font-bold leading-none text-text">{stat.value}</span>
                 <span className="mt-1 block text-[9.5px] font-semibold uppercase tracking-[0.07em] text-text-mute">
@@ -48,7 +49,7 @@ export default function WorkspacePage() {
             ))}
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+          {loading ? <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">{Array.from({ length: 6 }, (_, index) => <Skeleton key={index} className="h-24 rounded-lg" />)}</div> : <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
             {MODULES.map((module) => (
               <Link key={module.href} href={module.href} className="group">
                 <Card className={cx('h-full p-4 transition-colors', 'hover:border-line-accent hover:bg-panel-alt')}>
@@ -61,7 +62,7 @@ export default function WorkspacePage() {
                 </Card>
               </Link>
             ))}
-          </div>
+          </div>}
         </>
       )}
     </PageShell>
