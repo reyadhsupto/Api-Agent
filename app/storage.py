@@ -3551,7 +3551,7 @@ class Database:
             return {**dict(row), "name": name.strip(), "updated_at": now}
 
     def delete_folder(self, project_id: str, collection_id: str, folder_id: str) -> bool:
-        """Delete a folder and move its endpoints back to the collection root."""
+        """Delete a folder and all endpoints contained in it."""
         with self.session() as connection:
             row = _execute(
                 connection,
@@ -3560,20 +3560,26 @@ class Database:
             ).fetchone()
             if not row:
                 return False
-            endpoints = _execute(
+            _execute(
                 connection,
-                "SELECT id,payload_json FROM endpoints WHERE folder_id=? AND collection_id=?",
-                (folder_id, collection_id),
+                "DELETE FROM endpoints WHERE folder_id=? AND collection_id=? AND project_id=?",
+                (folder_id, collection_id, project_id),
+            )
+            _execute(connection, "DELETE FROM collection_folders WHERE id=?", (folder_id,))
+            remaining = _execute(
+                connection,
+                "SELECT id,payload_json FROM endpoints WHERE collection_id=? ORDER BY ordinal,id",
+                (collection_id,),
             ).fetchall()
-            for ep in endpoints:
-                payload = self._decode(ep["payload_json"])
-                payload["folder_id"] = None
+            for ordinal, endpoint in enumerate(remaining):
+                payload = self._decode(endpoint["payload_json"])
+                payload["order"] = ordinal
                 _execute(
                     connection,
-                    "UPDATE endpoints SET folder_id=NULL, payload_json=? WHERE id=?",
-                    (self._encode(payload), ep["id"]),
+                    "UPDATE endpoints SET ordinal=?,payload_json=? WHERE id=?",
+                    (ordinal, self._encode(payload), endpoint["id"]),
                 )
-            _execute(connection, "DELETE FROM collection_folders WHERE id=?", (folder_id,))
+            _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
             return True
 
     def move_endpoint(
