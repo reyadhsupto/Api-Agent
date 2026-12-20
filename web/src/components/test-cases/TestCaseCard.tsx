@@ -50,6 +50,8 @@ export interface TestCaseCardProps {
   onStatus?: (id: string, status: string) => void;
   /** Latest persisted outcome, used for the left-edge result accent. */
   latestStatus?: string;
+  /** Prevent edits to cases held in an older release revision. */
+  readOnly?: boolean;
   /** Toggle the detail tabs. */
   onToggle: () => void;
   /** Remove the case from the workspace after a successful delete. */
@@ -63,7 +65,7 @@ export interface TestCaseCardProps {
  */
 export default function TestCaseCard({
   testCase, projectId, selected, expanded, onSelect, onToggle, onDeleted, onSaved, onStatus,
-  latestStatus,
+  latestStatus, readOnly = false,
 }: TestCaseCardProps) {
   const [tab, setTab] = useState('assertions');
   const [name, setName] = useState(testCase.name);
@@ -123,6 +125,7 @@ export default function TestCaseCard({
 
   /** Persist name, description, assertions, and request edits. */
   const save = async () => {
+    if (readOnly) return;
     setBusy(true);
     setError(null);
     let request = testCase.request;
@@ -193,6 +196,7 @@ export default function TestCaseCard({
 
   /** Delete the case and let the parent drop it from view. */
   const remove = async () => {
+    if (readOnly) return;
     setBusy(true);
     setError(null);
     try {
@@ -236,6 +240,7 @@ export default function TestCaseCard({
         <Badge tone={typeTone(testCase.type)}>{testCase.type}</Badge>
         {isFlow ? <Badge tone="info">flow</Badge> : null}
         {isGeneral ? <Badge tone="warn">general</Badge> : null}
+        {readOnly ? <Badge tone="neutral">historical</Badge> : null}
         {flag ? <Badge tone="warn">flaky</Badge> : null}
         {saveState === 'dirty' ? <Badge tone="neutral">unsaved</Badge> : null}
         {(showAllTags ? (testCase.technique_tags || []) : (testCase.technique_tags || []).slice(0, 2)).map((tag) => (
@@ -289,13 +294,15 @@ export default function TestCaseCard({
               Run
             </Button>
           )}
-          <Menu
-            label={'Actions for ' + testCase.name}
-            items={[
-              { label: 'Save changes', icon: 'save', onSelect: () => void save() },
-              { label: 'Delete case', icon: 'trash', danger: true, onSelect: () => void remove() },
-            ]}
-          />
+          {!readOnly ? (
+            <Menu
+              label={'Actions for ' + testCase.name}
+              items={[
+                { label: 'Save changes', icon: 'save', onSelect: () => void save() },
+                { label: 'Delete case', icon: 'trash', danger: true, onSelect: () => void remove() },
+              ]}
+            />
+          ) : null}
         </span>
       </div>
 
@@ -392,6 +399,7 @@ export default function TestCaseCard({
                     value={name}
                     aria-label="Case title"
                     placeholder="Case title"
+                    readOnly={readOnly}
                     onChange={(event) => { setName(event.target.value); touch(); }}
                   />
                 </label>
@@ -402,6 +410,7 @@ export default function TestCaseCard({
                     value={description}
                     aria-label="Case overview"
                     placeholder="Describe the purpose of this case"
+                    readOnly={readOnly}
                     onChange={(event) => { setDescription(event.target.value); touch(); }}
                   />
                 </label>
@@ -422,6 +431,7 @@ export default function TestCaseCard({
                   value={assertions}
                   onChange={(next) => { setAssertions(next); touch(); }}
                   hint={isGeneral ? 'not run for general scenarios' : 'run with this case'}
+                  readOnly={readOnly}
                 />
               </div>
             ) : null}
@@ -444,6 +454,7 @@ export default function TestCaseCard({
                     aria-label="Request JSON"
                     className="font-mono text-[11px]"
                     value={requestText}
+                    readOnly={readOnly}
                     onChange={(event) => { setRequestText(event.target.value); touch(); }}
                   />
                 )}

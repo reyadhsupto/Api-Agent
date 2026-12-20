@@ -186,9 +186,6 @@ export default function TestCasesPage() {
     setStatuses(seeded);
   }, [executionRecords]);
 
-  /** True when the view shows history, which is read only. */
-  const isReadOnly = revisionFilter !== 'latest' && revisionFilter !== 'all';
-
   /**
    * Reload the project after a case is added.
    */
@@ -254,21 +251,76 @@ export default function TestCasesPage() {
     ...generated.filter((item) => !knownCaseIds.has(item.id)),
   ];
 
-  const visibleCases = cases.filter((item) => {
-    if (revisionFilter === 'latest' && item.superseded_by_activity_id) return false;
-    if (revisionFilter !== 'latest' && revisionFilter !== 'all'
-      && item.revision_id !== revisionFilter) return false;
+  const matchesCollection = (item: TestCase): boolean => {
     if (collectionFilter.startsWith('general:')) {
-      if (item.case_kind !== 'general' || (item.case_collection_id || '__general_scenarios__') !== collectionFilter.slice(8)) return false;
-    } else if (collectionFilter.startsWith('case:')) {
-      if ((item.test_collection_id || '') !== collectionFilter.slice(5)) return false;
-    } else if (collectionFilter === '__general__') {
-      if (item.case_kind !== 'general') return false;
-    } else if (collectionFilter !== 'All'
-      && (item.case_collection_id || '') !== collectionFilter) return false;
+      return item.case_kind === 'general'
+        && (item.case_collection_id || '__general_scenarios__') === collectionFilter.slice(8);
+    }
+    if (collectionFilter.startsWith('case:')) {
+      return (item.test_collection_id || '') === collectionFilter.slice(5);
+    }
+    if (collectionFilter === '__general__') return item.case_kind === 'general';
+    return collectionFilter === 'All' || (item.case_collection_id || '') === collectionFilter;
+  };
+  const orderedRevisions = [...revisions].sort((left, right) => (
+    Number(left.ordinal || 0) - Number(right.ordinal || 0)
+  ));
+  const revisionGroupKey = (item: TestCase): string => {
+    if (item.case_kind === 'general') return 'general:' + (item.case_collection_id || '__general_scenarios__');
+    if (item.test_collection_id) return 'test:' + item.test_collection_id;
+    return 'project';
+  };
+  const latestRevisionByGroup = new Map<string, string>();
+  orderedRevisions.forEach((revision) => {
+    const memberIds = new Set((revision.case_ids || []).map(String));
+    cases.filter((item) => memberIds.has(item.id)).forEach((item) => {
+      latestRevisionByGroup.set(revisionGroupKey(item), revision.id);
+    });
+  });
+  const collectionCases = cases.filter(matchesCollection);
+  const latestRevision = [...orderedRevisions].reverse().find((revision) => (
+    collectionCases.some((item) => item.revision_id === revision.id)
+  )) || null;
+  const visibleCases = cases.filter((item) => {
+    if (!matchesCollection(item)) return false;
+    if (item.superseded_by_activity_id) return false;
+    if (revisionFilter === 'latest') {
+      const isLatestSnapshot = item.revision_id
+        && latestRevisionByGroup.get(revisionGroupKey(item)) === item.revision_id;
+      const isActiveUnversioned = !item.revision_id;
+      if (!isLatestSnapshot && !isActiveUnversioned) return false;
+    } else if (revisionFilter === 'unversioned') {
+      if (item.revision_id) return false;
+    } else if (revisionFilter !== 'all' && item.revision_id !== revisionFilter) {
+      return false;
+    }
     if (statusFilter !== 'All' && (statuses[item.id] || 'not_run') !== statusFilter) return false;
     return true;
   });
+
+  const visibleGroups = (() => {
+    const groups = orderedRevisions
+      .filter((revision) => visibleCases.some((item) => item.revision_id === revision.id))
+      .reverse()
+      .map((revision) => ({
+        id: revision.id,
+        title: revisionFilter === 'latest' ? 'Latest · ' + revision.label : revision.label,
+        cases: visibleCases.filter((item) => item.revision_id === revision.id),
+      }));
+    const unversionedCases = visibleCases.filter((item) => !item.revision_id);
+    if (unversionedCases.length > 0) {
+      groups.push({ id: 'unversioned', title: 'Unversioned', cases: unversionedCases });
+    }
+    return groups;
+  })();
+  const isHistoricalCase = (item: TestCase): boolean => Boolean(
+    item.revision_id
+    && latestRevisionByGroup.get(revisionGroupKey(item)) !== item.revision_id,
+  );
+  const isReadOnly = revisionFilter !== 'latest'
+    && revisionFilter !== 'all'
+    && revisionFilter !== 'unversioned'
+    && revisionFilter !== latestRevision?.id;
 
   /** Result counts across every case, for the toolbar summary. */
   const statusCounts: Record<'passed' | 'failed' | 'error' | 'not_run', number> = {
@@ -513,8 +565,11 @@ export default function TestCasesPage() {
   const saveAll = async () => {
     if (!projectId) return;
     const targets = visibleCases.filter((item) => (
+      !isHistoricalCase(item)
+      && (
       generated.some((candidate) => candidate.id === item.id)
       || selected.includes(item.id)
+      )
     ));
     if (targets.length === 0) {
       setFlash('Nothing to save yet.');
@@ -1028,7 +1083,12 @@ export default function TestCasesPage() {
               >
                 Run selected
               </Button>
-              <Button small icon="save" disabled={busy || isReadOnly} onClick={() => void saveAll()}>
+              <Button
+                small
+                icon="save"
+                disabled={busy || isReadOnly || visibleCases.every(isHistoricalCase)}
+                onClick={() => void saveAll()}
+              >
                 Save to project
               </Button>
               <Button
@@ -1065,6 +1125,7 @@ export default function TestCasesPage() {
               >
                 <option value="latest">Latest revision</option>
                 <option value="all">All revisions</option>
+                <option value="unversioned">Unversioned cases</option>
                 {revisions.map((revision) => (
                   <option key={revision.id} value={revision.id}>{revision.label}</option>
                 ))}
@@ -1134,28 +1195,37 @@ export default function TestCasesPage() {
               />
             ) : null}
 
-            {visibleCases.map((item) => (
-              <TestCaseCard
-                key={item.id}
-                testCase={item}
-                projectId={projectId}
-                latestStatus={statuses[item.id]}
-                selected={selected.includes(item.id)}
-                expanded={expanded.includes(item.id)}
-                onSelect={(next) => setSelected((prev) => (
-                  next
-                    ? [...new Set([...prev, item.id])]
-                    : prev.filter((id) => id !== item.id)
+            {visibleGroups.map((group) => (
+              <section key={group.id} className="flex flex-col gap-2">
+                <div className="flex items-center gap-2 border-b border-line-soft px-1 pb-1.5">
+                  <h3 className="min-w-0 flex-1 truncate text-[11px] font-semibold text-text-dim">{group.title}</h3>
+                  <Badge tone="neutral" dot={false}>{formatCount(group.cases.length, 'case')}</Badge>
+                </div>
+                {group.cases.map((item) => (
+                  <TestCaseCard
+                    key={item.id}
+                    testCase={item}
+                    projectId={projectId}
+                    readOnly={isHistoricalCase(item)}
+                    latestStatus={statuses[item.id]}
+                    selected={selected.includes(item.id)}
+                    expanded={expanded.includes(item.id)}
+                    onSelect={(next) => setSelected((prev) => (
+                      next
+                        ? [...new Set([...prev, item.id])]
+                        : prev.filter((id) => id !== item.id)
+                    ))}
+                    onToggle={() => setExpanded((prev) => (
+                      prev.includes(item.id)
+                        ? prev.filter((id) => id !== item.id)
+                        : [...prev, item.id]
+                    ))}
+                    onDeleted={(id) => void removeCase(id)}
+                    onSaved={() => void refreshProject()}
+                    onStatus={(id, status) => setStatuses((prev) => ({ ...prev, [id]: status }))}
+                  />
                 ))}
-                onToggle={() => setExpanded((prev) => (
-                  prev.includes(item.id)
-                    ? prev.filter((id) => id !== item.id)
-                    : [...prev, item.id]
-                ))}
-                onDeleted={(id) => void removeCase(id)}
-                onSaved={() => void refreshProject()}
-                onStatus={(id, status) => setStatuses((prev) => ({ ...prev, [id]: status }))}
-              />
+              </section>
             ))}
           </div>
         </div>
@@ -1168,6 +1238,7 @@ export default function TestCasesPage() {
         testCases={cases}
         endpoints={endpoints}
         collections={collections}
+        generalCollections={generalCollections}
         briefs={scopes.data || []}
         threads={threads.data || []}
         unsavedCount={unsavedCount}

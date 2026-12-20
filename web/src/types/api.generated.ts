@@ -238,6 +238,7 @@ export interface TestCaseRevisionRequest {
   release_notes?: string;
   endpoint_ids?: string[];
   keep_unchanged_case_ids?: string[];
+  new_general_case_collection_id?: string | null;
   project_chat_thread_id?: string | null;
   project_chat_brief?: string | null;
   project_brief_scope_ids?: string[];

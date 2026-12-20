@@ -12,6 +12,7 @@ export interface RevisionInput {
   releaseNotes: string;
   endpointIds: string[];
   keepUnchangedCaseIds: string[];
+  newGeneralCaseCollectionId: string;
   projectChatThreadId: string | null;
   briefScopeIds: string[];
   coverage: 'changed' | 'full';
@@ -68,6 +69,7 @@ export async function createRevision(
     release_notes: input.releaseNotes,
     endpoint_ids: input.endpointIds,
     keep_unchanged_case_ids: input.keepUnchangedCaseIds,
+    new_general_case_collection_id: input.newGeneralCaseCollectionId || null,
     project_chat_thread_id: input.projectChatThreadId,
     project_brief_scope_ids: input.briefScopeIds,
     knowledge_coverage: input.coverage,

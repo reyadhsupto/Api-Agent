@@ -77,6 +77,8 @@ export interface AssertionsEditorProps {
   onChange: (next: Assertions) => void;
   /** Where these assertions run, shown after the count. */
   hint?: string;
+  /** Render stored assertions without allowing edits. */
+  readOnly?: boolean;
 }
 
 /**
@@ -86,7 +88,7 @@ export interface AssertionsEditorProps {
  * one check of the same kind: two acceptable status codes, or several fields
  * that must carry specific values.
  */
-export default function AssertionsEditor({ value, onChange, hint }: AssertionsEditorProps) {
+export default function AssertionsEditor({ value, onChange, hint, readOnly = false }: AssertionsEditorProps) {
   const update = (type: AssertionType, instance: number, patch: Partial<AssertionConfig>) => {
     const next = (value[type] || []).map((item, index) => (
       index === instance ? { ...item, ...patch } : item
@@ -147,6 +149,7 @@ export default function AssertionsEditor({ value, onChange, hint }: AssertionsEd
                     <span className="pt-1">
                       <Checkbox
                         checked={config.enabled}
+                        disabled={readOnly}
                         onChange={(event) => update(type, instance, { enabled: event.target.checked })}
                         aria-label={'Enable ' + LABELS[type] + ' ' + String(instance + 1)}
                       />
@@ -158,7 +161,7 @@ export default function AssertionsEditor({ value, onChange, hint }: AssertionsEd
                         min={100}
                         max={599}
                         value={config.expected_status ?? 200}
-                        disabled={!config.enabled}
+                        disabled={readOnly || !config.enabled}
                         aria-label="Expected status code"
                         onChange={(event) => update(type, instance, {
                           expected_status: Number(event.target.value) || 200,
@@ -170,7 +173,7 @@ export default function AssertionsEditor({ value, onChange, hint }: AssertionsEd
                     {type === 'body_contains' ? (
                       <Input
                         value={config.value || ''}
-                        disabled={!config.enabled}
+                        disabled={readOnly || !config.enabled}
                         placeholder="Text expected in the body"
                         aria-label="Expected body text"
                         onChange={(event) => update(type, instance, { value: event.target.value })}
@@ -182,7 +185,7 @@ export default function AssertionsEditor({ value, onChange, hint }: AssertionsEd
                       <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row">
                         <Input
                           value={config.path || ''}
-                          disabled={!config.enabled}
+                          disabled={readOnly || !config.enabled}
                           placeholder="$.token"
                           aria-label="JSONPath"
                           onChange={(event) => update(type, instance, { path: event.target.value })}
@@ -190,7 +193,7 @@ export default function AssertionsEditor({ value, onChange, hint }: AssertionsEd
                         />
                         <Input
                           value={config.expected_value || ''}
-                          disabled={!config.enabled}
+                          disabled={readOnly || !config.enabled}
                           placeholder="Expected value"
                           aria-label="Expected field value"
                           onChange={(event) => update(type, instance, {
@@ -204,7 +207,7 @@ export default function AssertionsEditor({ value, onChange, hint }: AssertionsEd
                     {type === 'response_schema' ? (
                       <Textarea
                         value={config.schema || '{}'}
-                        disabled={!config.enabled}
+                        disabled={readOnly || !config.enabled}
                         rows={4}
                         spellCheck={false}
                         aria-label="JSON Schema"
@@ -218,14 +221,17 @@ export default function AssertionsEditor({ value, onChange, hint }: AssertionsEd
                       icon="trash"
                       label={'Remove ' + LABELS[type] + ' check'}
                       onClick={() => remove(type, instance)}
+                      disabled={readOnly}
                     />
                   </div>
                 </div>
               ))}
 
-              <Button small icon="plus" onClick={() => add(type)} className="self-start">
-                Add {LABELS[type].toLowerCase()}
-              </Button>
+              {!readOnly ? (
+                <Button small icon="plus" onClick={() => add(type)} className="self-start">
+                  Add {LABELS[type].toLowerCase()}
+                </Button>
+              ) : null}
             </div>
           </details>
         );

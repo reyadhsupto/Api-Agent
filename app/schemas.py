@@ -211,6 +211,7 @@ class TestCaseRevisionRequest(BaseModel):
     release_notes: str = ""
     endpoint_ids: list[str] = Field(default_factory=list)
     keep_unchanged_case_ids: list[str] = Field(default_factory=list)
+    new_general_case_collection_id: Optional[str] = None
     project_chat_thread_id: Optional[str] = None
     project_chat_brief: Optional[str] = None
     project_brief_scope_ids: list[str] = Field(default_factory=list)

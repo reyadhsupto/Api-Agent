@@ -2463,10 +2463,32 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
          str(item.get("case_collection_name") or GENERAL_CASE_COLLECTION_NAME))
         for item in baseline if item.get("case_kind") == "general"
     }
-    default_general_collection = (
-        next(iter(general_baseline_collections)) if len(general_baseline_collections) == 1
-        else (GENERAL_CASE_COLLECTION_ID, GENERAL_CASE_COLLECTION_NAME)
-    )
+    general_baseline_collection_ids = {collection_id for collection_id, _ in general_baseline_collections}
+    available_general_collections = database.list_general_case_collections(project_id) or []
+    general_collections_by_id = {
+        str(item.get("id")): item for item in available_general_collections
+    }
+    requested_general_collection_id = str(request.new_general_case_collection_id or "").strip()
+    if requested_general_collection_id and requested_general_collection_id not in general_collections_by_id:
+        raise HTTPException(status_code=404, detail="The destination General collection was not found in this project.")
+    if len(general_baseline_collection_ids) > 1 and not requested_general_collection_id:
+        raise HTTPException(status_code=422, detail="Choose a destination collection for new General cases.")
+    if requested_general_collection_id:
+        destination_general_collection = general_collections_by_id[requested_general_collection_id]
+        default_general_collection = (
+            str(destination_general_collection["id"]), str(destination_general_collection["name"]),
+        )
+    elif len(general_baseline_collection_ids) == 1:
+        collection_id = next(iter(general_baseline_collection_ids))
+        collection = general_collections_by_id.get(collection_id)
+        default_general_collection = (
+            collection_id,
+            str(collection.get("name") if collection else next(
+                name for item_id, name in general_baseline_collections if item_id == collection_id
+            )),
+        )
+    else:
+        default_general_collection = (GENERAL_CASE_COLLECTION_ID, GENERAL_CASE_COLLECTION_NAME)
     baseline_endpoints = {}
     for baseline_case in baseline:
         for step in baseline_case.get("steps", []) if isinstance(baseline_case.get("steps"), list) else []:
@@ -2552,8 +2574,8 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
                 "business_requirements": cumulative_requirements,
                 "release_notes": request.release_notes,
             })
-            if item.get("case_kind") == "general":
-                source_case = cases_by_id.get(str(source_case_id)) if source_case_id else None
+            if (source_case or {}).get("case_kind") == "general" or item.get("case_kind") == "general":
+                item["case_kind"] = "general"
                 item["case_collection_id"] = (
                     (source_case or {}).get("case_collection_id") or default_general_collection[0]
                 )
@@ -2628,6 +2650,8 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "provider_attempts": copy.deepcopy(trace.get("provider_attempts") or []),
             "status": "succeeded", "error": "", "generated_case_ids": [item["id"] for item in generated],
             "revision_id": revision_id, "revision_label": revision["label"],
+            "new_general_case_collection_id": default_general_collection[0],
+            "new_general_case_collection_name": default_general_collection[1],
             "source_activity_id": request.source_activity_id, "source_case_ids": baseline_ids,
             "kept_unchanged_case_ids": [item["id"] for item in kept_cases],
             "kept_unchanged_source_case_ids": keep_unchanged_ids,
@@ -2659,6 +2683,8 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "previous_requirements": previous_requirements,
             "previous_release_notes": previous_release_notes, "release_notes": request.release_notes,
             "project_chat_context": {"thread_id": brief_context.get("thread_id")},
+            "new_general_case_collection_id": default_general_collection[0],
+            "new_general_case_collection_name": default_general_collection[1],
             "endpoints": [{"id": e.get("id"), "name": e.get("name", ""), "method": e.get("method", "GET"), "url": e.get("url", "")} for e in endpoints],
             "endpoint_snapshot": endpoint_snapshot,
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
@@ -2711,6 +2737,13 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
         next(iter(source_general_collections)) if len(source_general_collections) == 1
         else (GENERAL_CASE_COLLECTION_ID, GENERAL_CASE_COLLECTION_NAME)
     )
+    carried_collection_id = str(source.get("new_general_case_collection_id") or "")
+    carried_collection = next((item for item in (database.list_general_case_collections(project_id) or [])
+                               if str(item.get("id")) == carried_collection_id), None)
+    if carried_collection:
+        default_general_collection = (
+            str(carried_collection["id"]), str(carried_collection["name"]),
+        )
     trace = {
         "coverage_summary": copy.deepcopy(source.get("coverage_summary"))
         if not source_cases_to_refine else None
@@ -2830,6 +2863,8 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             "previous_requirements": source.get("previous_requirements", ""),
             "previous_release_notes": source.get("previous_release_notes", ""),
             "release_notes": source.get("release_notes", ""),
+            "new_general_case_collection_id": default_general_collection[0],
+            "new_general_case_collection_name": default_general_collection[1],
             "endpoints": source.get("endpoints", []),
             "endpoint_snapshot": _project_endpoint_snapshot(project),
             "prompt": trace.get("prompt", ""), "llm_response": trace.get("llm_response", ""),
@@ -4471,6 +4506,38 @@ def get_test_case_generation_job(project_id: str, job_id: str) -> dict:
     return job
 
 
+def _test_case_revision_group_key(test_case: dict) -> str:
+    """Return the stable collection scope used when comparing revision recency."""
+    if test_case.get("case_kind") == "general":
+        return "general:" + str(test_case.get("case_collection_id") or GENERAL_CASE_COLLECTION_ID)
+    if test_case.get("test_collection_id"):
+        return "test:" + str(test_case["test_collection_id"])
+    return "project"
+
+
+def _is_historical_revision_case(project: dict, test_case: dict) -> bool:
+    """Return whether a case belongs to an older snapshot in its collection scope."""
+    revision_id = str(test_case.get("revision_id") or "")
+    if not revision_id:
+        return False
+    target_group = _test_case_revision_group_key(test_case)
+    case_by_id = {str(item.get("id")): item for item in project.get("test_cases", [])}
+    latest_revision_id = None
+    revisions = sorted(
+        project.get("test_case_revisions", []),
+        key=lambda item: int(item.get("ordinal") or 0),
+    )
+    for revision in revisions:
+        member_ids = [str(value) for value in revision.get("case_ids", [])]
+        if any(
+            member_id in case_by_id
+            and _test_case_revision_group_key(case_by_id[member_id]) == target_group
+            for member_id in member_ids
+        ):
+            latest_revision_id = str(revision.get("id") or "")
+    return latest_revision_id != revision_id
+
+
 @app.post("/api/v1/projects/{project_id}/test-cases/save")
 def save_test_cases(project_id: str, request: dict) -> dict:
     """
@@ -4496,6 +4563,8 @@ def save_test_cases(project_id: str, request: dict) -> dict:
         existing = database.find_test_case(str(tc["id"]), project_id)
         if existing and existing[1].get("superseded_by_activity_id"):
             raise HTTPException(status_code=409, detail="Superseded test cases cannot be reactivated or edited.")
+        if existing and _is_historical_revision_case(project, existing[1]):
+            raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
     if not database.save_test_cases(project_id, new_tcs):
         raise HTTPException(status_code=404, detail="Project not found")
     updated = database.get_project(project_id)
@@ -4660,8 +4729,14 @@ def delete_test_case(project_id: str, test_case_id: str) -> dict:
     Raises:
         HTTPException: If project not found.
     """
-    if database.get_project(project_id) is None:
+    project = database.get_project(project_id)
+    if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
+    test_case = next((item for item in project.get("test_cases", []) if str(item.get("id")) == test_case_id), None)
+    if test_case is None:
+        raise HTTPException(status_code=404, detail="Test case not found")
+    if _is_historical_revision_case(project, test_case):
+        raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
     database.delete_test_case(project_id, test_case_id)
     return {"message": "Test case deleted"}
 
@@ -4691,6 +4766,8 @@ def update_test_case(project_id: str, test_case_id: str, request: dict) -> dict:
     existing = database.find_test_case(test_case_id, project_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Test case not found")
+    if _is_historical_revision_case(project, existing[1]):
+        raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
     if existing[1].get("superseded_by_activity_id"):
         raise HTTPException(status_code=409, detail="Superseded test cases are read-only.")
     merged = copy.deepcopy(existing[1])

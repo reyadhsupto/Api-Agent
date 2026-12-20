@@ -235,6 +235,7 @@ export interface TestCaseRevision {
   label: string;
   notes?: string;
   case_ids?: string[];
+  ordinal?: number;
   created_at?: string;
   [key: string]: unknown;
 }
