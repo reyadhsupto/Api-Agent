@@ -72,6 +72,14 @@ export default function ChatPage() {
   const nearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
 
+  // A Hub draft can send the user through sign-in and back to this page.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('resumeHubDraft') !== '1') return;
+    setView('briefs');
+    window.history.replaceState({}, '', '/workspace/chat');
+  }, []);
+
   /** Switch transcripts immediately and show the loading skeleton for the target. */
   function selectThread(id: string | null): void {
     setThread(null);

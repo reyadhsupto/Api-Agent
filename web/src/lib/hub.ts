@@ -5,8 +5,11 @@
 // project_brief_versions. This module therefore exposes a single set of
 // functions, and the UI presents one surface rather than two lookalike ones.
 
-import { api, LLM_TIMEOUT_MS } from '@/lib/api';
+import { ApiError, api, LLM_TIMEOUT_MS } from '@/lib/api';
 import type { BriefScope, BriefVersion, HubDraftResponse, SectionDiff } from '@/types/api';
+
+/** Delay between status checks while a Knowledge Hub draft job is running. */
+const HUB_DRAFT_POLL_INTERVAL_MS = 30_000;
 
 /** Base path for one project. */
 function base(projectId: string): string {
@@ -132,34 +135,89 @@ export async function compareVersions(
   );
 }
 
-/**
- * Ask the model to prepare unsaved page updates from a saved chat thread.
- *
- * This is a long language-model call, so it uses the LLM timeout budget and is
- * cancellable through the caller's signal.
- *
- * @param projectId - Owning project.
- * @param threadId - Reviewed chat thread providing the discussion.
- * @param scopeIds - Pages the model should propose updates for.
- * @param signal - Optional abort signal for cancelling the call.
- * @returns One draft per requested page, with section diffs.
- */
-export async function draftFromThread(
+/** Read one persisted draft job without holding a request open during model work. */
+export async function getHubDraftJob(projectId: string, jobId: string): Promise<HubDraftJob> {
+  return api.get<HubDraftJob>(
+    base(projectId) + '/knowledge-draft-jobs/' + encodeURIComponent(jobId),
+    { redirectOnUnauthorized: false },
+  );
+}
+
+/** Submit one long-running draft and poll its short status endpoint. */
+export async function startHubDraftJob(
   projectId: string,
   threadId: string,
   scopeIds: string[],
+): Promise<HubDraftJob> {
+  return api.post<HubDraftJob>(
+    base(projectId)
+      + '/chat/threads/' + encodeURIComponent(threadId) + '/knowledge-draft-jobs',
+    { scope_ids: scopeIds },
+    { redirectOnUnauthorized: false },
+  );
+}
+
+/** Poll a persisted Hub draft until it completes or returns a terminal error. */
+export async function pollHubDraftJob(
+  projectId: string,
+  jobId: string,
   signal?: AbortSignal,
 ): Promise<HubDraftResponse> {
-  return api.post<HubDraftResponse>(
-    base(projectId)
-      + '/chat/threads/' + encodeURIComponent(threadId) + '/knowledge-draft',
-    { scope_ids: scopeIds },
-    {
-      timeoutMs: LLM_TIMEOUT_MS,
-      signal,
-      authContext: 'preparing the Knowledge Hub draft',
-    },
-  );
+  let connectionFailures = 0;
+  while (true) {
+    await new Promise<void>((resolve, reject) => {
+      let timer: number | undefined;
+      const onAbort = () => {
+        if (timer !== undefined) window.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(signal?.reason || new DOMException('Polling cancelled.', 'AbortError'));
+      };
+      const finish = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      timer = window.setTimeout(finish, HUB_DRAFT_POLL_INTERVAL_MS);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    let job: HubDraftJob;
+    try {
+      job = await getHubDraftJob(projectId, jobId);
+      connectionFailures = 0;
+    } catch (caught) {
+      if (caught instanceof ApiError && (caught.status === 0 || caught.status === 503)) {
+        connectionFailures += 1;
+        if (connectionFailures <= 6) continue;
+        throw new Error('Could not reconnect to the draft job. It may still be running; select Resume draft to check again.');
+      }
+      throw caught;
+    }
+    if (job.status === 'succeeded' && job.result) return job.result;
+    if (job.status === 'failed') throw new HubDraftJobFailed(job.error || 'Knowledge draft preparation failed.');
+  }
+}
+
+/** Identify a terminal failed job so the UI can clear its resumable job ID. */
+export class HubDraftJobFailed extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HubDraftJobFailed';
+  }
+}
+
+/** Public status and result returned by the persisted Hub drafting job API. */
+export interface HubDraftJob {
+  id: string;
+  project_id: string;
+  mode: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  result?: HubDraftResponse | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 /**

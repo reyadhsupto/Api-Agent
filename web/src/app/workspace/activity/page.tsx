@@ -134,13 +134,14 @@ export default function ActivityPage() {
    * be read from the payload error or the failed event type rather than assumed.
    *
    * @param row - Knowledge activity row.
-   * @returns failed, recorded, or completed.
+   * @returns failed, recorded, draft ready, or completed.
    */
   function knowledgeStatus(row: Record<string, unknown>): string {
     const summary = (row.summary || {}) as Record<string, unknown>;
     const eventType = String(row.event_type || '');
     if (summary.error || eventType.endsWith('_failed')) return 'failed';
-    if (eventType === 'extracted' || eventType === 'hub_draft_prepared') return 'recorded';
+    if (eventType === 'hub_draft_prepared') return 'draft ready';
+    if (eventType === 'extracted') return 'recorded';
     return 'completed';
   }
 
