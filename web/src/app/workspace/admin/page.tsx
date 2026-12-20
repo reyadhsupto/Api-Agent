@@ -187,8 +187,8 @@ export default function AdminPage() {
   return (
     <PageShell>
       <PageHeader
-        title="Admin & Project ACL"
-        description="Manage RBAC user accounts and project-level access control."
+        title="Administration"
+        description="Manage accounts, project permissions, and custom sidebar pages."
       />
       {loading ? (
         <PageLoadingSkeleton layout="dashboard" />
@@ -255,9 +255,9 @@ export default function AdminPage() {
           </Card>
 
           <Card className="p-4">
-            <h2 className="text-[13.5px] font-bold text-text">Project Access Control (ACL)</h2>
+            <h2 className="text-[13.5px] font-bold text-text">Project access</h2>
             <p className="mt-1 text-[11px] text-text-mute">
-              Super Admins always have full access. Assign regular users as Owner, Editor, or Viewer per project.
+              Super Admins have full access. Grant other users Owner, Editor, or Viewer access per project.
             </p>
             <div className="mt-3">
               <Field label="Project">
@@ -314,9 +314,9 @@ export default function AdminPage() {
           <Card className="p-4 lg:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[13.5px] font-bold text-text">Dynamic Sidebar Tools (DB-Backed HTML Pages)</h2>
+                <h2 className="text-[13.5px] font-bold text-text">Custom sidebar pages</h2>
                 <p className="mt-0.5 text-[11px] text-text-mute">
-                  Upload or paste standalone HTML pages stored in PostgreSQL, set their serial order, name, icon, and associate them with projects (only users with access to those projects can view them).
+                  Add an HTML page to the sidebar, choose its order and icon, and limit it to selected projects.
                 </p>
               </div>
               {editingPageId ? (

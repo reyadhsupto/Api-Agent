@@ -19,5 +19,5 @@ export const WORKSPACE_MODULES: WorkspaceModule[] = [
   { href: '/workspace/rtm', label: 'Traceability', icon: 'file', hint: 'Map requirements to cases', body: 'Link requirements to test cases and review coverage separately from run results.' },
   { href: '/workspace/chat', label: 'Project Chat', icon: 'chat', hint: 'Talk through the product', body: 'Discuss product behavior and curate reviewed project knowledge.' },
   { href: '/workspace/release-mail', label: 'Release Mail', icon: 'send', hint: 'Draft a QA release email', body: 'Generate, edit, save, and copy a Gmail-ready QA release email.' },
-  { href: '/workspace/activity', label: 'Activity', icon: 'pulse', hint: 'Generation and extraction logs', body: 'Review generation and knowledge activity, including prompts and model responses.' },
+  { href: '/workspace/activity', label: 'Activity Logs', icon: 'pulse', hint: 'Generation and knowledge history', body: 'Inspect generation and Knowledge Hub records, including prompts, responses, and outcomes.' },
 ];

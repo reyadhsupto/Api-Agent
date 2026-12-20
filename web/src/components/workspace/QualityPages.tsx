@@ -147,7 +147,7 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
       {isLoading || isLoadingProject || isLoadingTestCases || initialLoading ? (
         <PageLoadingSkeleton layout={mode === 'rtm' ? 'table' : 'list'} />
       ) : !project ? (
-        <EmptyState title="No project selected" body="Pick a project in the rail to manage this workspace." />
+        <EmptyState title="No project selected" body="Select a project in the sidebar to manage this workspace." />
       ) : mode === 'rtm' ? (
         <>
           <Card className="mb-4 p-4">

@@ -187,7 +187,7 @@ export default function ActivityDetail({
 
           {merged.finish_reason === 'length' && (
             <Notice tone="warn">
-              The model stopped at its token limit, so this response is truncated.
+              The provider stopped at its configured output-token limit, so this response is truncated.
             </Notice>
           )}
           {summary.error ? <Notice tone="bad" inline>{String(summary.error)}</Notice> : null}

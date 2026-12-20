@@ -311,8 +311,8 @@ export default function ChatPage() {
   if (!project && !isLoading && !isLoadingProject) {
     return (
       <PageShell>
-        <PageHeader title="Project Chat" description="Conversation with project context." />
-        <EmptyState title="No project selected" body="Pick a project in the rail to open its chats." />
+        <PageHeader title="Project Chat" description="Discuss product behavior and review project knowledge." />
+        <EmptyState title="No project selected" body="Select a project in the sidebar to open its chats." />
       </PageShell>
     );
   }
@@ -334,7 +334,7 @@ export default function ChatPage() {
                   : 'bg-panel text-text-dim hover:bg-hover',
               )}
             >
-              {option === 'conversation' ? 'Conversation' : 'Project briefs'}
+              {option === 'conversation' ? 'Conversation' : 'Knowledge Hub'}
             </button>
           ))}
         </div>
@@ -364,7 +364,7 @@ export default function ChatPage() {
         <div className="shrink-0 px-4 pt-4">
           <PageHeader
             title={currentThread?.title || selectedThread?.title || 'New conversation'}
-            description="Answers cite the endpoints, Hub pages, and reviewed facts they used."
+            description="Responses show which endpoints and approved knowledge informed them."
             actions={
               <>
                 <Badge tone="neutral">{String(visibleMessageCount) + ' messages'}</Badge>

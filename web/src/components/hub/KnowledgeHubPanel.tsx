@@ -11,7 +11,7 @@ import {
   Badge, Button, Checkbox, EmptyState, Field, Input, Modal, Notice, Select,
   Spinner, Tabs, Textarea, cx,
 } from '@/components/ui/primitives';
-import { formatTimestamp, relativeTime, shortId } from '@/lib/format';
+import { formatCount, formatTimestamp, relativeTime, shortId } from '@/lib/format';
 import {
   compareVersions, createBrief, HubDraftJobFailed, linkFeatureServices, listBriefs, listBriefVersions,
   pollHubDraftJob, startHubDraftJob,
@@ -107,7 +107,7 @@ export default function KnowledgeHubPanel({
     try {
       setPages(await listBriefs(projectId));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not load project briefs');
+      setError(caught instanceof Error ? caught.message : 'Could not load Knowledge Hub pages');
     } finally {
       setLoading(false);
     }
@@ -197,7 +197,7 @@ export default function KnowledgeHubPanel({
       setTab('current');
       setNotice('Saved version v' + String(Number(activePage.current_version_number || 0) + 1) + ' for ' + activePage.name + '.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not save the brief');
+      setError(caught instanceof Error ? caught.message : 'Could not save the Knowledge Hub page');
     } finally {
       setBusy(false);
     }
@@ -239,7 +239,7 @@ export default function KnowledgeHubPanel({
     try {
       await linkFeatureServices(projectId, activePage.id, linkIds);
       await load();
-      setNotice('Linked ' + String(linkIds.length) + ' microservice page(s) to ' + activePage.name + '.');
+      setNotice('Linked ' + formatCount(linkIds.length, 'microservice page') + ' to ' + activePage.name + '.');
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not save the page links');
     } finally {
@@ -378,7 +378,7 @@ export default function KnowledgeHubPanel({
       setDraftScopeIds([]);
       await load();
       if (activePage) await loadVersions(activePage.id);
-      setNotice('Saved ' + String(pagesToSave.length) + ' page version(s) from the conversation.');
+      setNotice('Saved ' + formatCount(pagesToSave.length, 'page version') + ' from the conversation.');
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not save the page updates');
     } finally {
@@ -388,7 +388,7 @@ export default function KnowledgeHubPanel({
 
   if (!projectId) {
     return (
-      <EmptyState title="No project selected" body="Pick a project in the rail to open its briefs." />
+      <EmptyState title="No project selected" body="Choose a project to open its Knowledge Hub." />
     );
   }
 
@@ -396,9 +396,9 @@ export default function KnowledgeHubPanel({
     <div className="flex min-h-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-0">
-          <h2 className="text-[14px] font-bold tracking-[-0.01em] text-text">Project briefs</h2>
+          <h2 className="text-[14px] font-bold tracking-[-0.01em] text-text">Knowledge Hub</h2>
           <p className="text-[11px] text-text-mute">
-            {String(pages.length) + ' page(s). These are the source of truth for generated tests.'}
+            {String(pages.length) + (pages.length === 1 ? ' versioned Knowledge Hub page.' : ' versioned Knowledge Hub pages.')}
           </p>
         </div>
         <span className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -410,7 +410,7 @@ export default function KnowledgeHubPanel({
           </Button>
           <Button
             small
-            icon="sparkles"
+            icon="chat"
             disabled={loading || pages.length === 0 || threads.length === 0}
             onClick={() => {
               setDraftScopeIds(overview ? [overview.id] : []);
@@ -431,8 +431,8 @@ export default function KnowledgeHubPanel({
 
       {!loading && pages.length === 0 ? (
         <EmptyState
-          title="No briefs yet"
-          body="Create a feature or microservice page, or draft one from a saved chat thread."
+          title="No knowledge pages yet"
+          body="Create a feature or microservice page, or prepare a draft from a chat thread."
           action={(
             <Button small tone="primary" icon="plus" onClick={() => setCreateOpen(true)}>
               Create first page
@@ -481,7 +481,7 @@ export default function KnowledgeHubPanel({
                   <td className="px-3 py-2 text-right">
                     <span className="inline-flex gap-1">
                       <Button small tone="ghost" onClick={() => openPage(item)}>Open</Button>
-                      <Button small tone="ghost" icon="sparkles" onClick={() => { setDraftScopeIds([item.id]); setDraftOpen(true); }}>Draft</Button>
+                      <Button small tone="ghost" icon="chat" onClick={() => { setDraftScopeIds([item.id]); setDraftOpen(true); }}>Draft</Button>
                     </span>
                   </td>
                 </tr>
@@ -493,7 +493,7 @@ export default function KnowledgeHubPanel({
 
       <Modal
         open={createOpen}
-        title="New brief page"
+        title="New Knowledge Hub page"
         description="Create a feature or microservice page in the Knowledge Hub."
         onClose={() => setCreateOpen(false)}
         footer={(
@@ -542,8 +542,8 @@ export default function KnowledgeHubPanel({
 
       <Modal
         open={draftOpen}
-        title="Draft brief update from chat"
-        description="The model proposes page content. Nothing is saved until you review it and choose Save versions."
+        title="Prepare knowledge update"
+        description="Choose a chat thread, review the proposed page changes, then save the pages you approve."
         wide
         onClose={() => {
           if (busy) return;
@@ -564,7 +564,7 @@ export default function KnowledgeHubPanel({
             </Button>
             <Button
               small
-              icon="sparkles"
+              icon="edit"
               loading={busy && !draftResult}
               onClick={() => void prepareDraft()}
               disabled={busy || !draftThreadId || draftScopeIds.length === 0}
@@ -650,14 +650,14 @@ export default function KnowledgeHubPanel({
               ))}
             </div>
             <p className="mt-1 text-[10px] text-text-mute">
-              {String(draftScopeIds.length) + ' page(s) selected'}
+              {formatCount(draftScopeIds.length, 'page') + ' selected'}
             </p>
           </div>
 
           {draftResult ? (
             <div className="flex flex-col gap-2">
               {(draftResult.pages || []).length === 0 ? (
-                <Notice tone="warn">The model returned no page drafts.</Notice>
+                <Notice tone="warn">No page drafts were returned.</Notice>
               ) : null}
               {(draftResult.pages || []).map((page) => (
                 <section key={page.scope_id} className="rounded-md border border-line bg-panel-alt">
@@ -675,18 +675,18 @@ export default function KnowledgeHubPanel({
                     </span>
                     <Badge tone="neutral" dot={false}>{String(page.scope_type || '')}</Badge>
                     <span className="ml-auto text-[9.5px] text-text-mute">
-                      {String((page.section_diffs || []).length) + ' section(s) changed'}
+                      {formatCount((page.section_diffs || []).length, 'section') + ' changed'}
                     </span>
                   </div>
                   <div className="p-2">
                     {page.prior_content_retained ? (
                       <Notice tone="warn">
-                        The model draft looked incomplete, so the full saved page was kept and its response was added under “Latest discussion update.” Review for duplicates or superseded details before saving.
+                        The proposed update looked incomplete. The saved page was kept, and new discussion points were added under “Latest discussion update.” Check for duplicates or outdated details before saving.
                       </Notice>
                     ) : null}
                     {page.prior_content_truncated_in_prompt ? (
                       <Notice tone="warn">
-                        This saved page exceeded the model context limit. The full saved content is retained in this draft; review whether the latest discussion changes any omitted details.
+                        The saved page is longer than the drafting context can hold. All saved content is retained; review whether the discussion changes any details.
                       </Notice>
                     ) : null}
                     <DiffView sections={page.section_diffs || []} />
@@ -745,9 +745,9 @@ export default function KnowledgeHubPanel({
 
       <Modal
         open={Boolean(activePage)}
-        title={activePage ? activePage.name : 'Brief'}
+        title={activePage ? activePage.name : 'Knowledge page'}
         description={activePage
-          ? (SCOPE_LABEL[String(activePage.scope_type)] || 'Brief') + ' page'
+          ? (SCOPE_LABEL[String(activePage.scope_type)] || 'Knowledge') + ' page'
           : undefined}
         wide
         onClose={() => {
@@ -781,7 +781,7 @@ export default function KnowledgeHubPanel({
                 {'v' + String(activePage.current_version_number || 1)}
               </Badge>
               <Badge tone="neutral" dot={false}>
-                {String(activePage.version_count || versions.length) + ' version(s)'}
+                {formatCount(Number(activePage.version_count || versions.length), 'version')}
               </Badge>
               {activePage.updated_at ? (
                 <span className="text-[9.5px] text-text-mute">
@@ -831,7 +831,7 @@ export default function KnowledgeHubPanel({
                       <Button small icon="clock" onClick={() => setTab('history')}>History</Button>
                       <Button
                         small
-                        icon="sparkles"
+                        icon="chat"
                         disabled={threads.length === 0}
                         onClick={() => {
                           setDraftScopeIds([activePage.id]);
@@ -848,7 +848,7 @@ export default function KnowledgeHubPanel({
                     ) : (
                       <div className="p-3">
                         <Notice tone="warn">
-                          This page is empty. Add reviewed facts before generated tests rely on it.
+                          No knowledge is saved on this page yet. Add reviewed content before including it in generation.
                         </Notice>
                       </div>
                     )

@@ -31,11 +31,11 @@ export default function WorkspacePage() {
     <PageShell>
       <PageHeader
         title="Workspace"
-        description="Compose API requests, generate test coverage, and review what the model produced."
+        description="Requests, test cases, plans, and release history for the selected project."
       />
 
       {!project && !loading ? (
-        <EmptyState title="No project selected" body="Pick a project in the rail, or create one to begin." />
+        <EmptyState title="No project selected" body="Select a project in the sidebar, or create one to begin." />
       ) : (
         <>
           <div className="mb-4 grid grid-cols-3 gap-2 sm:max-w-md">

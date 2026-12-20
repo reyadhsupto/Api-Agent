@@ -51,9 +51,7 @@ function LoginForm() {
   return (
     <main className="grid min-h-dvh bg-canvas lg:grid-cols-[minmax(0,1.08fr)_minmax(460px,0.92fr)]">
       <section className="relative hidden min-h-dvh overflow-hidden bg-[#111821] px-12 py-10 text-white lg:flex lg:flex-col lg:justify-between xl:px-20">
-        <div className="pointer-events-none absolute inset-0 opacity-70" aria-hidden="true">
-          <div className="absolute -left-40 -top-48 h-[34rem] w-[34rem] rounded-full bg-[#ff6c37]/20 blur-[110px]" />
-          <div className="absolute -bottom-52 right-[-5rem] h-[32rem] w-[32rem] rounded-full bg-[#527dff]/20 blur-[120px]" />
+        <div className="pointer-events-none absolute inset-0 opacity-45" aria-hidden="true">
           <svg className="absolute inset-0 h-full w-full" viewBox="0 0 900 1000" fill="none" preserveAspectRatio="xMidYMid slice">
             <defs>
               <pattern id="login-grid" width="42" height="42" patternUnits="userSpaceOnUse">
@@ -85,19 +83,19 @@ function LoginForm() {
         <div className="relative z-10 mx-auto w-full max-w-2xl py-14">
           <div className="mb-7 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[.06] px-3 py-1.5 text-xs font-medium text-white/75 backdrop-blur">
             <span className="h-1.5 w-1.5 rounded-full bg-[#ff8a5b] shadow-[0_0_12px_#ff8a5b]" />
-            Build confidence into every release
+            API testing workspace
           </div>
           <h1 className="max-w-xl text-5xl font-semibold leading-[1.08] tracking-[-.045em] xl:text-6xl">
-            Make every API change <span className="text-[#ff956e]">testable.</span>
+            Test APIs from first request to release.
           </h1>
           <p className="mt-6 max-w-lg text-base leading-7 text-white/65">
-            Explore contracts, create independent test scenarios, run multi-step flows, and keep product knowledge close to your quality workflow.
+            Import contracts, edit and send requests, build test cases, and review run history in one project workspace.
           </p>
 
-          <div className="relative mt-12 max-w-xl rounded-3xl border border-white/15 bg-[#18212c]/80 p-5 shadow-2xl shadow-black/20 backdrop-blur-md">
+          <div className="relative mt-12 max-w-xl rounded-xl border border-white/12 bg-[#18212c] p-4 shadow-xl shadow-black/15">
             <div className="mb-5 flex items-center justify-between">
               <div className="flex gap-1.5"><i className="h-2 w-2 rounded-full bg-[#ff6c37]" /><i className="h-2 w-2 rounded-full bg-white/25" /><i className="h-2 w-2 rounded-full bg-white/25" /></div>
-              <span className="font-mono text-[10px] tracking-wide text-white/45">RELEASE CHECK · API</span>
+              <span className="font-mono text-[10px] tracking-wide text-white/45">REQUEST CHECK · SAMPLE</span>
             </div>
             <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-white/[.04] p-3.5">
               <span className="rounded-md bg-emerald-400/10 px-2 py-1 font-mono text-[10px] font-bold text-emerald-300">GET</span>
@@ -109,13 +107,10 @@ function LoginForm() {
               <span className="min-w-0 flex-1 truncate font-mono text-xs text-white/75">/v1/orders · boundary scenario</span>
               <span className="flex items-center gap-1.5 text-[10px] font-semibold text-emerald-300"><i className="h-1.5 w-1.5 rounded-full bg-emerald-300" />PASS</span>
             </div>
-            <div className="absolute -right-5 -top-7 flex h-[4.25rem] w-[4.25rem] rotate-6 items-center justify-center rounded-2xl border border-white/15 bg-[#222f42] text-[#ff956e] shadow-xl shadow-black/25">
-              <Icon name="sparkles" size={27} />
-            </div>
           </div>
         </div>
 
-        <p className="relative z-10 text-xs text-white/40">API quality, product context, and execution history in one workspace.</p>
+        <p className="relative z-10 text-xs text-white/40">Requests · test cases · run history</p>
       </section>
 
       <section className="flex min-h-dvh items-center justify-center px-5 py-10 sm:px-10 lg:px-12 xl:px-20">

@@ -17,6 +17,7 @@ import {
 import { useProject } from '@/context/ProjectContext';
 import { useAsync } from '@/lib/hooks';
 import { api } from '@/lib/api';
+import { formatCount } from '@/lib/format';
 import { answerClarifications, executeCase, exportCasesCsv, generateCases, recordManualOutcome, saveCases } from '@/lib/testcases';
 import { showToast } from '@/components/ui/toast';
 import type {
@@ -84,7 +85,7 @@ export default function TestCasesPage() {
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [manualBuilderOpen, setManualBuilderOpen] = useState(false);
   const [suiteManagerOpen, setSuiteManagerOpen] = useState(false);
-  const [clearArmed, setClearArmed] = useState(false);
+  const [deleteAllArmed, setDeleteAllArmed] = useState(false);
   const [testCollections, setTestCollections] = useState<Array<{ id: string; name: string }>>([]);
   const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> } | null>(null);
   const [pendingManualCase, setPendingManualCase] = useState<TestCase | null>(null);
@@ -152,7 +153,7 @@ export default function TestCasesPage() {
         const plan = plans.find((item) => item.id === planId);
         const ids = Array.isArray(plan?.case_ids) ? plan.case_ids.filter((id): id is string => typeof id === 'string') : [];
         setSelected(ids);
-        setFlash(`Test plan loaded with ${ids.length} planned case(s).`);
+        setFlash('Test plan loaded with ' + formatCount(ids.length, 'case') + '.');
       })
       .catch((error) => showToast(error instanceof Error ? error.message : 'Could not load test plan', 'error'));
   }, [projectId]);
@@ -210,7 +211,7 @@ export default function TestCasesPage() {
     setActivityId(response.activity?.id || null);
     setAnswers({});
     setRevisionFilter('all');
-    setFlash('Created a release revision with ' + String(created.length) + ' case(s).');
+    setFlash('Created a release revision with ' + formatCount(created.length, 'case') + '.');
   }, [refreshProject]);
 
 
@@ -220,10 +221,10 @@ export default function TestCasesPage() {
   /**
    * Delete every case in the project after a two-step confirmation.
    */
-  const clearAll = async (): Promise<void> => {
+  const deleteAll = async (): Promise<void> => {
     if (!projectId || cases.length === 0) return;
-    if (!clearArmed) {
-      setClearArmed(true);
+    if (!deleteAllArmed) {
+      setDeleteAllArmed(true);
       return;
     }
     setBusy(true);
@@ -236,11 +237,11 @@ export default function TestCasesPage() {
       setStatuses({});
       setQuestions([]);
       setSummary(null);
-      setClearArmed(false);
+      setDeleteAllArmed(false);
       await refreshProject();
-      setFlash('Cleared every case in the project.');
+      setFlash('Deleted all test cases in the project.');
     } catch (caught) {
-      setFlash(caught instanceof Error ? caught.message : 'Could not clear the cases');
+      setFlash(caught instanceof Error ? caught.message : 'Could not delete the test cases.');
     } finally {
       setBusy(false);
     }
@@ -373,8 +374,8 @@ export default function TestCasesPage() {
       const count = mergeResponse(response);
       setPhase(count ? 'done' : 'error');
       setNote(count
-        ? 'Generated ' + String(count) + ' case(s).'
-        : 'The model returned no test cases.');
+        ? 'Generated ' + formatCount(count, 'case') + '.'
+        : 'No test cases were returned.');
       await refreshProject();
     } catch (caught) {
       setPhase('error');
@@ -395,7 +396,7 @@ export default function TestCasesPage() {
       const response = await answerClarifications(projectId, activityId, answers);
       const count = mergeResponse(response);
       setPhase(count ? 'done' : 'error');
-      setNote('Refined suite contains ' + String(count) + ' case(s).');
+      setNote('Refined suite contains ' + formatCount(count, 'case') + '.');
       await refreshProject();
     } catch (caught) {
       setPhase('error');
@@ -500,7 +501,7 @@ export default function TestCasesPage() {
       const ids = visibleCases.filter((item) => selected.includes(item.id)).map((item) => item.id);
       const { blob, filename } = await exportCasesCsv(projectId, ids);
       downloadBlob(blob, filename);
-      showToast('Exported ' + String(ids.length || visibleCases.length) + ' case(s).', 'success');
+      showToast('Exported ' + formatCount(ids.length || visibleCases.length, 'case') + '.', 'success');
     } catch (caught) {
       showToast(caught instanceof Error ? caught.message : 'Export failed', 'error');
     } finally {
@@ -525,7 +526,7 @@ export default function TestCasesPage() {
       setGenerated((prev) => prev.filter((item) => (
         !targets.some((saved) => saved.id === item.id)
       )));
-      setFlash('Saved ' + String(result.count ?? targets.length) + ' case(s) to the project.');
+      setFlash('Saved ' + formatCount(Number(result.count ?? targets.length), 'case') + ' to the project.');
       await refreshProject();
     } catch (caught) {
       setFlash(caught instanceof Error ? caught.message : 'Could not save the cases');
@@ -552,7 +553,7 @@ export default function TestCasesPage() {
     <PageShell>
       <PageHeader
         title="Test Cases"
-        description="Generate suites from saved requests, then review and execute them."
+        description="Generate cases from saved requests or requirements, then review and run them."
         actions={
           isLoading || isLoadingProject || isLoadingTestCases ? (
             <span className="flex gap-1.5" role="status" aria-label="Loading test case summary">
@@ -578,14 +579,26 @@ export default function TestCasesPage() {
 
       {flash ? (
         <div className="mb-3">
-          <Notice tone="info">{flash}</Notice>
+          <Notice tone="info">
+            <div className="flex items-start gap-2">
+              <span className="min-w-0 flex-1">{flash}</span>
+              <button
+                type="button"
+                aria-label="Dismiss message"
+                onClick={() => setFlash(null)}
+                className="-mr-1 -mt-1 rounded p-1 text-text-mute hover:bg-hover hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <Icon name="close" size={13} />
+              </button>
+            </div>
+          </Notice>
         </div>
       ) : null}
 
       {!project && !isLoading && !isLoadingProject ? (
         <EmptyState
           title="No project selected"
-          body="Pick a project in the rail, then save a request in API Workspace."
+          body="Select a project in the sidebar, then save a request in API Workspace."
         />
       ) : !project ? (
         <PageLoadingSkeleton layout="list" />
@@ -676,8 +689,8 @@ export default function TestCasesPage() {
               {mode === 'Flow'
                 ? 'Drag selected requests into the order they should run. Order is saved to this project.'
                 : mode === 'General'
-                  ? 'Requirements-only scenarios, recorded manually after a tester runs them.'
-                  : 'Choose one or more saved requests to generate focused tests for.'}
+                  ? 'Create scenarios from requirements, then record each outcome manually.'
+                  : 'Select the saved requests you want the cases to cover.'}
             </p>
 
             <div className="aa-scroll mt-2 max-h-[8rem] overflow-y-auto rounded-md border border-line bg-panel-alt p-1.5">
@@ -815,7 +828,7 @@ export default function TestCasesPage() {
                   >
                     <Checkbox
                       checked={briefIds.includes(scope.id)}
-                      aria-label={'Include ' + (scope.name || scope.id) + ' brief'}
+                      aria-label={'Include Knowledge Hub page ' + (scope.name || scope.id)}
                       onChange={() => setBriefIds(toggle(briefIds, scope.id))}
                     />
                     <span className="truncate">{scope.name || scope.id}</span>
@@ -863,7 +876,7 @@ export default function TestCasesPage() {
               </Select>
               <Button
                 tone="primary"
-                icon="sparkles"
+                icon="flask"
                 loading={phase === 'running'}
                 disabled={phase === 'running' || cooldown || (mode !== 'General' && selectedEndpoints.length === 0)}
                 onClick={() => void generate()}
@@ -893,7 +906,7 @@ export default function TestCasesPage() {
                     Requirement coverage
                   </span>
                   <Badge tone="neutral">
-                    {String((summary.requirements || []).length)} requirement(s)
+                    {formatCount((summary.requirements || []).length, 'requirement')}
                   </Badge>
                 </summary>
                 <div className="mt-2.5 flex flex-col gap-1.5">
@@ -942,7 +955,7 @@ export default function TestCasesPage() {
                     <Icon name="chevronDown" size={13} />
                     Clarifications
                   </span>
-                  <Badge tone="warn">{questions.length} question(s)</Badge>
+                  <Badge tone="warn">{formatCount(questions.length, 'question')}</Badge>
                 </summary>
                 <p className="mt-1.5 text-[10.5px] text-text-mute">
                   Answer what you know, then refine the suite with the same providers.
@@ -1020,7 +1033,7 @@ export default function TestCasesPage() {
               </Button>
               <Button
                 small
-                icon="sparkles"
+                icon="refresh"
                 disabled={busy || unsavedCount > 0}
                 onClick={() => setRevisionOpen(true)}
               >
@@ -1031,14 +1044,15 @@ export default function TestCasesPage() {
                 tone="danger"
                 icon="trash"
                 disabled={busy || cases.length === 0}
-                onClick={() => void clearAll()}
+                title="Delete every test case in this project. Click again to confirm."
+                onClick={() => void deleteAll()}
               >
-                {clearArmed ? 'Confirm clear' : 'Clear all'}
+                {deleteAllArmed ? 'Confirm Delete All' : 'Delete All'}
               </Button>
               <span className="ml-auto text-[10.5px] font-semibold text-text-mute">
                 {progress
                   ? String(progress.done) + ' / ' + String(progress.total)
-                  : String(visibleCases.length) + ' case(s)'}
+                  : formatCount(visibleCases.length, 'case')}
               </span>
             </div>
 

@@ -22,7 +22,7 @@ import {
   evaluateClientAssertions, resolveProjectVariables, sendBrowserRequest,
 } from '@/lib/http-client';
 import { interpolateValue } from '@/lib/http-client';
-import { formatBytes, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
+import { formatBytes, formatCount, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
 import type {
   ApiRequest, Assertions, Collection, CollectionAuth, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
   ParsedCurl, Project, ProjectEnvironment, RequestAuth, SavedRequest, ValueRow, VariableType,
@@ -1507,7 +1507,7 @@ export default function ApiWorkspacePage() {
       setDependencyOpen(false);
       setFlash({
         tone: 'ok',
-        text: 'Generated ' + String(result.test_cases?.length || 0) + ' dependency-based flow(s).',
+        text: 'Generated ' + formatCount(result.test_cases?.length || 0, 'dependency flow') + '.',
       });
       router.push('/workspace/test-cases');
     } catch (reason) {
@@ -1586,7 +1586,7 @@ export default function ApiWorkspacePage() {
     <PageShell>
       <PageHeader
         title="API Workspace"
-        description="Compose a request, send it, and keep it in a collection for generation."
+        description="Build and send requests, inspect responses, and save requests to collections."
         actions={
           <>
             <Badge tone="neutral">{String(totalSaved)} saved</Badge>
@@ -1599,7 +1599,7 @@ export default function ApiWorkspacePage() {
             <Button
               small
               tone="primary"
-              icon="sparkles"
+              icon="flask"
               disabled={eligibleCount === 0}
               title="Open Test Cases with the enabled requests preselected."
               onClick={goToGeneration}
@@ -1646,7 +1646,7 @@ export default function ApiWorkspacePage() {
             <Button disabled={dependencyBusy} onClick={() => setDependencyOpen(false)}>Close</Button>
             <Button
               tone="primary"
-              icon="sparkles"
+              icon="layers"
               loading={dependencyBusy && Boolean(dependencyResult)}
               disabled={dependencyBusy || !dependencyResult || dependencySelected.size === 0}
               onClick={() => void generateDependencyFlows()}
@@ -1768,7 +1768,7 @@ export default function ApiWorkspacePage() {
       </Modal>
 
       {!project && !isLoading && !isLoadingProject ? (
-        <EmptyState title="No project selected" body="Pick a project in the rail, or create one there." />
+        <EmptyState title="No project selected" body="Select a project in the sidebar, or create one there." />
       ) : !project ? (
         <PageLoadingSkeleton layout="workspace" />
       ) : (
@@ -2952,7 +2952,7 @@ export default function ApiWorkspacePage() {
       <LoadingModal
         open={Boolean(longTaskLabel) && progressVisible}
         title={longTaskLabel || 'Working'}
-        description="This operation may take a moment. You can continue using this page while it finishes."
+        description="This can take a moment. You can close this window and check the task status on this page."
         onClose={() => setProgressVisible(false)}
       />
       {longTaskLabel && !progressVisible ? (

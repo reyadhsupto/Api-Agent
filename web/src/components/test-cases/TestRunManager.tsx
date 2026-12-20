@@ -5,6 +5,7 @@ import React, { useState } from 'react';
 import Icon from '@/components/ui/Icon';
 import { Badge, Button, Card, Checkbox, Input, Notice, Select } from '@/components/ui/primitives';
 import { createRun, deleteRun, updateRun } from '@/lib/runs';
+import { formatCount } from '@/lib/format';
 import { showToast } from '@/components/ui/toast';
 import type { TestRun } from '@/types/api';
 
@@ -40,12 +41,12 @@ export default function TestRunManager({
   const chosen = runs.find((item) => item.id === loadedRunId) || null;
 
   /**
-   * Create a run, or replace the loaded run's name and membership.
+   * Create a test suite, or replace the loaded suite's name and membership.
    */
   async function save(): Promise<void> {
     const title = (name.trim() || chosen?.name || '').trim();
     if (!title) {
-      setError('Give the run a name first.');
+      setError('Enter a suite name first.');
       return;
     }
     setBusy(true);
@@ -60,14 +61,14 @@ export default function TestRunManager({
       onLoad(saved.id);
       await onChanged();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not save the run');
+      setError(caught instanceof Error ? caught.message : 'Could not save the test suite');
     } finally {
       setBusy(false);
     }
   }
 
   /**
-   * Delete the loaded run. Case records are left untouched.
+   * Delete the loaded suite. Case records are left untouched.
    */
   async function remove(): Promise<void> {
     if (!chosen) return;
@@ -79,7 +80,7 @@ export default function TestRunManager({
       setConfirmDelete(false);
       await onChanged();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not delete the run');
+      setError(caught instanceof Error ? caught.message : 'Could not delete the test suite');
     } finally {
       setBusy(false);
     }
@@ -89,10 +90,10 @@ export default function TestRunManager({
     <Card className="p-2.5">
       <div className="flex flex-wrap items-center gap-1.5">
         <Icon name="layers" size={13} className="text-accent" />
-        <h3 className="text-[12px] font-bold text-text">Suites and reusable runs</h3>
+        <h3 className="text-[12px] font-bold text-text">Test suites</h3>
         <Badge tone="neutral" dot={false}>{String(runs.length)}</Badge>
         <span className="ml-auto text-[9.5px] text-text-mute">
-          {String(selectedIds.length) + ' case(s) selected'}
+          {formatCount(selectedIds.length, 'case') + ' selected'}
         </span>
       </div>
 
@@ -101,25 +102,25 @@ export default function TestRunManager({
       <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-[1.4fr_1.4fr_auto]">
         <Select
           value={loadedRunId || ''}
-          aria-label="Load a saved run"
+          aria-label="Load a test suite"
           className="h-8"
           onChange={(event) => {
             onLoad(event.target.value || null);
             setConfirmDelete(false);
           }}
         >
-          <option value="">No saved run loaded</option>
+          <option value="">No suite selected</option>
           {runs.map((run) => (
             <option key={run.id} value={run.id}>
-              {run.name + ' (' + String((run.case_ids || []).length) + ')'}
+              {run.name + ' · ' + formatCount((run.case_ids || []).length, 'case')}
             </option>
           ))}
         </Select>
 
         <Input
           value={name}
-          aria-label="Run name"
-          placeholder={chosen ? 'New name for the loaded run' : 'Name this run'}
+          aria-label="Test suite name"
+          placeholder={chosen ? 'Rename this suite' : 'Name this suite'}
           className="h-8"
           onChange={(event) => setName(event.target.value)}
         />
@@ -132,30 +133,30 @@ export default function TestRunManager({
           disabled={busy || selectedIds.length === 0 || (!name.trim() && !chosen)}
           onClick={() => void save()}
         >
-          {chosen ? 'Update run' : 'Save run'}
+          {chosen ? 'Update suite' : 'Save suite'}
         </Button>
       </div>
 
       {chosen ? (
         <div className="mt-2 flex flex-wrap items-center gap-2 rounded border border-line-soft bg-panel-alt px-2 py-1.5">
           <span className="text-[10.5px] text-text-dim">
-            {'Loaded: ' + chosen.name + ' - ' + String((chosen.case_ids || []).length) + ' case(s)'}
+            {'Loaded: ' + chosen.name + ' · ' + formatCount((chosen.case_ids || []).length, 'case')}
           </span>
           <label className="ml-auto flex cursor-pointer items-center gap-1 text-[10px] text-text-mute">
             <Checkbox
               checked={confirmDelete}
-              aria-label="Confirm run delete"
+              aria-label="Confirm suite deletion"
               onChange={() => setConfirmDelete(!confirmDelete)}
             />
-            Confirm delete
+            Confirm deletion
           </label>
           <Button small tone="danger" disabled={busy || !confirmDelete} onClick={() => void remove()}>
-            Delete run
+            Delete suite
           </Button>
         </div>
       ) : (
         <p className="mt-1.5 text-[10px] text-text-mute">
-          Load a run to see its cases selected.
+          Load a suite to select its cases.
         </p>
       )}
     </Card>

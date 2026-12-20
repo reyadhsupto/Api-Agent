@@ -18,26 +18,37 @@ export interface RevisionInput {
 }
 
 /**
- * Fetch generation history, which is the only source of revision baselines.
- *
- * The route pages, so this asks for a generous page rather than every record;
- * a revision baseline is chosen from one action and older actions rarely matter.
+ * Fetch all generation history because older generated collections can still
+ * be valid revision sources.
  *
  * @param projectId - Owning project.
  * @param limit - Records to request.
  * @returns Activities and their true total.
  */
 export async function listActivities(
-  projectId: string, limit = 200,
+  projectId: string, pageSize = 500,
 ): Promise<{ activities: GenerationActivity[]; total: number }> {
-  const payload = await api.get<{ activities?: GenerationActivity[]; total?: number }>(
-    '/api/v1/projects/' + encodeURIComponent(projectId)
-      + '/generation-activity?limit=' + String(limit) + '&offset=0',
+  const path = '/api/v1/projects/' + encodeURIComponent(projectId) + '/generation-activity';
+  const first = await api.get<{ activities?: GenerationActivity[]; total?: number }>(
+    path + '?limit=' + String(pageSize) + '&offset=0',
   );
-  return {
-    activities: Array.isArray(payload?.activities) ? payload.activities : [],
-    total: Number(payload?.total ?? 0),
-  };
+  const total = Number(first?.total ?? first?.activities?.length ?? 0);
+  const activities = Array.isArray(first?.activities) ? [...first.activities] : [];
+  const pages = await Promise.all(
+    Array.from(
+      { length: Math.ceil(Math.max(0, total - activities.length) / pageSize) },
+      (_, index) => {
+        const offset = activities.length + index * pageSize;
+        return api.get<{ activities?: GenerationActivity[] }>(
+          path + '?limit=' + String(pageSize) + '&offset=' + String(offset),
+        );
+      },
+    ),
+  );
+  pages.forEach((page) => {
+    if (Array.isArray(page?.activities)) activities.push(...page.activities);
+  });
+  return { activities, total };
 }
 
 /**
