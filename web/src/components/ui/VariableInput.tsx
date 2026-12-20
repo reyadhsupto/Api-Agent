@@ -317,6 +317,7 @@ interface VariableInputProps {
   heightClass?: string;
   className?: string;
   onSubmit?: () => void;
+  onPaste?: (event: React.ClipboardEvent<HTMLInputElement>) => void;
 }
 
 /**
@@ -335,6 +336,7 @@ export default function VariableInput({
   heightClass = 'h-9',
   className,
   onSubmit,
+  onPaste,
 }: VariableInputProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const {
@@ -401,6 +403,7 @@ export default function VariableInput({
           placeholder={placeholder}
           spellCheck={false}
           onScroll={syncScroll}
+          onPaste={onPaste}
           onMouseMove={(e) => handlePointerMove(e.clientX, e.clientY)}
           onMouseLeave={scheduleClose}
           onKeyDown={(event) => {

@@ -83,6 +83,15 @@ interface ContractFlowCandidate {
   dependencies: ContractDependency[];
 }
 
+/** Saved request deletion context used by the shared confirmation dialog. */
+interface DeleteTarget {
+  kind: 'collection' | 'folder' | 'endpoint';
+  id: string;
+  collectionId: string;
+  name: string;
+  requestIds: string[];
+}
+
 /** Dependency graph response returned for one imported contract. */
 interface ContractDiscovery {
   dependencies: ContractDependency[];
@@ -658,7 +667,7 @@ export default function ApiWorkspacePage() {
   const [progressVisible, setProgressVisible] = useState(false);
   const [flash, setFlash] = useState<{ tone: 'ok' | 'bad' | 'info'; text: string } | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
-  const [confirmCollection, setConfirmCollection] = useState<{ id: string; name: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [confirmProject, setConfirmProject] = useState(false);
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -743,6 +752,34 @@ export default function ApiWorkspacePage() {
     }));
   };
 
+  /** Apply the fields returned by the backend cURL parser to one editor tab. */
+  const applyParsedCurl = (tabId: string, parsed: ParsedCurl) => {
+    setDrafts((prev) => prev.map((item) => {
+      if (item.tabId !== tabId) return item;
+      const next: Draft = {
+        ...item,
+        method: (parsed.method || 'GET').toUpperCase() as HttpMethod,
+        url: parsed.url || item.url,
+        headers: toRows(parsed.headers),
+        query: toRows(parsed.query_params),
+        body: bodyText(parsed.body),
+        includeBody: parsed.body != null,
+        bodyType: 'json',
+        response: undefined,
+      };
+      return { ...next, dirty: signatureOf(next) !== item.baseline };
+    }));
+    setFlash({ tone: 'ok', text: 'cURL parsed into the editor.' });
+  };
+
+  /** Send the original clipboard text so single-line inputs cannot flatten cURL continuations. */
+  const parseCurlCommand = (tabId: string, text: string) => {
+    api.post<ParsedCurl>('/api/v1/curl/parse', { curl: text }).then(
+      (parsed) => applyParsedCurl(tabId, parsed),
+      (reason: unknown) => fail(reason),
+    );
+  };
+
   // Parse a pasted cURL command after a quiet period. The backend owns parsing.
   useEffect(() => {
     const text = active?.url ?? '';
@@ -750,26 +787,7 @@ export default function ApiWorkspacePage() {
     if (!tabId || !/^\s*curl(\.exe)?\s/i.test(text)) return undefined;
 
     const handle = window.setTimeout(() => {
-      api.post<ParsedCurl>('/api/v1/curl/parse', { curl: text }).then(
-        (parsed) => {
-          setDrafts((prev) => prev.map((item) => {
-            if (item.tabId !== tabId) return item;
-            const next: Draft = {
-              ...item,
-              method: (parsed.method || 'GET').toUpperCase() as HttpMethod,
-              url: parsed.url || item.url,
-              headers: toRows(parsed.headers),
-              query: toRows(parsed.query_params),
-              body: bodyText(parsed.body),
-              includeBody: parsed.body != null,
-              bodyType: 'json',
-            };
-            return { ...next, baseline: signatureOf(next), dirty: false };
-          }));
-          setFlash({ tone: 'ok', text: 'cURL parsed into the editor.' });
-        },
-        (reason: unknown) => fail(reason),
-      );
+      parseCurlCommand(tabId, text);
     }, 3000);
 
     return () => window.clearTimeout(handle);
@@ -1002,20 +1020,6 @@ export default function ApiWorkspacePage() {
     }
   };
 
-  const deleteFolder = async (collectionId: string, folderId: string) => {
-    if (!project) return;
-    setBusy(true);
-    try {
-      await api.delete(`/api/v1/projects/${project.id}/collections/${collectionId}/folders/${folderId}`);
-      await refreshProject();
-      showToast('Folder deleted; endpoints moved to collection root.', 'success');
-    } catch (reason) {
-      fail(reason);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const saveCollectionVars = async () => {
     if (!project || !colVarsModal) return;
     setBusy(true);
@@ -1201,18 +1205,63 @@ export default function ApiWorkspacePage() {
     }
   };
 
-  /** Delete the collection held in the confirmation dialog. */
-  const deleteCollection = async () => {
-    if (!project || !confirmCollection) return;
+  /** Open a confirmation dialog for deleting a collection and all its requests. */
+  const askDeleteCollection = (collection: Collection) => {
+    setDeleteTarget({
+      kind: 'collection',
+      id: collection.id,
+      collectionId: collection.id,
+      name: collection.name,
+      requestIds: (collection.requests || []).map((request) => request.id),
+    });
+  };
+
+  /** Open a confirmation dialog that names every request affected by folder deletion. */
+  const askDeleteFolder = (collection: Collection, folder: CollectionFolder) => {
+    const requestIds = (collection.requests || [])
+      .filter((request) => request.folder_id === folder.id)
+      .map((request) => request.id);
+    setDeleteTarget({
+      kind: 'folder', id: folder.id, collectionId: collection.id,
+      name: folder.name, requestIds,
+    });
+  };
+
+  /** Open a confirmation dialog for deleting one saved endpoint. */
+  const askDeleteEndpoint = (request: SavedRequest) => {
+    if (!request.collection_id) return;
+    setDeleteTarget({
+      kind: 'endpoint', id: request.id, collectionId: request.collection_id,
+      name: request.name || 'Untitled request', requestIds: [request.id],
+    });
+  };
+
+  /** Delete the confirmed target and close editor tabs for any removed requests. */
+  const confirmDelete = async () => {
+    if (!project || !deleteTarget) return;
+    const target = deleteTarget;
     setBusy(true);
     try {
-      await api.delete(
-        '/api/v1/projects/' + project.id + '/collections/' + confirmCollection.id,
-      );
-      setDrafts((prev) => prev.filter((item) => item.collectionId !== confirmCollection.id));
+      if (target.kind === 'collection') {
+        await api.delete(`/api/v1/projects/${project.id}/collections/${target.id}`);
+      } else if (target.kind === 'folder') {
+        await api.delete(
+          `/api/v1/projects/${project.id}/collections/${target.collectionId}/folders/${target.id}`,
+        );
+      } else {
+        await api.delete(
+          `/api/v1/projects/${project.id}/collections/${target.collectionId}/requests/${target.id}`,
+        );
+      }
+      const removedRequestIds = new Set(target.requestIds);
+      setDrafts((prev) => prev.filter((item) => {
+        if (item.savedId && removedRequestIds.has(item.savedId)) return false;
+        return target.kind !== 'collection' || item.collectionId !== target.id;
+      }));
       await refreshProject();
-      setFlash({ tone: 'ok', text: 'Collection deleted.' });
-      setConfirmCollection(null);
+      const label = target.kind === 'endpoint' ? 'Request' : target.kind === 'folder' ? 'Folder' : 'Collection';
+      showToast(label + ' deleted.', 'success');
+      setDeleteTarget(null);
     } catch (reason) {
       fail(reason);
     } finally {
@@ -1231,25 +1280,6 @@ export default function ApiWorkspacePage() {
       setFlash({ tone: 'ok', text: 'Exported "' + name + '".' });
     } catch (reason) {
       fail(reason);
-    }
-  };
-
-  /** Delete a saved request and close any editor tab that pointed at it. */
-  const deleteSaved = async (saved: SavedRequest) => {
-    if (!project || !saved.collection_id) return;
-    setBusy(true);
-    try {
-      await api.delete(
-        '/api/v1/projects/' + project.id + '/collections/' + saved.collection_id
-        + '/requests/' + saved.id,
-      );
-      setDrafts((prev) => prev.filter((item) => item.savedId !== saved.id));
-      await refreshProject();
-      setFlash({ tone: 'ok', text: 'Request deleted.' });
-    } catch (reason) {
-      fail(reason);
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -1828,6 +1858,12 @@ export default function ApiWorkspacePage() {
                       collectionId={active.collectionId}
                       onSaved={applyProjectVariableUpdate}
                       onSubmit={() => void send()}
+                      onPaste={(event) => {
+                        const pasted = event.clipboardData.getData('text/plain');
+                        if (!/^\s*curl(?:\.exe)?(?:\s|$)/i.test(pasted)) return;
+                        event.preventDefault();
+                        parseCurlCommand(active.tabId, pasted);
+                      }}
                       onChange={(url) => update({ url })}
                     />
                     <Button
@@ -2247,7 +2283,7 @@ export default function ApiWorkspacePage() {
                             },
                             { label: 'Rename', icon: 'edit', onSelect: () => setRenaming({ id: collection.id, name: collection.name }) },
                             { label: 'Export Postman', icon: 'download', onSelect: () => void exportCollection(collection.id, collection.name) },
-                            { label: 'Delete', icon: 'trash', danger: true, onSelect: () => setConfirmCollection({ id: collection.id, name: collection.name }) },
+                            { label: 'Delete', icon: 'trash', danger: true, onSelect: () => askDeleteCollection(collection) },
                           ]}
                         />
                       </div>
@@ -2284,7 +2320,7 @@ export default function ApiWorkspacePage() {
                                     label={'Actions for folder ' + folder.name}
                                     items={[
                                       { label: 'Rename', icon: 'edit', onSelect: () => { setFolderNameInput(folder.name); setFolderModal({ collectionId: collection.id, folder }); } },
-                                      { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteFolder(collection.id, folder.id) },
+                                      { label: 'Delete', icon: 'trash', danger: true, onSelect: () => askDeleteFolder(collection, folder) },
                                     ]}
                                   />
                                 </div>
@@ -2322,7 +2358,7 @@ export default function ApiWorkspacePage() {
                                               { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request, collection.id) },
                                               { label: 'Move to root', icon: 'layers', onSelect: () => void moveEndpointToFolder(request.id, collection.id, null) },
                                               { label: 'Duplicate', icon: 'copy', onSelect: () => void duplicateSaved(request) },
-                                              { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteSaved(request) },
+                                              { label: 'Delete', icon: 'trash', danger: true, onSelect: () => askDeleteEndpoint(request) },
                                             ]}
                                           />
                                         </li>
@@ -2375,7 +2411,7 @@ export default function ApiWorkspacePage() {
                                       { label: 'Open', icon: 'external', onSelect: () => openSaved(request) },
                                       { label: 'Copy as cURL', icon: 'copy', onSelect: () => void copyAsCurl(request, collection.id) },
                                       { label: 'Duplicate', icon: 'copy', onSelect: () => void duplicateSaved(request) },
-                                      { label: 'Delete', icon: 'trash', danger: true, onSelect: () => void deleteSaved(request) },
+                                      { label: 'Delete', icon: 'trash', danger: true, onSelect: () => askDeleteEndpoint(request) },
                                     ]}
                                   />
                                 </li>
@@ -2622,20 +2658,28 @@ export default function ApiWorkspacePage() {
       </Modal>
 
       <Modal
-        open={Boolean(confirmCollection)}
-        title="Delete collection"
-        description={'This removes "' + (confirmCollection?.name || '') + '" and its saved requests.'}
-        onClose={() => setConfirmCollection(null)}
+        open={Boolean(deleteTarget)}
+        title={deleteTarget ? `Delete ${deleteTarget.kind}` : 'Confirm deletion'}
+        description={deleteTarget?.kind === 'folder'
+          ? deleteTarget.requestIds.length
+            ? `Delete folder “${deleteTarget.name}”? Its ${deleteTarget.requestIds.length} saved request${deleteTarget.requestIds.length === 1 ? '' : 's'} will also be permanently deleted.`
+            : `Delete the empty folder “${deleteTarget.name}”?`
+          : deleteTarget?.kind === 'collection'
+            ? `Delete collection “${deleteTarget.name}”? Its ${deleteTarget.requestIds.length} saved request${deleteTarget.requestIds.length === 1 ? '' : 's'} will also be permanently deleted.`
+            : deleteTarget?.kind === 'endpoint'
+              ? `Delete saved request “${deleteTarget.name}”? This cannot be undone.`
+              : undefined}
+        onClose={() => { if (!busy) setDeleteTarget(null); }}
         footer={
           <>
-            <Button onClick={() => setConfirmCollection(null)}>Cancel</Button>
-            <Button tone="danger" icon="trash" disabled={busy} onClick={() => void deleteCollection()}>
-              Delete collection
+            <Button disabled={busy} onClick={() => setDeleteTarget(null)}>Cancel</Button>
+            <Button tone="danger" icon="trash" disabled={busy || !deleteTarget} onClick={() => void confirmDelete()}>
+              {deleteTarget ? `Delete ${deleteTarget.kind}` : 'Delete'}
             </Button>
           </>
         }
       >
-        <p className="text-[12px] text-text-dim">Deleted requests cannot be restored.</p>
+        <p className="text-[12px] text-text-dim">Deleted items cannot be restored.</p>
       </Modal>
 
       <Modal

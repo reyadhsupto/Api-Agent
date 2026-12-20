@@ -3347,7 +3347,10 @@ def parse_curl_endpoint(request: CurlParseRequest) -> dict:
     Returns:
         dict: Parsed request components.
     """
-    parsed = parse_curl(request.curl)
+    try:
+        parsed = parse_curl(request.curl)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Could not parse cURL: {exc}") from exc
     return parsed
 
 
@@ -3579,7 +3582,7 @@ def update_collection_folder(project_id: str, collection_id: str, folder_id: str
 
 @app.delete("/api/v1/projects/{project_id}/collections/{collection_id}/folders/{folder_id}")
 def delete_collection_folder(project_id: str, collection_id: str, folder_id: str) -> dict:
-    """Delete a folder and move its endpoints to the collection root."""
+    """Delete a folder and its contained endpoints."""
     if not database.delete_folder(project_id, collection_id, folder_id):
         raise HTTPException(status_code=404, detail="Folder not found")
     return {"deleted": True}
