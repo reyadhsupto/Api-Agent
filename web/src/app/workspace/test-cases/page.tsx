@@ -874,7 +874,7 @@ export default function TestCasesPage() {
               </summary>
                                <div className="aa-scroll mt-1.5 flex max-h-[13rem] flex-col gap-1.5 overflow-y-auto">
                 <p className="text-[10px] text-text-mute">
-                  The project overview page is always included.
+                  Only checked Knowledge Hub pages are sent. Select a feature and its linked services for focused generation.
                 </p>
                 {(scopes.data || []).map((scope) => (
                   <label

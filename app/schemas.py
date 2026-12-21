@@ -152,6 +152,7 @@ class KnowledgeHubPageVersionInput(BaseModel):
 
     scope_id: str
     content: str
+    source_snapshot: dict = Field(default_factory=dict)
 
 
 class KnowledgeHubVersionCompareRequest(BaseModel):
@@ -164,7 +165,7 @@ class KnowledgeHubVersionCompareRequest(BaseModel):
 class KnowledgeHubUpdateRequest(BaseModel):
     """Save reviewed versions for several Hub pages as one operation."""
 
-    source_thread_id: str
+    source_thread_id: Optional[str] = None
     draft_event_id: Optional[str] = None
     pages: list[KnowledgeHubPageVersionInput] = Field(min_length=1)
 

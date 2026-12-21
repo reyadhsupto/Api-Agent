@@ -2054,6 +2054,109 @@ def draft_knowledge_hub_update(
     return {"source_thread_id": thread_id, "draft_event_id": event["id"], "pages": drafts}
 
 
+def prepare_project_knowledge_rollup(project_id: str) -> dict:
+    """Draft a reviewed project-wide page from current Hub pages and API inventory."""
+    sources = database.get_project_knowledge_rollup_sources(project_id)
+    if sources is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    scopes = database.list_project_brief_scopes(project_id) or []
+    overview = next((item for item in scopes if item.get("scope_type") == "project"), None)
+    if not overview:
+        raise HTTPException(status_code=500, detail="Could not initialize the project-wide Knowledge Hub page.")
+    current = str(overview.get("current_content") or "").strip()
+    source_pages = [item for item in sources["pages"] if str(item.get("content") or "").strip()]
+    source_text = "\n\n".join(
+        f"### {item['scope_type'].title()}: {item['name']} (version {item.get('version_number')})\n{item['content']}"
+        for item in source_pages
+    )
+    inventory_text = json.dumps(sources["api_inventory"], ensure_ascii=False, indent=2)
+    relationships_text = json.dumps(sources["feature_services"], ensure_ascii=False, indent=2)
+    source_payload = "\n\n".join(part for part in (
+        source_text,
+        "Feature-to-microservice relationships:\n" + relationships_text,
+        "Saved API collection inventory:\n" + inventory_text,
+    ) if part)
+    budget = max(12000, min(int(os.getenv("PROJECT_BRIEF_DRAFT_CHAR_BUDGET", "48000")), 120000))
+    prompt_text = (
+        "Prepare a complete, consolidated project-wide Knowledge Hub page in Markdown. Combine the current "
+        "project page with all current feature and microservice pages, preserving every confirmed rule, flow, "
+        "integration, relationship, constraint, and unresolved question. Preserve the supplied feature-to-"
+        "microservice links. Include a concise API collection and "
+        "endpoint catalog using the supplied names, methods, and URLs. Do not invent details, silently resolve "
+        "conflicts, or replace precise source rules with vague summaries. Keep contradictory or unclear items "
+        "under Open questions. Return the entire page, not an addendum. This is a draft for user review and is "
+        "not saved automatically.\n\n"
+        f"Current project-wide page:\n{current or '(empty)'}\n\n"
+        f"Current feature and microservice pages plus API inventory:\n{source_payload or '(no source pages or endpoints saved)'}"
+    )
+    if len(prompt_text) > budget:
+        raise HTTPException(
+            status_code=413,
+            detail=("Project knowledge exceeds the current roll-up context limit. Reduce or split source pages, "
+                    "then refresh the project-wide page again."),
+        )
+    messages = [
+        {"role": "system", "content": "You maintain complete, user-reviewed project knowledge. Draft only; never save."},
+        {"role": "user", "content": prompt_text},
+    ]
+    try:
+        completion = openrouter_chat(messages, None, max_tokens=50000, return_details=True)
+    except Exception as exc:
+        database.record_knowledge_hub_event(project_id, "hub_rollup_draft_failed", {
+            "status": "failed", "error": str(exc), "prompt_messages": messages,
+            "source_snapshot": sources["source_snapshot"],
+        })
+        raise HTTPException(status_code=502, detail=f"Could not refresh project knowledge: {exc}") from exc
+    draft = str(completion.get("content") or "") if isinstance(completion, dict) else str(completion or "")
+    provider_metadata = completion.get("provider_metadata", {}) if isinstance(completion, dict) else {}
+    if provider_metadata.get("finish_reason") in {"length", "max_tokens"}:
+        database.record_knowledge_hub_event(project_id, "hub_rollup_draft_failed", {
+            "status": "failed", "error": "The model reached its output limit while drafting project knowledge.",
+            "prompt_messages": messages, "raw_response": draft,
+            "provider_metadata": provider_metadata, "source_snapshot": sources["source_snapshot"],
+        })
+        raise HTTPException(status_code=502, detail="The model reached its output limit while drafting project knowledge. Increase the configured output-token limit and retry.")
+    if not draft.strip():
+        database.record_knowledge_hub_event(project_id, "hub_rollup_draft_failed", {
+            "status": "failed", "error": "The model returned an empty project knowledge draft.",
+            "prompt_messages": messages, "raw_response": draft,
+            "provider_metadata": provider_metadata, "source_snapshot": sources["source_snapshot"],
+        })
+        raise HTTPException(status_code=502, detail="The model returned an empty project knowledge draft.")
+    consolidated, prior_retained = _preserve_knowledge_page(current, draft.strip())
+    page = {
+        "scope_id": overview["id"], "scope_name": overview["name"], "scope_type": "project",
+        "current_version_number": overview.get("current_version_number"),
+        "current_content": current, "draft": consolidated,
+        "section_diffs": _diff_knowledge_page_content(current, consolidated),
+        "prior_content_retained": prior_retained,
+        "provider_metadata": provider_metadata, "prompt_messages": messages,
+        "raw_response": draft.strip(), "source_snapshot": sources["source_snapshot"],
+    }
+    event = database.record_knowledge_hub_event(project_id, "hub_rollup_draft_prepared", {
+        "status": "succeeded", "pages": [page], "source_snapshot": sources["source_snapshot"],
+    })
+    if event is None:
+        raise HTTPException(status_code=404, detail="Project not found while recording the roll-up draft.")
+    return {"source_thread_id": None, "draft_event_id": event["id"], "pages": [page]}
+
+
+def _run_project_knowledge_rollup_job(project_id: str, job_id: str) -> None:
+    """Generate a project-wide roll-up in a persisted background job."""
+    database.update_test_case_generation_job(project_id, job_id, "running")
+    try:
+        result = prepare_project_knowledge_rollup(project_id)
+        database.update_test_case_generation_job(project_id, job_id, "succeeded", result=result)
+    except HTTPException as exc:
+        database.update_test_case_generation_job(project_id, job_id, "failed", error=str(exc.detail))
+        logger.exception("Project knowledge roll-up failed project_id=%s job_id=%s", project_id, job_id)
+    except Exception as exc:
+        database.update_test_case_generation_job(
+            project_id, job_id, "failed", error=f"{type(exc).__name__}: {exc}",
+        )
+        logger.exception("Unexpected project knowledge roll-up failure project_id=%s job_id=%s", project_id, job_id)
+
+
 def _run_knowledge_hub_draft_job(project_id: str, thread_id: str, job_id: str) -> None:
     """Prepare a Hub draft after returning the job ID to the frontend."""
     try:
@@ -2110,6 +2213,30 @@ def get_knowledge_hub_draft_job(project_id: str, job_id: str) -> dict:
     return job
 
 
+@app.post("/api/v1/projects/{project_id}/knowledge-hub/project-rollup-jobs", status_code=202)
+def start_project_knowledge_rollup_job(project_id: str, background_tasks: BackgroundTasks) -> dict:
+    """Queue a reviewed project-wide Knowledge Hub roll-up draft."""
+    overview = database.ensure_project_overview_scope(project_id)
+    if overview is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    job = database.create_test_case_generation_job(project_id, "ProjectKnowledgeRollup", {
+        "mode": "ProjectKnowledgeRollup", "payload": {},
+    })
+    if job is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    background_tasks.add_task(_run_project_knowledge_rollup_job, project_id, job["id"])
+    return job
+
+
+@app.get("/api/v1/projects/{project_id}/knowledge-hub/project-rollup-jobs/{job_id}")
+def get_project_knowledge_rollup_job(project_id: str, job_id: str) -> dict:
+    """Return status and result for one project-owned roll-up draft."""
+    job = database.get_test_case_generation_job(project_id, job_id)
+    if job is None or job.get("mode") != "ProjectKnowledgeRollup":
+        raise HTTPException(status_code=404, detail="Project knowledge roll-up job not found.")
+    return job
+
+
 @app.post("/api/v1/projects/{project_id}/knowledge-hub/updates")
 def save_knowledge_hub_update(project_id: str, request: KnowledgeHubUpdateRequest) -> dict:
     """Save all user-reviewed page versions in one database transaction."""
@@ -2121,16 +2248,27 @@ def save_knowledge_hub_update(project_id: str, request: KnowledgeHubUpdateReques
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if saved is None:
-        raise HTTPException(status_code=404, detail="Project, active chat, or selected Hub page was not found.")
+        raise HTTPException(status_code=404, detail="Project, source thread, or selected Hub page was not found.")
     return {"versions": saved}
 
 
 @app.get("/api/v1/projects/{project_id}/brief-scopes")
 def list_project_brief_scopes(project_id: str) -> list[dict]:
-    """List the current project overview and all feature or microservice briefs."""
+    """List project, feature, and service pages with project-roll-up freshness."""
     result = database.list_project_brief_scopes(project_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Project not found.")
+    sources = database.get_project_knowledge_rollup_sources(project_id)
+    if sources is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    for scope in result:
+        if scope.get("scope_type") == "project":
+            stored = scope.get("current_source_snapshot") or {}
+            scope["rollup_stale"] = (
+                not scope.get("current_version_id")
+                or stored != sources["source_snapshot"]
+            )
+            scope["rollup_source_snapshot"] = stored
     return result
 
 

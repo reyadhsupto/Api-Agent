@@ -50,10 +50,13 @@ Api-Agent is a local API testing workspace. FastAPI and PostgreSQL provide the b
 
 - Project Chat stores multiple project-scoped threads. Chat turns save messages and do not trigger extraction automatically.
 - Knowledge Hub pages have project, feature, or microservice scope and immutable versions. Features may link multiple shared microservice pages.
+- The project-wide page is a reviewed consolidated roll-up from current feature/service pages, their links, and a compact saved API inventory. Source changes mark it stale; **Refresh roll-up** creates a draft and never saves automatically. A missing project page is recreated empty, without fabricated knowledge.
 - Users explicitly prepare a Hub update from a conversation. Every version is a consolidated page: the drafting prompt requires carrying forward settled details, and the backend retains the complete previous page if a model returns an addendum-like or materially incomplete draft. The review UI flags this fallback so users can merge updates and remove superseded details before saving. Restoring a version creates a new version.
 - Hub draft preparation is submitted as a persisted background job. The API returns a job ID immediately; the UI checks its project-scoped status route every 30 seconds and can resume polling that same job after reauthentication. A **Draft ready** activity means the proposal, prompt, and raw model response were recorded; the Hub page itself changes only after the user reviews and saves it.
 - Protected API calls refresh an expired access token and retry once. If Knowledge Hub draft preparation still receives 401, it stops the preparing state, preserves the selected thread/pages through sign-in, and requires the user to explicitly retry after returning to the draft dialog.
-- Generation always includes the project page, and includes selected feature pages plus their linked microservices. Run-specific Business requirements remain distinct and do not modify Hub content.
+- Hub context is opt-in for generation. Explicitly selected pages are used; selected feature pages automatically include linked microservices. The project-wide roll-up is optional. Run-specific Business requirements remain distinct and do not modify Hub content.
+- Saved roll-up versions retain the source snapshot of feature/service version IDs, feature-service links, and collection/endpoint inventory used to draft them. Generation activity and cases retain the exact selected Hub versions.
+- Generation does not fail when an older or partially migrated project lacks its project overview page; it proceeds with run-specific requirements and any available selected Hub context. A genuinely missing project remains a 404.
 - Activity records retain the Hub version snapshots, requirements, prompt, response, provider/model metadata, and source links used by generation.
 
 ### Activity Logs

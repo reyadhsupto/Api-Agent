@@ -115,11 +115,12 @@ export interface KnowledgeHubFeatureServicesRequest {
 export interface KnowledgeHubPageVersionInput {
   scope_id: string;
   content: string;
+  source_snapshot?: Record<string, unknown>;
 }
 
 /** Save reviewed versions for several Hub pages as one operation. */
 export interface KnowledgeHubUpdateRequest {
-  source_thread_id: string;
+  source_thread_id?: string | null;
   draft_event_id?: string | null;
   pages: KnowledgeHubPageVersionInput[];
 }
