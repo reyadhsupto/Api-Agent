@@ -71,6 +71,12 @@ export function formatLatency(milliseconds: number | null | undefined): string {
   return value + ' ms';
 }
 
+/** Format a count with a natural singular or plural noun. */
+export function formatCount(count: number, singular: string, plural = singular + 's'): string {
+  const value = Number.isFinite(count) ? count : 0;
+  return String(value) + ' ' + (value === 1 ? singular : plural);
+}
+
 /**
  * Format an ISO timestamp in local time.
  *

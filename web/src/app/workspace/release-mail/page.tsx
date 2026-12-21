@@ -124,7 +124,7 @@ export default function ReleaseMailPage() {
 
   return <PageShell>
     <PageHeader title="QA Release Mail" description="Create a release email using your established QA format. Review the editable plain-text draft, then copy it into Gmail." actions={<Badge tone="info">Gmail-ready text</Badge>} />
-    {isLoading || isLoadingProject || loading ? <PageLoadingSkeleton layout="editor" /> : !project ? <EmptyState title="No project selected" body="Pick a project in the rail to create or review release emails." /> : <div className="grid items-start gap-4 2xl:grid-cols-[minmax(20rem,0.8fr)_minmax(34rem,1.2fr)]">
+    {isLoading || isLoadingProject || loading ? <PageLoadingSkeleton layout="editor" /> : !project ? <EmptyState title="No project selected" body="Select a project in the sidebar to create or review release emails." /> : <div className="grid items-start gap-4 2xl:grid-cols-[minmax(20rem,0.8fr)_minmax(34rem,1.2fr)]">
       <Card className="p-4">
         <h2 className="text-sm font-bold text-text">Release details</h2>
         <div className="mt-3 space-y-3">{FIELDS.map((field) => <label key={field.key} className="block text-[11px] font-semibold text-text-dim">{field.label}{field.multiline ? <Textarea className="mt-1" value={String(form[field.key] || '')} onChange={(event) => update(field.key, event.target.value)} placeholder={field.placeholder} /> : <Input className="mt-1" value={String(form[field.key] || '')} onChange={(event) => update(field.key, event.target.value)} placeholder={field.placeholder} />}</label>)}</div>

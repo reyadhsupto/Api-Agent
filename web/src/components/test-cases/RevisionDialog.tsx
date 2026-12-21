@@ -6,7 +6,7 @@ import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingMod
 import {
   Badge, Button, Checkbox, Field, Input, Modal, Notice, Select, Textarea,
 } from '@/components/ui/primitives';
-import { formatTimestamp, truncate } from '@/lib/format';
+import { formatCount, formatTimestamp, truncate } from '@/lib/format';
 import { createRevision, listActivities } from '@/lib/revisions';
 import type {
   BriefScope, ChatThread, GenerationActivity, GenerationResponse, SavedRequest, TestCase,
@@ -48,6 +48,7 @@ export default function RevisionDialog({
   testCases,
   endpoints,
   collections,
+  generalCollections,
   briefs,
   threads,
   unsavedCount,
@@ -59,6 +60,7 @@ export default function RevisionDialog({
   testCases: TestCase[];
   endpoints: SavedRequest[];
   collections: Array<{ id: string; name: string }>;
+  generalCollections: Array<{ id: string; name: string }>;
   briefs: BriefScope[];
   threads: ChatThread[];
   unsavedCount: number;
@@ -73,6 +75,7 @@ export default function RevisionDialog({
   const [sourceId, setSourceId] = useState('');
   const [baselineIds, setBaselineIds] = useState<string[]>([]);
   const [keepIds, setKeepIds] = useState<string[]>([]);
+  const [newGeneralCollectionId, setNewGeneralCollectionId] = useState('');
   const [endpointIds, setEndpointIds] = useState<string[]>([]);
   const [label, setLabel] = useState('');
   const [notes, setNotes] = useState('');
@@ -104,22 +107,111 @@ export default function RevisionDialog({
   const sources = useMemo(
     () => activities.filter((item) => (
       item.status === 'succeeded'
-      && Boolean(item.business_requirements)
+      && item.business_requirements !== undefined
+      && item.business_requirements !== null
       && !item.superseded_by_activity_id
     )),
     [activities],
   );
 
   const source = sources.find((item) => item.id === sourceId) || null;
-  const generated = Array.isArray(source?.generated_case_ids)
-    ? (source?.generated_case_ids as string[]).map(String)
-    : [];
-  const allowed = new Set(generated);
   const liveCases = testCases.filter((item) => !item.superseded_by_activity_id);
-  const candidates = allowed.size === 0
-    ? liveCases
-    : liveCases.filter((item) => allowed.has(String(item.id)));
+
+  /** Resolve the cases represented by a source, including manual General cases in its collection. */
+  function sourceCaseIds(item: GenerationActivity): Set<string> {
+    const actionIds = new Set(
+      (Array.isArray(item.generated_case_ids) ? item.generated_case_ids : []).map(String),
+    );
+    const actionCases = liveCases.filter((testCase) => actionIds.has(String(testCase.id)));
+    if (item.mode === 'Release revision' || item.revision_id) return actionIds;
+
+    const generalCases = actionCases.filter((testCase) => testCase.case_kind === 'general');
+    if (generalCases.length === 0) return actionIds;
+    const collectionIds = new Set(generalCases.map((testCase) => testCase.case_collection_id).filter(Boolean));
+    const collectionNames = new Set(generalCases.map((testCase) => (
+      String(testCase.case_collection_name || 'General scenarios')
+    )));
+    const collectionCases = liveCases.filter((testCase) => (
+      testCase.case_kind === 'general'
+      && String(testCase.type || '').toLowerCase() === 'manual'
+      && !testCase.revision_id
+      && (collectionIds.size > 0
+        ? Boolean(testCase.case_collection_id && collectionIds.has(testCase.case_collection_id))
+        : collectionNames.has(String(testCase.case_collection_name || 'General scenarios')))
+    ));
+    return new Set([...actionIds, ...collectionCases.map((testCase) => String(testCase.id))]);
+  }
+
+  const allowed = source ? sourceCaseIds(source) : new Set<string>();
+  const candidates = liveCases.filter((item) => allowed.has(String(item.id)));
   const groups = groupCases(candidates);
+  const selectedGeneralCollections = generalCollections.filter((collection) => (
+    baselineIds.some((id) => {
+      const item = candidates.find((candidate) => candidate.id === id);
+      return item?.case_kind === 'general'
+        && (item.case_collection_id || '__general_scenarios__') === collection.id;
+    })
+  ));
+  const needsGeneralDestination = selectedGeneralCollections.length > 1;
+  const effectiveGeneralDestinationId = selectedGeneralCollections.length === 1
+    ? selectedGeneralCollections[0].id
+    : needsGeneralDestination ? newGeneralCollectionId : '';
+
+  /** Replace the baseline and keep a valid destination across multi-collection edits. */
+  function setBaselineSelection(nextIds: string[]): void {
+    const nextCollections = generalCollections.filter((collection) => (
+      nextIds.some((id) => {
+        const item = candidates.find((candidate) => candidate.id === id);
+        return item?.case_kind === 'general'
+          && (item.case_collection_id || '__general_scenarios__') === collection.id;
+      })
+    ));
+    setBaselineIds(nextIds);
+    setNewGeneralCollectionId((current) => {
+      if (nextCollections.length === 1) return nextCollections[0].id;
+      if (nextCollections.length > 1 && generalCollections.some((item) => item.id === current)) return current;
+      return '';
+    });
+  }
+
+  /** Describe an activity's source category and collection or release label. */
+  function sourceDescription(item: GenerationActivity): { kind: string; label: string; count: number } {
+    const ids = sourceCaseIds(item);
+    const actionCases = liveCases.filter((testCase) => ids.has(String(testCase.id)));
+    const isRevision = item.mode === 'Release revision' || Boolean(item.revision_id);
+    if (isRevision) {
+      return {
+        kind: 'Revision',
+        label: String(item.revision_label || item.release_label || 'Release revision'),
+        count: actionCases.length,
+      };
+    }
+
+    const generalNames = [...new Set(actionCases
+      .filter((testCase) => testCase.case_kind === 'general')
+      .map((testCase) => String(testCase.case_collection_name || 'General scenarios')))].sort();
+    if (generalNames.length > 0) {
+      const label = generalNames.length <= 2
+        ? generalNames.join(', ')
+        : `${generalNames.slice(0, 2).join(', ')} +${generalNames.length - 2} more`;
+      return { kind: 'General collection', label, count: actionCases.length };
+    }
+
+    const endpointIds = new Set((Array.isArray(item.endpoints) ? item.endpoints : [])
+      .map((endpoint) => String((endpoint as { id?: unknown }).id || '')));
+    const collectionNames = [...new Set(endpoints
+      .filter((endpoint) => endpointIds.has(String(endpoint.id)))
+      .map((endpoint) => collections.find((collection) => collection.id === endpoint.collection_id)?.name)
+      .filter((name): name is string => Boolean(name)))].sort();
+    const collectionLabel = collectionNames.length <= 2
+      ? collectionNames.join(', ')
+      : `${collectionNames.slice(0, 2).join(', ')} +${collectionNames.length - 2} more`;
+    return {
+      kind: collectionNames.length ? 'API collection' : String(item.mode || item.action || 'Generation'),
+      label: collectionLabel || String(item.mode || item.action || 'Generation'),
+      count: actionCases.length,
+    };
+  }
 
   // Order the scope list by collection, so related requests stay adjacent.
   const scopeEndpoints = useMemo(() => {
@@ -149,21 +241,22 @@ export default function RevisionDialog({
    */
   function toggleGroup(cases: TestCase[], select: boolean): void {
     const ids = cases.map((item) => item.id);
-    setBaselineIds((previous) => (
-      select
-        ? Array.from(new Set([...previous, ...ids]))
-        : previous.filter((id) => !ids.includes(id))
-    ));
+    setBaselineSelection(select
+      ? Array.from(new Set([...baselineIds, ...ids]))
+      : baselineIds.filter((id) => !ids.includes(id)));
     if (!select) setKeepIds((previous) => previous.filter((id) => !ids.includes(id)));
   }
 
   const reasons: string[] = [];
   if (unsavedCount > 0) {
-    reasons.push(String(unsavedCount) + ' generated case(s) are not saved yet. Save them first.');
+    reasons.push('Save the unsaved generated cases before creating a revision (' + formatCount(unsavedCount, 'case') + ').');
   }
   if (!sourceId) reasons.push('Choose one successful generation action as the source.');
   else if (!source) reasons.push('The chosen source action is not available.');
   if (sourceId && baselineIds.length === 0) reasons.push('Select at least one baseline case.');
+  if (needsGeneralDestination && !generalCollections.some((item) => item.id === newGeneralCollectionId)) {
+    reasons.push('Choose a General collection for new cases in this revision.');
+  }
   if (!label.trim()) reasons.push('Add a release label.');
 
   /**
@@ -185,6 +278,7 @@ export default function RevisionDialog({
         releaseNotes: notes,
         endpointIds: endpointIds,
         keepUnchangedCaseIds: keepIds.filter((id) => baselineIds.includes(id)),
+        newGeneralCaseCollectionId: effectiveGeneralDestinationId,
         projectChatThreadId: threadId || null,
         briefScopeIds: briefIds,
         coverage,
@@ -193,6 +287,7 @@ export default function RevisionDialog({
       setSourceId('');
       setBaselineIds([]);
       setKeepIds([]);
+      setNewGeneralCollectionId('');
       setEndpointIds([]);
       setLabel('');
       setNotes('');
@@ -223,7 +318,7 @@ export default function RevisionDialog({
           <Button
             small
             tone="primary"
-            icon="sparkles"
+            icon="flask"
             loading={busy}
             disabled={busy || reasons.length > 0}
             onClick={() => void submit()}
@@ -257,20 +352,18 @@ export default function RevisionDialog({
               setSourceId(next);
               setKeepIds([]);
               const chosen = sources.find((item) => item.id === next);
-              const ids = Array.isArray(chosen?.generated_case_ids)
-                ? (chosen?.generated_case_ids as string[]).map(String)
-                : [];
-              setBaselineIds(ids.length > 0 ? ids : liveCases.map((item) => item.id));
+              setBaselineSelection(chosen ? [...sourceCaseIds(chosen)] : []);
             }}
           >
             <option value="">{loading ? 'Loading history' : 'Choose a successful action'}</option>
-            {sources.map((item) => (
-              <option key={item.id} value={item.id}>
-                {formatTimestamp(item.timestamp || item.created_at)
-                  + ' - ' + String(item.mode || item.action || 'generation')
-                  + ' - ' + String((item.generated_case_ids || []).length) + ' case(s)'}
-              </option>
-            ))}
+            {sources.map((item) => {
+              const description = sourceDescription(item);
+              return (
+                <option key={item.id} value={item.id}>
+                  {description.kind} · {description.label} · {formatCount(description.count, 'case')} · {formatTimestamp(item.timestamp || item.created_at)}
+                </option>
+              );
+            })}
           </Select>
           {source ? (
             <p className="text-[10px] text-text-mute">
@@ -284,7 +377,7 @@ export default function RevisionDialog({
             {'2 - Baseline (' + String(baselineIds.length) + ')'}
           </h4>
           <p className="text-[10px] text-text-mute">
-            Baseline cases are carried into the revision and may be refined by the model.
+            Selected cases form the starting point. They can be updated for this release or kept unchanged.
           </p>
           <div className="aa-scroll max-h-[16rem] overflow-y-auto rounded border border-line bg-panel-alt p-1.5">
             {groups.length === 0 ? (
@@ -315,7 +408,7 @@ export default function RevisionDialog({
                       <Checkbox
                         checked={baselineIds.includes(item.id)}
                         aria-label={'Baseline ' + item.name}
-                        onChange={() => setBaselineIds((previous) => toggle(previous, item.id))}
+                        onChange={() => setBaselineSelection(toggle(baselineIds, item.id))}
                       />
                       <span className="min-w-0 flex-1 truncate">{item.name}</span>
                       <Badge tone="neutral" dot={false}>{String(item.type || 'case')}</Badge>
@@ -326,6 +419,33 @@ export default function RevisionDialog({
             })}
           </div>
         </section>
+
+        {selectedGeneralCollections.length > 0 ? (
+          <section className="flex flex-col gap-1.5">
+            <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+              New General cases
+            </h4>
+            {needsGeneralDestination ? (
+              <Field label="Destination collection" tooltip="New General cases without a source case will be placed here. Existing cases keep their current collection.">
+                <Select
+                  value={newGeneralCollectionId}
+                  aria-label="Collection for new General cases"
+                  className="h-8"
+                  onChange={(event) => setNewGeneralCollectionId(event.target.value)}
+                >
+                  <option value="">Choose a collection</option>
+                  {generalCollections.map((collection) => (
+                    <option key={collection.id} value={collection.id}>{collection.name}</option>
+                  ))}
+                </Select>
+              </Field>
+            ) : (
+              <p className="text-[10px] text-text-mute">
+                New General cases will be added to {selectedGeneralCollections[0].name}.
+              </p>
+            )}
+          </section>
+        ) : null}
 
         <section className="flex flex-col gap-1.5">
           <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
@@ -449,7 +569,7 @@ export default function RevisionDialog({
           {briefs.length > 0 ? (
             <div>
               <p className="text-[10.5px] font-semibold uppercase tracking-[0.09em] text-text-mute">
-                {'Briefs (' + String(briefIds.length) + ')'}
+                {'Knowledge pages (' + String(briefIds.length) + ')'}
               </p>
               <div className="mt-1 flex flex-col gap-0.5">
                 {briefs.map((brief) => (
@@ -459,7 +579,7 @@ export default function RevisionDialog({
                   >
                     <Checkbox
                       checked={briefIds.includes(brief.id)}
-                      aria-label={'Include ' + brief.name}
+                      aria-label={'Include Knowledge Hub page ' + brief.name}
                       onChange={() => setBriefIds((previous) => toggle(previous, brief.id))}
                     />
                     <span className="min-w-0 flex-1 truncate">{brief.name}</span>

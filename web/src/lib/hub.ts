@@ -143,6 +143,22 @@ export async function getHubDraftJob(projectId: string, jobId: string): Promise<
   );
 }
 
+/** Start a persisted refresh of the consolidated project-wide knowledge page. */
+export async function startProjectRollupJob(projectId: string): Promise<HubDraftJob> {
+  return api.post<HubDraftJob>(
+    base(projectId) + '/knowledge-hub/project-rollup-jobs', {},
+    { redirectOnUnauthorized: false },
+  );
+}
+
+/** Read one persisted project roll-up draft job. */
+export async function getProjectRollupJob(projectId: string, jobId: string): Promise<HubDraftJob> {
+  return api.get<HubDraftJob>(
+    base(projectId) + '/knowledge-hub/project-rollup-jobs/' + encodeURIComponent(jobId),
+    { redirectOnUnauthorized: false },
+  );
+}
+
 /** Submit one long-running draft and poll its short status endpoint. */
 export async function startHubDraftJob(
   projectId: string,
@@ -161,31 +177,32 @@ export async function startHubDraftJob(
 export async function pollHubDraftJob(
   projectId: string,
   jobId: string,
+  mode: 'chat' | 'rollup' = 'chat',
   signal?: AbortSignal,
 ): Promise<HubDraftResponse> {
   let connectionFailures = 0;
   while (true) {
     await new Promise<void>((resolve, reject) => {
-      let timer: number | undefined;
+      if (signal?.aborted) {
+        reject(signal.reason || new DOMException('Polling cancelled.', 'AbortError'));
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, HUB_DRAFT_POLL_INTERVAL_MS);
       const onAbort = () => {
-        if (timer !== undefined) window.clearTimeout(timer);
+        window.clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         reject(signal?.reason || new DOMException('Polling cancelled.', 'AbortError'));
       };
-      const finish = () => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      };
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
-      timer = window.setTimeout(finish, HUB_DRAFT_POLL_INTERVAL_MS);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
     let job: HubDraftJob;
     try {
-      job = await getHubDraftJob(projectId, jobId);
+      job = mode === 'rollup'
+        ? await getProjectRollupJob(projectId, jobId)
+        : await getHubDraftJob(projectId, jobId);
       connectionFailures = 0;
     } catch (caught) {
       if (caught instanceof ApiError && (caught.status === 0 || caught.status === 503)) {
@@ -231,9 +248,9 @@ export interface HubDraftJob {
  */
 export async function saveHubDraft(
   projectId: string,
-  threadId: string,
+  threadId: string | null,
   draftEventId: string | null,
-  pages: Array<{ scope_id: string; content: string }>,
+  pages: Array<{ scope_id: string; content: string; source_snapshot?: Record<string, unknown> }>,
 ): Promise<{ versions: BriefVersion[] }> {
   return api.post(
     base(projectId) + '/knowledge-hub/updates',

@@ -152,6 +152,7 @@ class KnowledgeHubPageVersionInput(BaseModel):
 
     scope_id: str
     content: str
+    source_snapshot: dict = Field(default_factory=dict)
 
 
 class KnowledgeHubVersionCompareRequest(BaseModel):
@@ -164,7 +165,7 @@ class KnowledgeHubVersionCompareRequest(BaseModel):
 class KnowledgeHubUpdateRequest(BaseModel):
     """Save reviewed versions for several Hub pages as one operation."""
 
-    source_thread_id: str
+    source_thread_id: Optional[str] = None
     draft_event_id: Optional[str] = None
     pages: list[KnowledgeHubPageVersionInput] = Field(min_length=1)
 
@@ -202,6 +203,12 @@ class TestCaseGenerationJobRequest(BaseModel):
     payload: dict
 
 
+class TestCaseBulkDeleteRequest(BaseModel):
+    """Saved test-case IDs to delete together after explicit confirmation."""
+
+    test_case_ids: list[str] = Field(min_length=1)
+
+
 class TestCaseRevisionRequest(BaseModel):
     """Inputs for generating a complete new release revision from saved cases."""
 
@@ -211,6 +218,7 @@ class TestCaseRevisionRequest(BaseModel):
     release_notes: str = ""
     endpoint_ids: list[str] = Field(default_factory=list)
     keep_unchanged_case_ids: list[str] = Field(default_factory=list)
+    new_general_case_collection_id: Optional[str] = None
     project_chat_thread_id: Optional[str] = None
     project_chat_brief: Optional[str] = None
     project_brief_scope_ids: list[str] = Field(default_factory=list)

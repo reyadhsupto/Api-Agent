@@ -252,9 +252,9 @@ export default function Sidebar() {
                 href="/workspace/admin"
                 aria-current={pathname === '/workspace/admin' ? 'page' : undefined}
                 aria-label={collapsed ? 'Admin' : undefined}
-                onMouseEnter={(event) => showCollapsedTooltip(event, 'Admin · Users & Project ACL')}
+                onMouseEnter={(event) => showCollapsedTooltip(event, 'Administration · Accounts and project access')}
                 onMouseLeave={() => setCollapsedTooltip(null)}
-                onFocus={(event) => showCollapsedTooltip(event, 'Admin · Users & Project ACL')}
+                onFocus={(event) => showCollapsedTooltip(event, 'Administration · Accounts and project access')}
                 onBlur={() => setCollapsedTooltip(null)}
                 className={cx(
                   'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
@@ -269,7 +269,7 @@ export default function Sidebar() {
                 {!collapsed && (
                   <span className="min-w-0 overflow-hidden">
                     <span className="block truncate text-[12.5px] font-semibold">Admin</span>
-                    <span className="block truncate text-[10.5px] text-text-mute">Users &amp; Project ACL</span>
+                    <span className="block truncate text-[10.5px] text-text-mute">Accounts &amp; permissions</span>
                   </span>
                 )}
               </Link>
@@ -426,7 +426,7 @@ export default function Sidebar() {
             { step: '2', title: 'API Workspace', text: 'Create collections & folders, upload docs (PDF, DOCX, Markdown, TXT) or import OpenAPI/Postman collections, edit requests, inspect responses, and discover dependent flows.' },
             { step: '3', title: 'Test Cases', text: 'Select endpoints, add run-specific requirements, generate independent cases or flows, edit them, and execute tests.' },
             { step: '4', title: 'Project Chat', text: 'Discuss product behavior and uncertainties. Review conversation context, prepare Knowledge Hub updates, and save approved project knowledge.' },
-            { step: '5', title: 'Activity', text: 'Inspect generation and Knowledge Hub activity, including prompts, model responses, saved versions, and outcomes.' },
+            { step: '5', title: 'Activity Logs', text: 'Review generation and Knowledge Hub prompts, responses, saved versions, and outcomes.' },
           ].map((item) => (
             <section key={item.step} className="rounded-lg border border-line-soft bg-panel-alt p-3">
               <div className="flex items-center gap-2">
@@ -439,7 +439,7 @@ export default function Sidebar() {
           <section className="rounded-lg border border-line-soft bg-panel-alt p-3 sm:col-span-2">
             <h3 className="text-[12.5px] font-bold text-text">Typical sequence</h3>
             <p className="mt-2 text-[11.5px] leading-relaxed text-text-dim">
-              Organize and import requests in API Workspace, select endpoints and generate cases in Test Cases, run and review outcomes, then use Project Chat to curate durable knowledge for future generation. Use Activity to audit what the model received and returned.
+              Import and organise requests in API Workspace. Build and run cases in Test Cases. Use Project Chat to review product knowledge, then check prompts and results in Activity Logs.
             </p>
           </section>
         </div>

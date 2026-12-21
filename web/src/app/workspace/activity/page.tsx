@@ -184,14 +184,14 @@ export default function ActivityPage() {
   }
 
   if (!project && (isLoading || isLoadingProject)) {
-    return <PageShell><PageHeader title="Activity" description="Generation and knowledge extraction history." /><PageLoadingSkeleton layout="table" /></PageShell>;
+    return <PageShell><PageHeader title="Activity Logs" description="Generation and Knowledge Hub history." /><PageLoadingSkeleton layout="table" /></PageShell>;
   }
 
   if (!project) {
     return (
       <PageShell>
-        <PageHeader title="Activity" description="Generation and knowledge extraction history." />
-        <EmptyState title="No project selected" body="Pick a project in the rail to inspect its history." />
+        <PageHeader title="Activity Logs" description="Generation and Knowledge Hub history." />
+        <EmptyState title="No project selected" body="Select a project in the sidebar to inspect its history." />
       </PageShell>
     );
   }
@@ -199,8 +199,8 @@ export default function ActivityPage() {
   return (
     <PageShell>
       <PageHeader
-        title="Activity"
-        description="Every generation and knowledge extraction, with the payload behind it."
+        title="Activity Logs"
+        description="Review generation and Knowledge Hub records, prompts, responses, and outcomes."
         actions={
           <Badge tone="neutral">
             {String(total) + (total === 1 ? ' record' : ' records')}

@@ -9,7 +9,7 @@ import secrets
 import time
 
 
-ACCESS_TTL_SECONDS = 15 * 60
+ACCESS_TTL_SECONDS = 6 * 60 * 60
 REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60
 
 

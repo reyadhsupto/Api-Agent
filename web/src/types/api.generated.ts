@@ -115,11 +115,12 @@ export interface KnowledgeHubFeatureServicesRequest {
 export interface KnowledgeHubPageVersionInput {
   scope_id: string;
   content: string;
+  source_snapshot?: Record<string, unknown>;
 }
 
 /** Save reviewed versions for several Hub pages as one operation. */
 export interface KnowledgeHubUpdateRequest {
-  source_thread_id: string;
+  source_thread_id?: string | null;
   draft_event_id?: string | null;
   pages: KnowledgeHubPageVersionInput[];
 }
@@ -230,6 +231,11 @@ export interface TestCaseGenerationJobRequest {
   payload: Record<string, unknown>;
 }
 
+/** Saved test cases selected for one confirmed bulk deletion. */
+export interface TestCaseBulkDeleteRequest {
+  test_case_ids: string[];
+}
+
 /** Inputs for generating a complete new release revision from saved cases. */
 export interface TestCaseRevisionRequest {
   source_activity_id: string;
@@ -238,6 +244,7 @@ export interface TestCaseRevisionRequest {
   release_notes?: string;
   endpoint_ids?: string[];
   keep_unchanged_case_ids?: string[];
+  new_general_case_collection_id?: string | null;
   project_chat_thread_id?: string | null;
   project_chat_brief?: string | null;
   project_brief_scope_ids?: string[];

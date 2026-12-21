@@ -316,6 +316,7 @@ class Database:
                     content TEXT NOT NULL,
                     is_current BOOLEAN NOT NULL DEFAULT FALSE,
                     source_thread_id TEXT REFERENCES project_chat_threads(id) ON DELETE SET NULL,
+                    source_snapshot_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     UNIQUE(scope_id, version_number)
                 );
@@ -537,6 +538,7 @@ class Database:
             _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS variables_json TEXT NOT NULL DEFAULT '[]'")
             _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS auth_json TEXT NOT NULL DEFAULT '{\"mode\":\"none\"}'")
             _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS draft_event_id TEXT")
+            _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS source_snapshot_json TEXT NOT NULL DEFAULT '{}'")
             _execute(connection, "ALTER TABLE test_case_revisions ADD COLUMN IF NOT EXISTS previous_release_notes TEXT NOT NULL DEFAULT ''")
             _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS sources_json TEXT NOT NULL DEFAULT '[]'")
             _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS endpoint_sources_json TEXT NOT NULL DEFAULT '[]'")
@@ -774,7 +776,7 @@ class Database:
             return self._insert_knowledge_hub_event(connection, project_id, event_type, payload)
 
     def save_knowledge_hub_update(
-        self, project_id: str, pages: list[dict], source_thread_id: str,
+        self, project_id: str, pages: list[dict], source_thread_id: str | None,
         draft_event_id: str | None = None,
     ) -> list[dict] | None:
         """Append several reviewed page versions atomically as one Hub update."""
@@ -783,7 +785,9 @@ class Database:
         now = _now()
         saved = []
         with self.session() as connection:
-            if not _execute(connection,
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            if source_thread_id and not _execute(connection,
                 "SELECT 1 FROM project_chat_threads WHERE project_id=? AND id=? AND archived=FALSE",
                 (project_id, source_thread_id),
             ).fetchone():
@@ -809,10 +813,11 @@ class Database:
                 version = {"id": str(uuid.uuid4()), "scope_id": scope_id, "version_number": number,
                            "content": content, "source_thread_id": source_thread_id,
                            "draft_event_id": draft_event_id, "created_at": now,
-                           "is_current": True}
+                           "is_current": True, "source_snapshot": item.get("source_snapshot") or {}}
                 _execute(connection,
-                    "INSERT INTO project_brief_versions(id,scope_id,version_number,content,is_current,source_thread_id,draft_event_id,created_at) VALUES(?,?,?,?,TRUE,?,?,?)",
-                    (version["id"], scope_id, number, content, source_thread_id, draft_event_id, now),
+                    "INSERT INTO project_brief_versions(id,scope_id,version_number,content,is_current,source_thread_id,draft_event_id,source_snapshot_json,created_at) VALUES(?,?,?,?,TRUE,?,?,?,?)",
+                    (version["id"], scope_id, number, content, source_thread_id, draft_event_id,
+                     self._encode(version["source_snapshot"]), now),
                 )
                 _execute(connection, "UPDATE project_brief_scopes SET updated_at=? WHERE id=?", (now, scope_id))
                 saved.append(version)
@@ -825,6 +830,7 @@ class Database:
                     "version_id": str(version["id"]),
                     "version_number": int(version["version_number"]),
                     "content": version["content"],
+                    "source_snapshot": version["source_snapshot"],
                 } for version in saved],
             })
         return saved
@@ -833,13 +839,19 @@ class Database:
         """Restore old content by appending a new version rather than mutating history."""
         with self.session() as connection:
             row = _execute(connection,
-                "SELECT v.content FROM project_brief_versions v JOIN project_brief_scopes s ON s.id=v.scope_id "
+                "SELECT v.content,v.source_snapshot_json FROM project_brief_versions v JOIN project_brief_scopes s ON s.id=v.scope_id "
                 "WHERE s.project_id=? AND s.id=? AND v.id=? AND s.scope_type<>'legacy'",
                 (project_id, scope_id, version_id),
             ).fetchone()
         if not row:
             return None
-        return self.save_project_brief_version(project_id, scope_id, str(row["content"]))
+        try:
+            source_snapshot = json.loads(row["source_snapshot_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            source_snapshot = {}
+        return self.save_project_brief_version(
+            project_id, scope_id, str(row["content"]), source_snapshot=source_snapshot,
+        )
 
     def migrate_legacy_chat_briefs(self) -> None:
         """Preserve existing thread briefs as independent project brief scopes."""
@@ -889,13 +901,14 @@ class Database:
 
     def list_project_brief_scopes(self, project_id: str) -> list[dict] | None:
         """List project brief scopes with their current version and version count."""
+        if self.ensure_project_overview_scope(project_id) is None:
+            return None
         with self.session() as connection:
-            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
-                return None
             rows = _execute(connection,
                 "SELECT s.id,s.project_id,s.scope_type,s.name,s.created_at,s.updated_at,"
                 "v.id AS current_version_id,v.version_number AS current_version_number,"
                 "v.content AS current_content,v.created_at AS current_version_created_at,"
+                "v.source_snapshot_json AS current_source_snapshot_json,"
                 "(SELECT COUNT(*) FROM project_brief_versions allv WHERE allv.scope_id=s.id) AS version_count "
                 "FROM project_brief_scopes s LEFT JOIN project_brief_versions v "
                 "ON v.scope_id=s.id AND v.is_current=TRUE WHERE s.project_id=? "
@@ -903,7 +916,44 @@ class Database:
                 "WHEN 'microservice' THEN 2 ELSE 3 END, LOWER(s.name),s.id",
                 (project_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        scopes = []
+        for row in rows:
+            scope = dict(row)
+            try:
+                scope["current_source_snapshot"] = json.loads(
+                    scope.pop("current_source_snapshot_json") or "{}"
+                )
+            except (TypeError, json.JSONDecodeError):
+                scope["current_source_snapshot"] = {}
+                scope.pop("current_source_snapshot_json", None)
+            scopes.append(scope)
+        return scopes
+
+    def ensure_project_overview_scope(self, project_id: str) -> dict | None:
+        """Return or create the empty project-wide Hub scope without adding content."""
+        with self.session() as connection:
+            _execute(connection, "SELECT pg_advisory_xact_lock(hashtext(?))", (project_id,))
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            row = _execute(connection,
+                "SELECT id,name,created_at,updated_at FROM project_brief_scopes "
+                "WHERE project_id=? AND scope_type='project' LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if row:
+                return {**dict(row), "project_id": project_id, "scope_type": "project"}
+            now = _now()
+            scope = {
+                "id": str(uuid.uuid4()), "project_id": project_id,
+                "scope_type": "project", "name": "Project knowledge",
+                "created_at": now, "updated_at": now,
+            }
+            _execute(connection,
+                "INSERT INTO project_brief_scopes(id,project_id,scope_type,name,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (scope["id"], project_id, "project", scope["name"], now, now),
+            )
+            return scope
 
     def get_project_brief_scope(self, project_id: str, scope_id: str) -> dict | None:
         """Fetch one project-owned brief scope and its current version."""
@@ -949,16 +999,90 @@ class Database:
                 "WHERE s.project_id=? AND s.id=? ORDER BY v.version_number DESC",
                 (project_id, scope_id),
             ).fetchall()
-        return [dict(row) for row in rows]
+        versions = []
+        for row in rows:
+            version = dict(row)
+            try:
+                version["source_snapshot"] = json.loads(
+                    version.pop("source_snapshot_json", "{}") or "{}"
+                )
+            except (TypeError, json.JSONDecodeError):
+                version["source_snapshot"] = {}
+                version.pop("source_snapshot_json", None)
+            versions.append(version)
+        return versions
+
+    def get_project_knowledge_rollup_sources(self, project_id: str) -> dict | None:
+        """Return current feature/service pages and a compact API inventory snapshot."""
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            page_rows = _execute(connection,
+                "SELECT s.id,s.scope_type,s.name,v.id AS version_id,v.version_number,v.content "
+                "FROM project_brief_scopes s LEFT JOIN project_brief_versions v "
+                "ON v.scope_id=s.id AND v.is_current=TRUE "
+                "WHERE s.project_id=? AND s.scope_type IN ('feature','microservice') "
+                "ORDER BY s.scope_type,LOWER(s.name),s.id",
+                (project_id,),
+            ).fetchall()
+            collection_rows = _execute(connection,
+                "SELECT id,name FROM collections WHERE project_id=? ORDER BY LOWER(name),id",
+                (project_id,),
+            ).fetchall()
+            endpoint_rows = _execute(connection,
+                "SELECT id,collection_id,payload_json FROM endpoints WHERE project_id=? ORDER BY collection_id,id",
+                (project_id,),
+            ).fetchall()
+            link_rows = _execute(connection,
+                "SELECT feature_scope_id,microservice_scope_id FROM knowledge_hub_feature_services "
+                "WHERE project_id=? ORDER BY feature_scope_id,microservice_scope_id",
+                (project_id,),
+            ).fetchall()
+        pages = [dict(row) for row in page_rows]
+        inventories = {str(row["id"]): {
+            "id": str(row["id"]), "name": str(row["name"]), "endpoints": [],
+        } for row in collection_rows}
+        inventories.setdefault("__unassigned__", {
+            "id": "", "name": "Unassigned endpoints", "endpoints": [],
+        })
+        for row in endpoint_rows:
+            endpoint = self._decode(row["payload_json"])
+            collection_id = str(row["collection_id"] or "")
+            bucket_id = collection_id or "__unassigned__"
+            if bucket_id not in inventories:
+                inventories[bucket_id] = {
+                    "id": collection_id, "name": "Unassigned endpoints", "endpoints": [],
+                }
+            inventories[bucket_id]["endpoints"].append({
+                "id": str(row["id"]), "name": str(endpoint.get("name") or "Untitled request"),
+                "method": str(endpoint.get("method") or "GET").upper(),
+                "url": str(endpoint.get("url") or ""),
+            })
+        inventory = [item for item in inventories.values() if item["endpoints"] or item["id"]]
+        feature_services = [{
+            "feature_scope_id": str(row["feature_scope_id"]),
+            "microservice_scope_id": str(row["microservice_scope_id"]),
+        } for row in link_rows]
+        snapshot = {
+            "page_versions": [{"scope_id": str(item["id"]), "version_id": item.get("version_id")}
+                              for item in pages],
+            "api_inventory": inventory,
+            "feature_services": feature_services,
+        }
+        return {
+            "pages": pages, "api_inventory": inventory,
+            "feature_services": feature_services, "source_snapshot": snapshot,
+        }
 
     def save_project_brief_version(
         self, project_id: str, scope_id: str, content: str, source_thread_id: str | None = None,
+        source_snapshot: dict | None = None,
     ) -> dict | None:
         """Append a reviewed brief version and atomically make it current."""
         now = _now()
         version = {
             "id": str(uuid.uuid4()), "scope_id": scope_id, "content": content,
-            "source_thread_id": source_thread_id, "created_at": now,
+            "source_thread_id": source_thread_id, "source_snapshot": source_snapshot or {}, "created_at": now,
         }
         with self.session() as connection:
             scope = _execute(connection,
@@ -981,9 +1105,10 @@ class Database:
                 (scope_id,),
             )
             _execute(connection,
-                "INSERT INTO project_brief_versions(id,scope_id,version_number,content,is_current,source_thread_id,created_at) "
-                "VALUES(?,?,?,?,TRUE,?,?)",
-                (version["id"], scope_id, number, content, source_thread_id, now),
+                "INSERT INTO project_brief_versions(id,scope_id,version_number,content,is_current,source_thread_id,source_snapshot_json,created_at) "
+                "VALUES(?,?,?,?,TRUE,?,?,?)",
+                (version["id"], scope_id, number, content, source_thread_id,
+                 self._encode(version["source_snapshot"]), now),
             )
             _execute(connection,
                 "UPDATE project_brief_scopes SET updated_at=? WHERE id=? AND project_id=?",
@@ -1008,17 +1133,13 @@ class Database:
         return {**dict(version), "is_current": True}
 
     def get_current_project_brief_context(self, project_id: str, selected_scope_ids: list[str]) -> list[dict] | None:
-        """Return the project overview plus selected scopes at their current versions."""
+        """Return explicitly selected Hub scopes at their current versions."""
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
-            overview = _execute(connection,
-                "SELECT id FROM project_brief_scopes WHERE project_id=? AND scope_type='project' LIMIT 1",
-                (project_id,),
-            ).fetchone()
-            if not overview:
-                return None
-            selected_ids = list(dict.fromkeys([str(overview["id"]), *(str(item) for item in selected_scope_ids)]))
+            selected_ids = list(dict.fromkeys(str(item) for item in selected_scope_ids))
+            if not selected_ids:
+                return []
             rows = _execute(connection,
                 "SELECT s.id AS scope_id,s.scope_type,s.name AS scope_name,v.id AS version_id,"
                 "v.version_number,v.content,v.created_at FROM project_brief_scopes s "
@@ -2293,6 +2414,30 @@ class Database:
                 _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
             return bool(deleted)
 
+    def delete_test_cases(self, project_id: str, test_case_ids: list[str]) -> int | None:
+        """Delete an owned batch of cases and their execution history atomically."""
+        selected = list(dict.fromkeys(str(value) for value in test_case_ids))
+        if not selected:
+            raise ValueError("Select at least one test case to delete.")
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(connection,
+                "SELECT id FROM test_cases WHERE project_id=? AND id=ANY(?)", (project_id, selected),
+            ).fetchall()
+            if {str(row["id"]) for row in rows} != set(selected):
+                raise ValueError("One or more selected test cases were not found.")
+            _execute(connection,
+                "DELETE FROM executions WHERE project_id=? AND test_case_id=ANY(?)",
+                (project_id, selected),
+            )
+            deleted = _execute(connection,
+                "DELETE FROM test_cases WHERE project_id=? AND id=ANY(?)",
+                (project_id, selected),
+            ).rowcount
+            _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
+        return int(deleted)
+
     def clear_test_cases(self, project_id: str) -> bool:
         """Remove every saved case and its execution history from a project."""
         with self.session() as connection:
@@ -2498,12 +2643,16 @@ class Database:
         """Fetch a generation job without exposing its submitted payload."""
         with self.session() as connection:
             row = _execute(connection,
-                "SELECT payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
+                "SELECT id,payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
                 (project_id, job_id),
             ).fetchone()
         if row is None:
             return None
         job = self._decode(row["payload_json"])
+        # The table key is authoritative if an older or malformed payload has
+        # a stale embedded ID. This keeps the polling response aligned to its URL.
+        job["id"] = str(row["id"])
+        job["project_id"] = project_id
         return {key: value for key, value in job.items() if key != "payload"}
 
     def get_test_case_generation_job_payload(self, project_id: str, job_id: str) -> dict | None:
@@ -2851,7 +3000,8 @@ class Database:
         activity_types = (
             "extracted", "extraction_failed", "hub_page_created",
             "hub_feature_services_updated", "hub_draft_prepared",
-            "hub_draft_failed", "hub_update_saved", "hub_version_restored",
+            "hub_draft_failed", "hub_rollup_draft_prepared", "hub_rollup_draft_failed",
+            "hub_update_saved", "hub_version_restored",
         )
         placeholders = ",".join("?" for _ in activity_types)
         with self.session() as connection:

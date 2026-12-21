@@ -44,7 +44,7 @@ export default function ProfilePage() {
     <PageShell>
       <PageHeader
         title="Profile & Permissions"
-        description="Inspect your account identity, RBAC capabilities, and project-level access."
+        description="Review your account details and access to each project."
         actions={(
           <Link href="/workspace/change-password">
             <Button small icon="edit">Change password</Button>
@@ -71,7 +71,7 @@ export default function ProfilePage() {
                 <tbody className="divide-y divide-line-soft">
                   {[
                     { label: 'Manage users and global roles', allowed: profile.capabilities.manage_users },
-                    { label: 'Assign project ACL memberships', allowed: profile.capabilities.manage_project_acls },
+                    { label: 'Manage project permissions', allowed: profile.capabilities.manage_project_acls },
                     { label: 'Configure sidebar tools', allowed: profile.capabilities.manage_static_tools },
                     { label: 'Create projects', allowed: profile.capabilities.create_projects },
                   ].map((cap, index) => <tr key={cap.label}><td className="px-3 py-2.5 text-text-dim">{cap.label}</td><td className="px-3 py-2.5"><Badge tone={cap.allowed ? 'ok' : 'neutral'}>{cap.allowed ? 'Allowed' : 'Restricted'}</Badge></td>{index === 0 ? <td rowSpan={4} className="px-3 py-2.5 align-top whitespace-nowrap text-text-mute">{formatTimestamp(profile.created_at)}</td> : null}</tr>)}

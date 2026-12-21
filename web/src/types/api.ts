@@ -235,6 +235,7 @@ export interface TestCaseRevision {
   label: string;
   notes?: string;
   case_ids?: string[];
+  ordinal?: number;
   created_at?: string;
   [key: string]: unknown;
 }
@@ -459,6 +460,8 @@ export interface BriefScope {
   current_content?: string | null;
   current_version_created_at?: string | null;
   version_count?: number;
+  rollup_stale?: boolean;
+  current_source_snapshot?: Record<string, unknown>;
   microservice_scope_ids?: string[];
   related_feature_ids?: string[];
   created_at?: string;
@@ -474,6 +477,7 @@ export interface BriefVersion {
   content: string;
   source_thread_id?: string | null;
   draft_event_id?: string | null;
+  source_snapshot?: Record<string, unknown>;
   is_current?: boolean;
   created_at?: string;
   [key: string]: unknown;
@@ -493,6 +497,7 @@ export interface HubDraftPage {
   scope_type?: string;
   current_version_number?: number | null;
   current_content?: string;
+  source_snapshot?: Record<string, unknown>;
   draft: string;
   section_diffs?: SectionDiff[];
   prior_content_retained?: boolean;
@@ -505,7 +510,7 @@ export interface HubDraftPage {
 
 /** Envelope returned when the model prepares Hub page drafts from a thread. */
 export interface HubDraftResponse {
-  source_thread_id: string;
+  source_thread_id: string | null;
   draft_event_id?: string | null;
   pages: HubDraftPage[];
 }
