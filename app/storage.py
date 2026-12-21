@@ -2414,6 +2414,30 @@ class Database:
                 _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
             return bool(deleted)
 
+    def delete_test_cases(self, project_id: str, test_case_ids: list[str]) -> int | None:
+        """Delete an owned batch of cases and their execution history atomically."""
+        selected = list(dict.fromkeys(str(value) for value in test_case_ids))
+        if not selected:
+            raise ValueError("Select at least one test case to delete.")
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(connection,
+                "SELECT id FROM test_cases WHERE project_id=? AND id=ANY(?)", (project_id, selected),
+            ).fetchall()
+            if {str(row["id"]) for row in rows} != set(selected):
+                raise ValueError("One or more selected test cases were not found.")
+            _execute(connection,
+                "DELETE FROM executions WHERE project_id=? AND test_case_id=ANY(?)",
+                (project_id, selected),
+            )
+            deleted = _execute(connection,
+                "DELETE FROM test_cases WHERE project_id=? AND id=ANY(?)",
+                (project_id, selected),
+            ).rowcount
+            _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
+        return int(deleted)
+
     def clear_test_cases(self, project_id: str) -> bool:
         """Remove every saved case and its execution history from a project."""
         with self.session() as connection:

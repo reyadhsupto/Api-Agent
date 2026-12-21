@@ -12,7 +12,7 @@ import TestRunManager from '@/components/test-cases/TestRunManager';
 import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import {
   Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Modal, Notice, Select, Skeleton,
-  Spinner, Textarea, cx,
+  Textarea, cx,
 } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { useAsync } from '@/lib/hooks';
@@ -85,7 +85,8 @@ export default function TestCasesPage() {
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [manualBuilderOpen, setManualBuilderOpen] = useState(false);
   const [suiteManagerOpen, setSuiteManagerOpen] = useState(false);
-  const [deleteAllArmed, setDeleteAllArmed] = useState(false);
+  const [deleteAllOpen, setDeleteAllOpen] = useState(false);
+  const [deleteSelectedOpen, setDeleteSelectedOpen] = useState(false);
   const [testCollections, setTestCollections] = useState<Array<{ id: string; name: string }>>([]);
   const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> } | null>(null);
   const [pendingManualCase, setPendingManualCase] = useState<TestCase | null>(null);
@@ -215,15 +216,9 @@ export default function TestCasesPage() {
   /** Cases authored in this session that the project does not have yet. */
   const unsavedCount = generated.length;
 
-  /**
-   * Delete every case in the project after a two-step confirmation.
-   */
+  /** Delete every case after the user confirms the impact in a modal. */
   const deleteAll = async (): Promise<void> => {
     if (!projectId || cases.length === 0) return;
-    if (!deleteAllArmed) {
-      setDeleteAllArmed(true);
-      return;
-    }
     setBusy(true);
     setFlash(null);
     try {
@@ -234,7 +229,7 @@ export default function TestCasesPage() {
       setStatuses({});
       setQuestions([]);
       setSummary(null);
-      setDeleteAllArmed(false);
+      setDeleteAllOpen(false);
       await refreshProject();
       setFlash('Deleted all test cases in the project.');
     } catch (caught) {
@@ -250,7 +245,30 @@ export default function TestCasesPage() {
     ...(savedCases || []),
     ...generated.filter((item) => !knownCaseIds.has(item.id)),
   ];
-
+  const getAffectedRevisions = (items: TestCase[]) => {
+    const ids = new Set(items.map((item) => String(item.id)));
+    return revisions.filter((revision) => (
+      (revision.case_ids || []).some((caseId) => ids.has(String(caseId)))
+      || items.some((testCase) => testCase.revision_id === revision.id)
+    ));
+  };
+  const testCollectionNames = new Map(testCollections.map((item) => [item.id, item.name]));
+  const getAffectedCollections = (items: TestCase[]) => {
+    const names = new Map<string, string>();
+    items.forEach((testCase) => {
+      if (testCase.test_collection_id || testCase.test_collection_name) {
+        const id = String(testCase.test_collection_id || testCase.test_collection_name);
+        names.set('suite:' + id, testCase.test_collection_name || testCollectionNames.get(id) || id);
+      }
+      if (testCase.case_collection_id || testCase.case_collection_name) {
+        const id = String(testCase.case_collection_id || testCase.case_collection_name);
+        names.set('general:' + id, testCase.case_collection_name || id);
+      }
+    });
+    return names;
+  };
+  const affectedRevisions = getAffectedRevisions(savedCases || []);
+  const affectedCollections = getAffectedCollections(savedCases || []);
   const matchesCollection = (item: TestCase): boolean => {
     if (collectionFilter.startsWith('general:')) {
       return item.case_kind === 'general'
@@ -317,6 +335,37 @@ export default function TestCasesPage() {
     item.revision_id
     && latestRevisionByGroup.get(revisionGroupKey(item)) !== item.revision_id,
   );
+  const selectedCases = cases.filter((item) => selected.includes(item.id));
+  const selectedHistoricalCases = selectedCases.filter(isHistoricalCase);
+  const selectedAffectedRevisions = getAffectedRevisions(selectedCases);
+  const selectedAffectedCollections = getAffectedCollections(selectedCases);
+  /** Delete only the selected current cases in one backend transaction. */
+  const deleteSelectedCases = async (): Promise<void> => {
+    if (!projectId || selectedCases.length === 0 || selectedHistoricalCases.length > 0) return;
+    const selectedIds = selectedCases.map((item) => item.id);
+    const selectedIdSet = new Set(selectedIds);
+    setBusy(true);
+    setFlash(null);
+    try {
+      const result = await api.post<{ deleted_count: number }>(
+        '/api/v1/projects/' + projectId + '/test-cases/bulk-delete',
+        { test_case_ids: selectedIds },
+      );
+      setGenerated((previous) => previous.filter((item) => !selectedIdSet.has(item.id)));
+      setSelected((previous) => previous.filter((id) => !selectedIdSet.has(id)));
+      setExpanded((previous) => previous.filter((id) => !selectedIdSet.has(id)));
+      setStatuses((previous) => Object.fromEntries(
+        Object.entries(previous).filter(([id]) => !selectedIdSet.has(id)),
+      ));
+      setDeleteSelectedOpen(false);
+      await refreshProject();
+      setFlash('Deleted ' + formatCount(result.deleted_count, 'case') + '.');
+    } catch (caught) {
+      setFlash(caught instanceof Error ? caught.message : 'Could not delete the selected cases.');
+    } finally {
+      setBusy(false);
+    }
+  };
   const isReadOnly = revisionFilter !== 'latest'
     && revisionFilter !== 'all'
     && revisionFilter !== 'unversioned'
@@ -1085,6 +1134,15 @@ export default function TestCasesPage() {
               </Button>
               <Button
                 small
+                tone="danger"
+                icon="trash"
+                disabled={busy || selectedCases.length === 0}
+                onClick={() => setDeleteSelectedOpen(true)}
+              >
+                {'Delete selected (' + String(selectedCases.length) + ')'}
+              </Button>
+              <Button
+                small
                 icon="save"
                 disabled={busy || isReadOnly || visibleCases.every(isHistoricalCase)}
                 onClick={() => void saveAll()}
@@ -1104,10 +1162,10 @@ export default function TestCasesPage() {
                 tone="danger"
                 icon="trash"
                 disabled={busy || cases.length === 0}
-                title="Delete every test case in this project. Click again to confirm."
-                onClick={() => void deleteAll()}
+                title="Delete every test case in this project."
+                onClick={() => setDeleteAllOpen(true)}
               >
-                {deleteAllArmed ? 'Confirm Delete All' : 'Delete All'}
+                Delete All
               </Button>
               <span className="ml-auto text-[10.5px] font-semibold text-text-mute">
                 {progress
@@ -1257,6 +1315,129 @@ export default function TestCasesPage() {
       description={progress ? `Completed ${progress.done} of ${progress.total} cases. Outcomes are saved as each case finishes.` : 'Running selected requests and recording their results.'}
       onClose={() => setRunProgressVisible(false)}
     />
+    <Modal
+      open={deleteSelectedOpen}
+      title="Delete selected test cases?"
+      description={'This permanently removes ' + formatCount(selectedCases.length, 'selected case') + ' and their execution history.'}
+      onClose={() => {
+        if (!busy) setDeleteSelectedOpen(false);
+      }}
+      footer={(
+        <>
+          <Button small disabled={busy} onClick={() => setDeleteSelectedOpen(false)}>
+            Cancel
+          </Button>
+          <Button
+            small
+            tone="dangerSolid"
+            icon="trash"
+            loading={busy}
+            disabled={selectedCases.length === 0 || selectedHistoricalCases.length > 0}
+            onClick={() => void deleteSelectedCases()}
+          >
+            Delete selected
+          </Button>
+        </>
+      )}
+    >
+      {selectedHistoricalCases.length > 0 ? (
+        <Notice tone="warn">
+          {formatCount(selectedHistoricalCases.length, 'selected case') + ' belong to older read-only revisions. Deselect those cases to continue.'}
+        </Notice>
+      ) : null}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <section className="rounded-md border border-line bg-panel-alt px-3 py-2">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">
+            {'Selected cases · ' + String(selectedCases.length)}
+          </p>
+          <ul className="aa-scroll mt-1 max-h-36 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Selected case names">
+            {selectedCases.map((item) => (
+              <li key={item.id} className="truncate" title={item.name}>{item.name || 'Untitled case'}</li>
+            ))}
+          </ul>
+        </section>
+        <div className="flex flex-col gap-2">
+          <section className="rounded-md border border-line bg-panel-alt px-3 py-2">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">
+              {'Affected revisions · ' + String(selectedAffectedRevisions.length)}
+            </p>
+            <ul className="aa-scroll mt-1 max-h-16 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Selected cases affected revisions">
+              {selectedAffectedRevisions.map((revision) => (
+                <li key={revision.id} className="truncate" title={revision.label}>
+                  {revision.label || 'Revision ' + String(revision.ordinal || '')}
+                </li>
+              ))}
+              {selectedAffectedRevisions.length === 0 ? <li>None</li> : null}
+            </ul>
+          </section>
+          <section className="rounded-md border border-line bg-panel-alt px-3 py-2">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">
+              {'Affected collections · ' + String(selectedAffectedCollections.size)}
+            </p>
+            <ul className="aa-scroll mt-1 max-h-16 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Selected cases affected collections">
+              {[...selectedAffectedCollections.entries()].map(([key, name]) => (
+                <li key={key} className="truncate" title={name}>{name}</li>
+              ))}
+              {selectedAffectedCollections.size === 0 ? <li>None</li> : null}
+            </ul>
+          </section>
+        </div>
+      </div>
+      <p className="mt-2 text-[10.5px] text-text-mute">
+        Revision and collection records remain; only these cases and their execution history are deleted.
+      </p>
+    </Modal>
+    <Modal
+      open={deleteAllOpen}
+      title="Delete all test cases?"
+      description="This permanently removes the project’s test cases and execution history. Revision and test collection records remain, but their associated cases will be removed."
+      onClose={() => {
+        if (!busy) setDeleteAllOpen(false);
+      }}
+      footer={(
+        <>
+          <Button small disabled={busy} onClick={() => setDeleteAllOpen(false)}>
+            Cancel
+          </Button>
+          <Button small tone="dangerSolid" icon="trash" loading={busy} onClick={() => void deleteAll()}>
+            Delete
+          </Button>
+        </>
+      )}
+    >
+      {selectedCases.length > 0 ? (
+        <Notice tone="info">
+          {formatCount(selectedCases.length, 'case') + ' selected. Delete All affects every case in the project, not only selected cases.'}
+        </Notice>
+      ) : null}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" aria-label="Deletion impact">
+        <div className="rounded-md border border-line bg-panel-alt px-3 py-2">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Test cases</p>
+          <p className="mt-1 text-lg font-bold tabular-nums text-text">{String(cases.length)}</p>
+        </div>
+        <div className="rounded-md border border-line bg-panel-alt px-3 py-2">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Affected revisions</p>
+          <p className="mt-1 text-lg font-bold tabular-nums text-text">{String(affectedRevisions.length)}</p>
+          <ul className="aa-scroll mt-1 max-h-24 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Affected revision names">
+            {affectedRevisions.length ? affectedRevisions.map((revision) => (
+              <li key={revision.id} className="truncate" title={revision.label}>
+                {revision.label || 'Revision ' + String(revision.ordinal || '')}
+              </li>
+            )) : <li>None</li>}
+          </ul>
+        </div>
+        <div className="rounded-md border border-line bg-panel-alt px-3 py-2">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Affected collections</p>
+          <p className="mt-1 text-lg font-bold tabular-nums text-text">{String(affectedCollections.size)}</p>
+          <ul className="aa-scroll mt-1 max-h-24 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Affected collection names">
+            {[...affectedCollections.entries()].map(([key, name]) => (
+              <li key={key} className="truncate" title={name}>{name}</li>
+            ))}
+            {affectedCollections.size === 0 ? <li>None</li> : null}
+          </ul>
+        </div>
+      </div>
+    </Modal>
     <Modal
       open={Boolean(pendingManualCase)}
       title="Manual test case required"

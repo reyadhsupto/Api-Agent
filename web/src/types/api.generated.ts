@@ -231,6 +231,11 @@ export interface TestCaseGenerationJobRequest {
   payload: Record<string, unknown>;
 }
 
+/** Saved test cases selected for one confirmed bulk deletion. */
+export interface TestCaseBulkDeleteRequest {
+  test_case_ids: string[];
+}
+
 /** Inputs for generating a complete new release revision from saved cases. */
 export interface TestCaseRevisionRequest {
   source_activity_id: string;

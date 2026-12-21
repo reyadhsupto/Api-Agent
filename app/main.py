@@ -43,6 +43,7 @@ from app.schemas import (
     FlowDiscoveryRequest,
     DiscoveredFlowGenerateRequest,
     TestCaseRevisionRequest,
+    TestCaseBulkDeleteRequest,
     GenerationFollowUpRequest,
     ManualTestResultRequest,
     ProjectChatThreadRequest,
@@ -4850,6 +4851,31 @@ def clear_test_cases(project_id: str) -> dict:
     if not database.clear_test_cases(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     return {"message": "Test cases cleared"}
+
+
+@app.post("/api/v1/projects/{project_id}/test-cases/bulk-delete")
+def delete_selected_test_cases(project_id: str, request: TestCaseBulkDeleteRequest) -> dict:
+    """Delete an explicitly selected set of current cases and their executions."""
+    project = database.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    selected_ids = list(dict.fromkeys(request.test_case_ids))
+    cases_by_id = {str(item.get("id")): item for item in project.get("test_cases", [])}
+    missing_ids = [case_id for case_id in selected_ids if case_id not in cases_by_id]
+    if missing_ids:
+        raise HTTPException(status_code=404, detail="One or more selected test cases were not found.")
+    if any(_is_historical_revision_case(project, cases_by_id[case_id]) for case_id in selected_ids):
+        raise HTTPException(
+            status_code=409,
+            detail="Historical revision cases are read-only. Deselect them before deleting selected cases.",
+        )
+    try:
+        deleted_count = database.delete_test_cases(project_id, selected_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if deleted_count is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return {"message": "Selected test cases deleted.", "deleted_count": deleted_count}
 
 
 @app.delete("/api/v1/projects/{project_id}/test-cases/{test_case_id}")

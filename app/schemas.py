@@ -203,6 +203,12 @@ class TestCaseGenerationJobRequest(BaseModel):
     payload: dict
 
 
+class TestCaseBulkDeleteRequest(BaseModel):
+    """Saved test-case IDs to delete together after explicit confirmation."""
+
+    test_case_ids: list[str] = Field(min_length=1)
+
+
 class TestCaseRevisionRequest(BaseModel):
     """Inputs for generating a complete new release revision from saved cases."""
 
