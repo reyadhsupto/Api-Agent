@@ -4590,7 +4590,7 @@ def _run_test_case_generation_job(project_id: str, job_id: str) -> None:
                 project_id, TestCaseRevisionRequest.model_validate(body),
             )
         elif mode == "FollowUp":
-            response = follow_up_generation_activity(
+            response = follow_up_generation(
                 project_id, GenerationFollowUpRequest.model_validate(body),
             )
         else:
