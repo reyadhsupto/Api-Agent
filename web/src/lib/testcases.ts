@@ -114,14 +114,21 @@ export async function answerClarifications(
  * @param testCase - Case to send, including edited assertions.
  * @returns Execution result with request, response, and assertion detail.
  */
-export async function executeCase(projectId: string, testCase: TestCase): Promise<ExecutionResult> {
+export async function executeCase(projectId: string, testCase: TestCase, files: Record<string, File> = {}): Promise<ExecutionResult> {
   const assertions = testCase.case_kind === 'general' ? {} : testCase.assertions;
-  return api.post<ExecutionResult>('/api/v1/test-cases/execute', {
+  const payload = {
     test_case_id: testCase.id,
     project_id: projectId,
     test_case: testCase,
     assertions,
-  }, { timeoutMs: LLM_TIMEOUT_MS });
+  };
+  if (Object.keys(files).length === 0) {
+    return api.post<ExecutionResult>('/api/v1/test-cases/execute', payload, { timeoutMs: LLM_TIMEOUT_MS });
+  }
+  const form = new FormData();
+  form.append('request', JSON.stringify(payload));
+  for (const [fieldId, file] of Object.entries(files)) form.append('upload_' + fieldId, file, file.name);
+  return api.post<ExecutionResult>('/api/v1/test-cases/execute/multipart', form, { timeoutMs: LLM_TIMEOUT_MS });
 }
 
 /**

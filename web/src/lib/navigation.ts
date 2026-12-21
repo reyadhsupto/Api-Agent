@@ -13,6 +13,7 @@ export interface WorkspaceModule {
 export const WORKSPACE_MODULES: WorkspaceModule[] = [
   { href: '/workspace/api', label: 'API Workspace', icon: 'plug', hint: 'Compose and send requests', body: 'Create collections, compose requests, inspect responses, and import API definitions.' },
   { href: '/workspace/test-cases', label: 'Test Cases', icon: 'flask', hint: 'Generate and run suites', body: 'Generate independent cases and flows, write manual scenarios, and execute tests.' },
+  { href: '/workspace/test-suites', label: 'Test Suites', icon: 'layers', hint: 'Build reusable test sets', body: 'Assemble ordered cases from collections, revisions, and existing suites.' },
   { href: '/workspace/test-plans', label: 'Test Plans', icon: 'layers', hint: 'Plan scope and execution', body: 'Combine requirements and cases from collections, revisions, and suites into a plan.' },
   { href: '/workspace/runs', label: 'Test Runs', icon: 'play', hint: 'Execution progress and history', body: 'Track run progress, manual checkpoints, outcomes, and execution history.' },
   { href: '/workspace/bugs', label: 'Bug Reports', icon: 'alert', hint: 'Track QA findings', body: 'Record reproducible defects, severity, priority, status, and related cases.' },

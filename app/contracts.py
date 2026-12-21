@@ -367,17 +367,41 @@ def _openapi_endpoints(document: dict, source_id: str, base_url_override: str = 
                     headers[name] = str(header_value)
                     request_fields.append({"name": name, "path": name, "target": f"headers.{name}", "in": "header"})
             request_body = _resolve_ref(document, operation.get("requestBody", {}) or {})
+            body_type = "json"
+            body_fields = []
             if swagger:
                 body_parameter = next((parameter for parameter in parameters.values() if parameter.get("in") == "body"), None)
                 body_schema = body_parameter.get("schema", {}) if body_parameter else {}
             else:
-                body_schema = (((request_body.get("content") or {}).get("application/json") or {}).get("schema") or {})
+                content_types = request_body.get("content") or {}
+                body_media_type = next((candidate for candidate in (
+                    "application/json", "application/x-www-form-urlencoded", "multipart/form-data", "text/plain", "application/xml"
+                ) if candidate in content_types), "application/json")
+                body_content = content_types.get(body_media_type) or {}
+                body_schema = body_content.get("schema") or {}
+                if body_media_type == "application/x-www-form-urlencoded":
+                    body_type = "urlencoded"
+                elif body_media_type == "multipart/form-data":
+                    body_type = "multipart"
+                elif body_media_type == "text/plain":
+                    body_type = "text"
+                elif "xml" in body_media_type:
+                    body_type = "xml"
             body_schema = _resolve_ref(document, body_schema)
             request_fields.extend(
                 {"name": field["name"], "path": field["path"], "target": "request.body." + field["path"], "in": "body"}
                 for field in _schema_fields(document, body_schema)
             )
-            body = _schema_example(document, body_schema)
+            body = _schema_example(document, body_schema) if body_type == "json" else None
+            if body_type in {"urlencoded", "multipart"}:
+                properties = body_schema.get("properties") or {}
+                for field_name, raw_field_schema in properties.items():
+                    field_schema = _resolve_ref(document, raw_field_schema)
+                    example = field_schema.get("example", field_schema.get("default", ""))
+                    body_fields.append({
+                        "id": str(uuid.uuid4()), "key": field_name, "value": "" if field_schema.get("format") == "binary" else str(example or ""),
+                        "enabled": True, "kind": "file" if field_schema.get("format") == "binary" else "text",
+                    })
             if not swagger:
                 body_content = (request_body.get("content") or {}).get("application/json") or {}
                 if "example" in body_content:
@@ -413,7 +437,8 @@ def _openapi_endpoints(document: dict, source_id: str, base_url_override: str = 
                 "id": str(uuid.uuid4()), "name": operation.get("summary") or operation_id,
                 "method": method_lower.upper(), "url": _make_url(operation_base, path),
                 "headers": headers, "query_params": query_params, "body": body,
-                "include_body": body is not None, "include": False, "include_for_generation": False,
+                "body_type": body_type, "body_fields": body_fields,
+                "include_body": body is not None or bool(body_fields), "include": False, "include_for_generation": False,
                 "deprecated": bool(operation.get("deprecated", False)),
                 "source_excerpt": description,
                 "contract": {"source_id": source_id, "source_format": source_format,
@@ -501,7 +526,20 @@ def _postman_endpoints(document: dict, source_id: str, base_url_override: str = 
             if isinstance(request, dict):
                 url, query, unresolved = _postman_url(request, variables, base_url_override)
                 body_data = request.get("body", {}) or {}
-                body = body_data.get("raw") if body_data.get("mode") == "raw" else None
+                postman_mode = body_data.get("mode")
+                body_type = "urlencoded" if postman_mode == "urlencoded" else "multipart" if postman_mode == "formdata" else "json"
+                body_fields = []
+                if postman_mode in {"urlencoded", "formdata"}:
+                    source_fields = body_data.get(postman_mode) or []
+                    body_fields = [{
+                        "id": str(uuid.uuid4()), "key": row.get("key", ""),
+                        "value": str(row.get("value", "") or ""), "enabled": not row.get("disabled", False),
+                        "kind": "file" if row.get("type") == "file" else "text",
+                        **({"filename": row.get("src", "")} if row.get("type") == "file" and row.get("src") else {}),
+                    } for row in source_fields if isinstance(row, dict) and row.get("key")]
+                    body = None
+                else:
+                    body = body_data.get("raw") if postman_mode == "raw" else None
                 if isinstance(body, str):
                     try:
                         body = json.loads(body)
@@ -517,7 +555,8 @@ def _postman_endpoints(document: dict, source_id: str, base_url_override: str = 
                     "id": str(uuid.uuid4()), "name": f"{folder}{name}" if folder else name,
                     "method": str(request.get("method", "GET")).upper(), "url": url,
                     "headers": headers, "query_params": query, "body": body,
-                    "include_body": body is not None and not body_data.get("disabled", False),
+                    "body_type": body_type, "body_fields": body_fields,
+                    "include_body": (body is not None or bool(body_fields)) and not body_data.get("disabled", False),
                     "include": False, "include_for_generation": False,
                     "source_excerpt": "",
                     "contract": {"source_id": source_id, "source_format": "postman21"},

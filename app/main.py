@@ -90,12 +90,35 @@ from app.executor import (
     execute_flow_test_case,
     evaluate_request_assertions,
     interpolate_request,
+    http_body_kwargs,
 )
 # Load environment variables from .env file
 load_dotenv()
 from app.storage import Database
 
 logger = logging.getLogger(__name__)
+
+
+async def _read_http_payload(http_request: Request) -> tuple[dict, dict]:
+    """Read JSON or transient multipart-envelope request data and file bytes."""
+    if "multipart/form-data" not in (http_request.headers.get("content-type") or "").lower():
+        payload = await http_request.json()
+        return (payload if isinstance(payload, dict) else {}), {}
+    form = await http_request.form()
+    raw = form.get("request")
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=422, detail="Multipart request is missing its JSON request field.")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail="Multipart request metadata is invalid JSON.") from exc
+    files = {}
+    for name, item in form.multi_items():
+        if name.startswith("upload_") and hasattr(item, "read") and hasattr(item, "filename"):
+            files[name.removeprefix("upload_")] = (
+                item.filename or "upload.bin", await item.read(), item.content_type or "application/octet-stream",
+            )
+    return (payload if isinstance(payload, dict) else {}), files
 
 
 @lru_cache(maxsize=1)
@@ -685,6 +708,8 @@ def _effective_request(request_data: dict) -> dict:
     request["query_params"] = _enabled_values(request.get("query_params", {}))
     if request.get("include_body") is False:
         request["body"] = None
+        request["body_type"] = None
+        request["body_fields"] = []
     for key in ("collection_id", "include_for_generation", "include_body"):
         request.pop(key, None)
     return request
@@ -748,7 +773,23 @@ def _postman_collection(collection: dict) -> dict:
             ],
             "url": url_value,
         }
-        if saved.get("body") is not None:
+        if saved.get("body_type") in {"urlencoded", "multipart"}:
+            fields = [field for field in saved.get("body_fields", []) if isinstance(field, dict)]
+            postman_request["body"] = {
+                "mode": "urlencoded" if saved.get("body_type") == "urlencoded" else "formdata",
+                "urlencoded" if saved.get("body_type") == "urlencoded" else "formdata": [
+                    {
+                        "key": field.get("key", ""),
+                        "value": field.get("value", "") if field.get("kind") != "file" else field.get("filename", ""),
+                        "type": "file" if field.get("kind") == "file" else "text",
+                        "disabled": not field.get("enabled", True),
+                        **({"description": field["description"]} if field.get("description") else {}),
+                    }
+                    for field in fields
+                ],
+                "disabled": not saved.get("include_body", True),
+            }
+        elif saved.get("body") is not None:
             body = saved["body"]
             postman_request["body"] = {
                 "mode": "raw",
@@ -3315,6 +3356,164 @@ def delete_project_test_run(project_id: str, run_id: str) -> dict:
     return {"message": "Test run deleted"}
 
 
+# Upload bytes live only in this API process while a run is active, including
+# while a General case waits for a manual decision. They are never persisted.
+_EXECUTION_RUN_FILES: dict[str, dict] = {}
+
+
+def _persist_execution_job(project_id: str, run: dict) -> dict:
+    """Persist the complete state of one project-scoped execution job."""
+    saved = database.save_workspace_record(project_id, "test-execution-runs", run)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return saved
+
+
+def _execution_timestamp() -> str:
+    """Return a UTC ISO-8601 timestamp for execution-run progress records."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _continue_execution_job(project_id: str, run_id: str, execution_files: dict | None = None) -> None:
+    """Execute a persisted run until completion or a General-case checkpoint.
+
+    Case membership and case definitions are copied when a run starts. This
+    keeps edits made during a long run from changing what that run executes.
+    """
+    rows = database.list_workspace_records(project_id, "test-execution-runs") or []
+    run = next((item for item in rows if item.get("id") == run_id), None)
+    if run is None or run.get("status") not in {"queued", "running"}:
+        return
+    run_files = execution_files if execution_files is not None else _EXECUTION_RUN_FILES.get(run_id, {})
+    run["status"] = "running"
+    _persist_execution_job(project_id, run)
+    snapshots = run.get("case_snapshots") if isinstance(run.get("case_snapshots"), dict) else {}
+    outcomes = list(run.get("outcomes") or [])
+    case_ids = list(run.get("case_ids") or [])
+    index = int(run.get("next_index") or 0)
+    while index < len(case_ids):
+        case_id = str(case_ids[index])
+        test_case = snapshots.get(case_id)
+        if not isinstance(test_case, dict):
+            outcomes.append({"test_case_id": case_id, "status": "error", "error": "Saved case snapshot is missing."})
+            index += 1
+        elif test_case.get("case_kind") == "general":
+            run.update({"status": "waiting_manual", "next_index": index,
+                        "waiting_case_id": case_id, "outcomes": outcomes,
+                        "completed": len(outcomes), "updated_at": _execution_timestamp()})
+            _persist_execution_job(project_id, run)
+            return
+        else:
+            try:
+                result = _execute_test_case_data({
+                    "project_id": project_id, "test_case_id": case_id,
+                    "test_case": test_case,
+                    "allow_superseded_snapshot": True,
+                }, run_files)
+                outcomes.append({
+                    "test_case_id": case_id, "status": result.get("status", "error"),
+                    "http_status": result.get("response_status"),
+                    "elapsed_ms": result.get("latency_ms"),
+                    "assertions_passed": result.get("assertions_passed"),
+                    "steps": result.get("step_results", []),
+                })
+            except Exception as exc:
+                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                outcomes.append({"test_case_id": case_id, "status": "error", "error": str(detail)})
+            index += 1
+        run.update({"status": "running", "next_index": index, "outcomes": outcomes,
+                    "completed": len(outcomes), "updated_at": _execution_timestamp()})
+        _persist_execution_job(project_id, run)
+    failed = any(item.get("status") in {"failed", "error"} for item in outcomes)
+    run.update({"status": "failed" if failed else "passed", "next_index": index,
+                "outcomes": outcomes, "completed": len(outcomes),
+                "waiting_case_id": None, "finished_at": _execution_timestamp()})
+    _persist_execution_job(project_id, run)
+    _EXECUTION_RUN_FILES.pop(run_id, None)
+
+
+@app.post("/api/v1/projects/{project_id}/test-execution-runs")
+async def start_project_execution_run(
+    project_id: str, http_request: Request, background_tasks: BackgroundTasks,
+) -> dict:
+    """Start a backend-owned run from one or more suites and an optional plan."""
+    request, execution_files = await _read_http_payload(http_request)
+    if database.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    suite_ids = request.get("suite_ids", [])
+    plan_id = request.get("plan_id")
+    if not isinstance(suite_ids, list) or not all(isinstance(item, str) for item in suite_ids):
+        raise HTTPException(status_code=422, detail="suite_ids must be a list of suite IDs.")
+    suites = {item["id"]: item for item in (database.list_test_runs(project_id) or [])}
+    missing = [item for item in suite_ids if item not in suites]
+    if missing:
+        raise HTTPException(status_code=404, detail="One or more selected suites were not found.")
+    plan = None
+    if plan_id:
+        plans = database.list_workspace_records(project_id, "test-plans") or []
+        plan = next((item for item in plans if item.get("id") == plan_id), None)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Test Plan not found.")
+    ordered_ids = list(dict.fromkeys(
+        [case_id for suite_id in suite_ids for case_id in suites[suite_id].get("case_ids", [])]
+        + (plan.get("case_ids", []) if plan else [])
+    ))
+    if not ordered_ids:
+        raise HTTPException(status_code=422, detail="Choose at least one non-empty suite or Test Plan.")
+    snapshots: dict[str, dict] = {}
+    for case_id in ordered_ids:
+        found = database.find_test_case(case_id, project_id)
+        if found is None:
+            raise HTTPException(status_code=409, detail=f"Case {case_id} is no longer available.")
+        _, test_case = found
+        snapshots[case_id] = copy.deepcopy(test_case)
+    run_id = str(uuid.uuid4())
+    run = {
+        "id": run_id, "name": str(request.get("name") or "Test run").strip() or "Test run",
+        "status": "queued", "total": len(ordered_ids), "completed": 0,
+        "case_ids": ordered_ids, "case_snapshots": snapshots, "next_index": 0,
+        "outcomes": [], "suite_ids": suite_ids, "suite_names": [suites[item]["name"] for item in suite_ids],
+        "plan_id": plan_id, "plan_name": plan.get("name") if plan else None,
+    }
+    saved = _persist_execution_job(project_id, run)
+    if execution_files:
+        _EXECUTION_RUN_FILES[run_id] = execution_files
+    background_tasks.add_task(_continue_execution_job, project_id, run_id, execution_files)
+    return saved
+
+
+@app.get("/api/v1/projects/{project_id}/test-execution-runs/{run_id}")
+def get_project_execution_run(project_id: str, run_id: str) -> dict:
+    """Return the latest durable state of one project execution run."""
+    if database.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    rows = database.list_workspace_records(project_id, "test-execution-runs") or []
+    run = next((item for item in rows if item.get("id") == run_id), None)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Test run not found")
+    return run
+
+
+@app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/manual-result")
+def record_run_manual_checkpoint(
+    project_id: str, run_id: str, request: ManualTestResultRequest, background_tasks: BackgroundTasks,
+) -> dict:
+    """Record a General-case checkpoint and resume its remaining run cases."""
+    run = get_project_execution_run(project_id, run_id)
+    case_id = str(run.get("waiting_case_id") or "")
+    if run.get("status") != "waiting_manual" or not case_id:
+        raise HTTPException(status_code=409, detail="This run is not waiting for that General case.")
+    result = mark_manual_test_result(project_id, case_id, request, allow_superseded_snapshot=True)
+    outcomes = list(run.get("outcomes") or [])
+    outcomes.append({"test_case_id": case_id, "status": result["status"],
+                     "failure_reason": result.get("failure_reason"), "manual_result": True})
+    run.update({"status": "queued", "next_index": int(run.get("next_index") or 0) + 1,
+                "outcomes": outcomes, "completed": len(outcomes), "waiting_case_id": None})
+    _persist_execution_job(project_id, run)
+    background_tasks.add_task(_continue_execution_job, project_id, run_id)
+    return run
+
+
 # Project QA records use a shared JSON-backed repository table. Keep the record
 # types allowlisted here so callers cannot address internal database categories.
 _WORKSPACE_RECORD_TYPES = {
@@ -4042,9 +4241,8 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
     return {"test_cases": test_cases, "clarification_questions": trace.get("clarification_questions", []), "coverage_summary": trace.get("coverage_summary"), "activity": activity}
 
 
-@app.post("/api/v1/http/send")
-def send_api_request(request: ApiRequest) -> dict:
-    """Send one ad hoc HTTP request with variable interpolation and return response details."""
+def _send_api_request_data(request: ApiRequest, files: dict) -> dict:
+    """Send one parsed API request, optionally including transient upload bytes."""
     variables = _resolve_project_variables(request.project_id, request.collection_id)
     resolved = interpolate_request(request.model_dump(), variables)
     url = str(resolved.get("url") or "")
@@ -4054,16 +4252,21 @@ def send_api_request(request: ApiRequest) -> dict:
         raise HTTPException(status_code=400, detail="Unsupported HTTP method.")
     started = time.perf_counter()
     try:
-        body = resolved.get("body")
+        outbound_headers = resolved.get("headers") or {}
+        if resolved.get("body_type") in {"multipart", "urlencoded"}:
+            outbound_headers = {key: value for key, value in outbound_headers.items() if str(key).lower() != "content-type"}
+        if resolved.get("body_type") == "urlencoded":
+            outbound_headers["Content-Type"] = "application/x-www-form-urlencoded"
         response = requests.request(
             method,
             url,
-            headers=resolved.get("headers") or {},
+            headers=outbound_headers,
             params=resolved.get("query_params") or {},
-            json=body if isinstance(body, (dict, list)) else None,
-            data=body if isinstance(body, str) else None,
+            **http_body_kwargs(resolved, files),
             timeout=request.timeout_seconds,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except requests.RequestException as exc:
         raise HTTPException(status_code=502, detail=f"Request failed: {exc}") from exc
     return {
@@ -4075,9 +4278,21 @@ def send_api_request(request: ApiRequest) -> dict:
     }
 
 
-@app.post("/api/v1/http/execute-assertions")
-def execute_http_assertions(request: HttpAssertionExecutionRequest) -> dict:
-    """Send one temporary HTTP request and evaluate supplied assertions."""
+@app.post("/api/v1/http/send")
+def send_api_request(request: ApiRequest) -> dict:
+    """Send one JSON request through the backend proxy."""
+    return _send_api_request_data(request, {})
+
+
+@app.post("/api/v1/http/send/multipart")
+async def send_api_request_multipart(http_request: Request) -> dict:
+    """Send request metadata and transient file uploads through the proxy."""
+    payload, files = await _read_http_payload(http_request)
+    return _send_api_request_data(ApiRequest.model_validate(payload), files)
+
+
+def _execute_http_assertions_data(request: HttpAssertionExecutionRequest, files: dict) -> dict:
+    """Send a temporary request and evaluate assertions with optional uploads."""
     api_request = request.request
     variables = _resolve_project_variables(api_request.project_id, api_request.collection_id)
     resolved = interpolate_request(api_request.model_dump(), variables)
@@ -4089,16 +4304,21 @@ def execute_http_assertions(request: HttpAssertionExecutionRequest) -> dict:
 
     started = time.perf_counter()
     try:
-        body = resolved.get("body")
+        outbound_headers = resolved.get("headers") or {}
+        if resolved.get("body_type") in {"multipart", "urlencoded"}:
+            outbound_headers = {key: value for key, value in outbound_headers.items() if str(key).lower() != "content-type"}
+        if resolved.get("body_type") == "urlencoded":
+            outbound_headers["Content-Type"] = "application/x-www-form-urlencoded"
         response = requests.request(
             method,
             url,
-            headers=resolved.get("headers") or {},
+            headers=outbound_headers,
             params=resolved.get("query_params") or {},
-            json=body if isinstance(body, (dict, list)) else None,
-            data=body if isinstance(body, str) else None,
+            **http_body_kwargs(resolved, files),
             timeout=api_request.timeout_seconds,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except requests.RequestException as exc:
         raise HTTPException(status_code=502, detail=f"Request failed: {exc}") from exc
 
@@ -4114,6 +4334,19 @@ def execute_http_assertions(request: HttpAssertionExecutionRequest) -> dict:
         "assertion_results": assertion_result["results"],
         "assertions_passed": assertion_result["passed"],
     }
+
+
+@app.post("/api/v1/http/execute-assertions")
+def execute_http_assertions(request: HttpAssertionExecutionRequest) -> dict:
+    """Send one JSON request and evaluate supplied assertions."""
+    return _execute_http_assertions_data(request, {})
+
+
+@app.post("/api/v1/http/execute-assertions/multipart")
+async def execute_http_assertions_multipart(http_request: Request) -> dict:
+    """Send request metadata and transient file uploads, then evaluate assertions."""
+    payload, files = await _read_http_payload(http_request)
+    return _execute_http_assertions_data(HttpAssertionExecutionRequest.model_validate(payload), files)
 
 
 @app.post("/api/v1/projects/{project_id}/endpoints")
@@ -5025,13 +5258,14 @@ def _validate_editable_test_case(test_case: dict) -> None:
 @app.post("/api/v1/projects/{project_id}/test-cases/{test_case_id}/manual-result")
 def mark_manual_test_result(
     project_id: str, test_case_id: str, request: ManualTestResultRequest,
+    allow_superseded_snapshot: bool = False,
 ) -> dict:
     """Append a manual outcome and optional failure reason for a general case."""
     found = database.find_test_case(test_case_id, project_id)
     if not found:
         raise HTTPException(status_code=404, detail="Test case not found")
     _, test_case = found
-    if test_case.get("superseded_by_activity_id"):
+    if test_case.get("superseded_by_activity_id") and not allow_superseded_snapshot:
         raise HTTPException(status_code=409, detail="Superseded test cases are read-only.")
     if test_case.get("case_kind") != "general":
         raise HTTPException(status_code=422, detail="Manual outcomes are available only for general test cases.")
@@ -5059,8 +5293,7 @@ def mark_manual_test_result(
         "failure_reason": failure_reason, "assertion_detail": assertion_detail,
     }
 
-@app.post("/api/v1/test-cases/execute")
-def execute_test_case_endpoint(request: dict) -> dict:
+def _execute_test_case_data(request: dict, execution_files: dict) -> dict:
     """
     Execute a single test case and capture full request/response details.
 
@@ -5084,7 +5317,7 @@ def execute_test_case_endpoint(request: dict) -> dict:
     if not found:
         raise HTTPException(status_code=404, detail="Test case not found")
     owning_project_id, test_case = found
-    if test_case.get("superseded_by_activity_id"):
+    if test_case.get("superseded_by_activity_id") and not request.get("allow_superseded_snapshot"):
         raise HTTPException(status_code=409, detail="Superseded test cases cannot be executed.")
     if test_case.get("case_kind") == "general":
         raise HTTPException(status_code=422, detail="General scenarios are manual and cannot be HTTP executed.")
@@ -5097,15 +5330,31 @@ def execute_test_case_endpoint(request: dict) -> dict:
     execution_snapshot = copy.deepcopy(test_case)
 
     # Detect flow test cases and execute sequentially with variable substitution
-    if test_case.get("is_flow"):
-        result = execute_flow_test_case(test_case, assertions=assertions)
-    else:
-        result = execute_test_case(test_case, assertions=assertions)
+    try:
+        if test_case.get("is_flow"):
+            result = execute_flow_test_case(test_case, assertions=assertions, files=execution_files)
+        else:
+            result = execute_test_case(test_case, assertions=assertions, files=execution_files)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     database.append_execution(owning_project_id, test_case_id, {
         **result, "test_case_snapshot": execution_snapshot,
         "execution_assertions": copy.deepcopy(assertions),
     })
     return result
+
+
+@app.post("/api/v1/test-cases/execute")
+def execute_test_case_endpoint(request: dict) -> dict:
+    """Execute one saved case without file uploads."""
+    return _execute_test_case_data(request, {})
+
+
+@app.post("/api/v1/test-cases/execute/multipart")
+async def execute_test_case_multipart_endpoint(http_request: Request) -> dict:
+    """Execute one saved case with transient multipart file uploads."""
+    request, files = await _read_http_payload(http_request)
+    return _execute_test_case_data(request, files)
 
 
 @app.get("/api/v1/memory/state")

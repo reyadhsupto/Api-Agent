@@ -11,6 +11,7 @@ Returns:
 import json
 import re
 import shlex
+import uuid
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 
@@ -45,6 +46,8 @@ def parse_curl(curl_string: str) -> dict:
     body = None
     query_params: dict = {}
     data_parts: list[str] = []
+    urlencoded_parts: list[str] = []
+    form_fields: list[dict] = []
     get_with_data = False
     basic_auth = None
 
@@ -88,7 +91,22 @@ def parse_curl(curl_string: str) -> dict:
             data_value, consumed = option_value(
                 i, token, "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
             )
-            data_parts.append(data_value)
+            if token == "--data-urlencode" or token.startswith("--data-urlencode="):
+                urlencoded_parts.append(data_value)
+            else:
+                data_parts.append(data_value)
+            i += consumed
+        elif token in ("-F", "--form", "--form-string") or token.startswith(("-F", "--form=", "--form-string=")):
+            form_value, consumed = option_value(i, token, "-F", "--form", "--form-string")
+            if "=" not in form_value:
+                raise ValueError("cURL form fields must use name=value syntax.")
+            field_name, field_value = form_value.split("=", 1)
+            is_file = token != "--form-string" and not token.startswith("--form-string=") and field_value.startswith("@")
+            form_fields.append({
+                "id": str(uuid.uuid4()), "key": field_name, "value": "" if is_file else field_value,
+                "enabled": True, "kind": "file" if is_file else "text",
+                **({"filename": field_value[1:].split(";", 1)[0]} if is_file else {}),
+            })
             i += consumed
         elif token in ("-u", "--user") or token.startswith("--user="):
             basic_auth, consumed = option_value(i, token, "-u", "--user")
@@ -124,6 +142,9 @@ def parse_curl(curl_string: str) -> dict:
         else:
             body = "&".join(data_parts)
             method = "POST" if method == "GET" else method
+    if urlencoded_parts:
+        body = "&".join(urlencoded_parts)
+        method = "POST" if method == "GET" else method
     if isinstance(body, str) and body.lstrip().startswith(("{", "[")) and "\\" in body:
         unescaped_body = re.sub(r'\\+"', '"', body)
         try:
@@ -142,10 +163,26 @@ def parse_curl(curl_string: str) -> dict:
     else:
         raise ValueError("No HTTP or HTTPS URL was found in the cURL command.")
 
+    content_type = next((str(value).lower() for key, value in headers.items() if key.lower() == "content-type"), "")
+    body_type = "multipart" if form_fields or "multipart/form-data" in content_type else (
+        "urlencoded" if urlencoded_parts or "application/x-www-form-urlencoded" in content_type else "json"
+    )
+    body_fields = form_fields
+    if body_type == "urlencoded" and not body_fields and body is not None:
+        from urllib.parse import parse_qsl
+        body_fields = [
+            {"id": str(uuid.uuid4()), "key": key, "value": value, "enabled": True, "kind": "text"}
+            for key, value in parse_qsl(body or "", keep_blank_values=True)
+        ]
+        body = None
+    if body_type == "multipart" and not body_fields:
+        body_fields = []
     return {
         "method": method,
         "url": url,
         "headers": headers,
         "body": body,
+        "body_type": body_type,
+        "body_fields": body_fields,
         "query_params": query_params,
     }

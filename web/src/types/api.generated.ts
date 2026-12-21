@@ -12,7 +12,11 @@ export interface ApiRequest {
   headers?: Record<string, string>;
   query_params?: Record<string, unknown>;
   body?: string | Record<string, unknown> | unknown[] | null;
+  body_type?: "json" | "text" | "xml" | "urlencoded" | "multipart" | null;
+  body_fields?: Record<string, unknown>[];
   timeout_seconds?: number;
+  project_id?: string | null;
+  collection_id?: string | null;
 }
 
 /** Credentials for the configured local account. */
@@ -208,6 +212,11 @@ export interface ProjectKnowledgeSubmissionRequest {
   question_id?: string | null;
 }
 
+/** Saved test-case IDs to delete together after explicit confirmation. */
+export interface TestCaseBulkDeleteRequest {
+  test_case_ids: string[];
+}
+
 export interface TestCaseGenerateRequest {
   parsed_curl?: Record<string, unknown> | null;
   endpoint_ids?: string[];
@@ -225,15 +234,10 @@ export interface TestCaseGenerateRequest {
   knowledge_coverage?: "changed" | "full";
 }
 
-/** Project-scoped background generation request. */
+/** Envelope for a durable, project-scoped background generation job. */
 export interface TestCaseGenerationJobRequest {
-  mode: "Single" | "General" | "Flow";
+  mode: "Single" | "General" | "Flow" | "Revision" | "FollowUp";
   payload: Record<string, unknown>;
-}
-
-/** Saved test cases selected for one confirmed bulk deletion. */
-export interface TestCaseBulkDeleteRequest {
-  test_case_ids: string[];
 }
 
 /** Inputs for generating a complete new release revision from saved cases. */

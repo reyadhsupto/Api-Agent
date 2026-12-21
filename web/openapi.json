@@ -8,7 +8,7 @@
     "/api/v1/auth/login": {
       "post": {
         "summary": "Auth Login",
-        "description": "Authenticate the configured local user and issue a token pair.",
+        "description": "Authenticate a local or RBAC user and issue a token pair.",
         "operationId": "auth_login_api_v1_auth_login_post",
         "requestBody": {
           "content": {
@@ -172,7 +172,7 @@
     "/api/v1/auth/me": {
       "get": {
         "summary": "Auth Me",
-        "description": "Return the identity authenticated by the access-token middleware.",
+        "description": "Return the identity and RBAC role authenticated by the access-token middleware.",
         "operationId": "auth_me_api_v1_auth_me_get",
         "responses": {
           "200": {
@@ -183,6 +183,626 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Auth Me Api V1 Auth Me Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/change-password": {
+      "post": {
+        "summary": "Auth Change Password",
+        "description": "Allow the authenticated user to change their own password.",
+        "operationId": "auth_change_password_api_v1_auth_change_password_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Auth Change Password Api V1 Auth Change Password Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/profile": {
+      "get": {
+        "summary": "Auth Profile",
+        "description": "Return profile details, RBAC capabilities, and project-level ACL permissions.",
+        "operationId": "auth_profile_api_v1_auth_profile_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Auth Profile Api V1 Auth Profile Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/users": {
+      "get": {
+        "summary": "Admin List Users",
+        "description": "List all registered users (super_admin only).",
+        "operationId": "admin_list_users_api_v1_admin_users_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "type": "array",
+                  "title": "Response Admin List Users Api V1 Admin Users Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Admin Create User",
+        "description": "Create a new user with a hashed password and global role (super_admin only).",
+        "operationId": "admin_create_user_api_v1_admin_users_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Admin Create User Api V1 Admin Users Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/users/{user_id}": {
+      "put": {
+        "summary": "Admin Update User",
+        "description": "Update a user's role, active status, or password (super_admin only).",
+        "operationId": "admin_update_user_api_v1_admin_users__user_id__put",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Admin Update User Api V1 Admin Users  User Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Admin Delete User",
+        "description": "Delete a user account (super_admin only).",
+        "operationId": "admin_delete_user_api_v1_admin_users__user_id__delete",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Admin Delete User Api V1 Admin Users  User Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/projects/{project_id}/members": {
+      "get": {
+        "summary": "Admin List Project Members",
+        "description": "List ACL members for a project (super_admin only).",
+        "operationId": "admin_list_project_members_api_v1_admin_projects__project_id__members_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response Admin List Project Members Api V1 Admin Projects  Project Id  Members Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Admin Set Project Member",
+        "description": "Assign or update a user's ACL role on a project (super_admin only).",
+        "operationId": "admin_set_project_member_api_v1_admin_projects__project_id__members_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Admin Set Project Member Api V1 Admin Projects  Project Id  Members Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/projects/{project_id}/members/{user_id}": {
+      "delete": {
+        "summary": "Admin Remove Project Member",
+        "description": "Revoke a user's access to a project (super_admin only).",
+        "operationId": "admin_remove_project_member_api_v1_admin_projects__project_id__members__user_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Admin Remove Project Member Api V1 Admin Projects  Project Id  Members  User Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/static-pages": {
+      "get": {
+        "summary": "List Static Pages",
+        "description": "Return DB-backed and filesystem static HTML pages visible to the current user.",
+        "operationId": "list_static_pages_api_v1_static_pages_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Static Pages Api V1 Static Pages Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/static-pages": {
+      "get": {
+        "summary": "Admin List Static Pages",
+        "description": "List all DB-backed static HTML pages with HTML content and project tags (super_admin only).",
+        "operationId": "admin_list_static_pages_api_v1_admin_static_pages_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "type": "array",
+                  "title": "Response Admin List Static Pages Api V1 Admin Static Pages Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Admin Create Static Page",
+        "description": "Create a DB-backed static HTML page (from pasted HTML or uploaded file content).",
+        "operationId": "admin_create_static_page_api_v1_admin_static_pages_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Admin Create Static Page Api V1 Admin Static Pages Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/static-pages/{page_id}": {
+      "put": {
+        "summary": "Admin Update Static Page",
+        "description": "Update a DB-backed static HTML page.",
+        "operationId": "admin_update_static_page_api_v1_admin_static_pages__page_id__put",
+        "parameters": [
+          {
+            "name": "page_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Page Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Admin Update Static Page Api V1 Admin Static Pages  Page Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Admin Delete Static Page",
+        "description": "Delete a DB-backed static HTML page (super_admin only).",
+        "operationId": "admin_delete_static_page_api_v1_admin_static_pages__page_id__delete",
+        "parameters": [
+          {
+            "name": "page_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Page Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Admin Delete Static Page Api V1 Admin Static Pages  Page Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/static-pages/{slug}": {
+      "get": {
+        "summary": "Get Static Page",
+        "description": "Serve one static HTML page from DB (or filesystem fallback) with project ACL enforcement.",
+        "operationId": "get_static_page_api_v1_static_pages__slug__get",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -1062,6 +1682,211 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/chat/threads/{thread_id}/knowledge-draft-jobs": {
+      "post": {
+        "summary": "Start Knowledge Hub Draft Job",
+        "description": "Queue a Hub draft and return immediately so frontend proxies stay short-lived.",
+        "operationId": "start_knowledge_hub_draft_job_api_v1_projects__project_id__chat_threads__thread_id__knowledge_draft_jobs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "thread_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Thread Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeHubDraftRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Start Knowledge Hub Draft Job Api V1 Projects  Project Id  Chat Threads  Thread Id  Knowledge Draft Jobs Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/knowledge-draft-jobs/{job_id}": {
+      "get": {
+        "summary": "Get Knowledge Hub Draft Job",
+        "description": "Return status and result for a draft job owned by the requested project.",
+        "operationId": "get_knowledge_hub_draft_job_api_v1_projects__project_id__knowledge_draft_jobs__job_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Knowledge Hub Draft Job Api V1 Projects  Project Id  Knowledge Draft Jobs  Job Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/knowledge-hub/project-rollup-jobs": {
+      "post": {
+        "summary": "Start Project Knowledge Rollup Job",
+        "description": "Queue a reviewed project-wide Knowledge Hub roll-up draft.",
+        "operationId": "start_project_knowledge_rollup_job_api_v1_projects__project_id__knowledge_hub_project_rollup_jobs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Start Project Knowledge Rollup Job Api V1 Projects  Project Id  Knowledge Hub Project Rollup Jobs Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/knowledge-hub/project-rollup-jobs/{job_id}": {
+      "get": {
+        "summary": "Get Project Knowledge Rollup Job",
+        "description": "Return status and result for one project-owned roll-up draft.",
+        "operationId": "get_project_knowledge_rollup_job_api_v1_projects__project_id__knowledge_hub_project_rollup_jobs__job_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Project Knowledge Rollup Job Api V1 Projects  Project Id  Knowledge Hub Project Rollup Jobs  Job Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/knowledge-hub/updates": {
       "post": {
         "summary": "Save Knowledge Hub Update",
@@ -1117,7 +1942,7 @@
     "/api/v1/projects/{project_id}/brief-scopes": {
       "get": {
         "summary": "List Project Brief Scopes",
-        "description": "List the current project overview and all feature or microservice briefs.",
+        "description": "List project, feature, and service pages with project-roll-up freshness.",
         "operationId": "list_project_brief_scopes_api_v1_projects__project_id__brief_scopes_get",
         "parameters": [
           {
@@ -2032,6 +2857,49 @@
             }
           }
         }
+      },
+      "get": {
+        "summary": "List Project Revisions",
+        "description": "Return revision metadata and memberships as a separate project slice.",
+        "operationId": "list_project_revisions_api_v1_projects__project_id__test_case_revisions_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Project Revisions Api V1 Projects  Project Id  Test Case Revisions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/projects/{project_id}/generation-activity/follow-up": {
@@ -2150,7 +3018,7 @@
     "/api/v1/projects": {
       "get": {
         "summary": "List Projects",
-        "description": "List all projects.\n\nReturns:\n    list: List of project summaries.",
+        "description": "List projects visible to the authenticated user.",
         "operationId": "list_projects_api_v1_projects_get",
         "responses": {
           "200": {
@@ -2169,7 +3037,7 @@
       },
       "post": {
         "summary": "Create Project",
-        "description": "Create a new project with a name.\n\nArgs:\n    request (dict): Contains 'name' and optional 'description'.\n\nReturns:\n    dict: The created project.",
+        "description": "Create a new project with a name and grant the creator owner ACL.",
         "operationId": "create_project_api_v1_projects_post",
         "requestBody": {
           "content": {
@@ -2177,7 +3045,7 @@
               "schema": {
                 "additionalProperties": true,
                 "type": "object",
-                "title": "Request"
+                "title": "Request Body"
               }
             }
           },
@@ -2326,6 +3194,110 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Delete Project Api V1 Projects  Project Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/summary": {
+      "get": {
+        "summary": "Get Project Summary",
+        "description": "Return project metadata and child counts without loading project payloads.",
+        "operationId": "get_project_summary_api_v1_projects__project_id__summary_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Project Summary Api V1 Projects  Project Id  Summary Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/executions": {
+      "get": {
+        "summary": "List Project Executions",
+        "description": "Return execution records only for explicit history/activity consumers.",
+        "operationId": "list_project_executions_api_v1_projects__project_id__executions_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 5000,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Project Executions Api V1 Projects  Project Id  Executions Get"
                 }
               }
             }
@@ -2603,6 +3575,452 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/test-execution-runs": {
+      "post": {
+        "summary": "Start Project Execution Run",
+        "description": "Start a backend-owned run from one or more suites and an optional plan.",
+        "operationId": "start_project_execution_run_api_v1_projects__project_id__test_execution_runs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Start Project Execution Run Api V1 Projects  Project Id  Test Execution Runs Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}": {
+      "get": {
+        "summary": "Get Project Execution Run",
+        "description": "Return the latest durable state of one project execution run.",
+        "operationId": "get_project_execution_run_api_v1_projects__project_id__test_execution_runs__run_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Project Execution Run Api V1 Projects  Project Id  Test Execution Runs  Run Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/manual-result": {
+      "post": {
+        "summary": "Record Run Manual Checkpoint",
+        "description": "Record a General-case checkpoint and resume its remaining run cases.",
+        "operationId": "record_run_manual_checkpoint_api_v1_projects__project_id__test_execution_runs__run_id__manual_result_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualTestResultRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Record Run Manual Checkpoint Api V1 Projects  Project Id  Test Execution Runs  Run Id  Manual Result Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/workspace-records/{record_type}": {
+      "get": {
+        "summary": "List Workspace Records",
+        "description": "List one allowlisted category of project QA records.",
+        "operationId": "list_workspace_records_api_v1_projects__project_id__workspace_records__record_type__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "record_type",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Record Type"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Workspace Records Api V1 Projects  Project Id  Workspace Records  Record Type  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Save Workspace Record",
+        "description": "Create or update a project-scoped QA record after basic shape validation.",
+        "operationId": "save_workspace_record_api_v1_projects__project_id__workspace_records__record_type__post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "record_type",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Record Type"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Request"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Save Workspace Record Api V1 Projects  Project Id  Workspace Records  Record Type  Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/workspace-records/{record_type}/{record_id}": {
+      "delete": {
+        "summary": "Delete Workspace Record",
+        "description": "Delete one project-owned draft or record without touching related cases.",
+        "operationId": "delete_workspace_record_api_v1_projects__project_id__workspace_records__record_type___record_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "record_type",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Record Type"
+            }
+          },
+          {
+            "name": "record_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Record Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Workspace Record Api V1 Projects  Project Id  Workspace Records  Record Type   Record Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-case-revisions/{revision_id}/append-manual": {
+      "post": {
+        "summary": "Append Manual Case To Revision",
+        "description": "Create a new immutable revision containing a copied baseline plus a manual case.",
+        "operationId": "append_manual_case_to_revision_api_v1_projects__project_id__test_case_revisions__revision_id__append_manual_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Revision Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Request"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Append Manual Case To Revision Api V1 Projects  Project Id  Test Case Revisions  Revision Id  Append Manual Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/qa-release-mails/generate": {
+      "post": {
+        "summary": "Generate Qa Release Mail",
+        "description": "Draft release QA communication from the user's structured release inputs.",
+        "operationId": "generate_qa_release_mail_api_v1_projects__project_id__qa_release_mails_generate_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Request"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Generate Qa Release Mail Api V1 Projects  Project Id  Qa Release Mails Generate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/current": {
       "get": {
         "summary": "Get Current Project",
@@ -2668,7 +4086,7 @@
     "/api/v1/projects/{project_id}/collections": {
       "get": {
         "summary": "List Collections",
-        "description": "List a project's saved request collections.",
+        "description": "List collection metadata, optionally including saved request payloads.",
         "operationId": "list_collections_api_v1_projects__project_id__collections_get",
         "parameters": [
           {
@@ -2678,6 +4096,16 @@
             "schema": {
               "type": "string",
               "title": "Project Id"
+            }
+          },
+          {
+            "name": "include_requests",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Requests"
             }
           }
         ],
@@ -2742,6 +4170,204 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Create Collection Api V1 Projects  Project Id  Collections Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/endpoints": {
+      "get": {
+        "summary": "List Project Endpoints",
+        "description": "List saved endpoint payloads independently from collection metadata.",
+        "operationId": "list_project_endpoints_api_v1_projects__project_id__endpoints_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Collection Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 5000,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Project Endpoints Api V1 Projects  Project Id  Endpoints Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add Endpoint",
+        "description": "Add an endpoint to a project.\n\nArgs:\n    project_id (str): The project ID.\n    request (dict): The endpoint data.\n\nReturns:\n    dict: The added endpoint.\n\nRaises:\n    HTTPException: If project not found.",
+        "operationId": "add_endpoint_api_v1_projects__project_id__endpoints_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Request"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Add Endpoint Api V1 Projects  Project Id  Endpoints Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace Endpoints",
+        "description": "Replace the project's endpoints with the supplied ordered collection.",
+        "operationId": "replace_endpoints_api_v1_projects__project_id__endpoints_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Request"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Replace Endpoints Api V1 Projects  Project Id  Endpoints Put"
                 }
               }
             }
@@ -3176,6 +4802,832 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/collections/{collection_id}/variables": {
+      "put": {
+        "summary": "Update Collection Variables",
+        "description": "Replace Postman-style collection variables for one collection.",
+        "operationId": "update_collection_variables_api_v1_projects__project_id__collections__collection_id__variables_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Collection Variables Api V1 Projects  Project Id  Collections  Collection Id  Variables Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/collections/{collection_id}/auth": {
+      "put": {
+        "summary": "Update Collection Auth",
+        "description": "Replace the saved parent authentication for one collection.",
+        "operationId": "update_collection_auth_api_v1_projects__project_id__collections__collection_id__auth_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Collection Auth Api V1 Projects  Project Id  Collections  Collection Id  Auth Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/environments": {
+      "get": {
+        "summary": "List Project Environments",
+        "description": "List environments configured for one project.",
+        "operationId": "list_project_environments_api_v1_projects__project_id__environments_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Project Environments Api V1 Projects  Project Id  Environments Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Project Environment",
+        "description": "Create a new environment with variables inside a project.",
+        "operationId": "create_project_environment_api_v1_projects__project_id__environments_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Project Environment Api V1 Projects  Project Id  Environments Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{env_id}": {
+      "put": {
+        "summary": "Update Project Environment",
+        "description": "Update an environment's name and/or variables.",
+        "operationId": "update_project_environment_api_v1_projects__project_id__environments__env_id__put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "env_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Env Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Project Environment Api V1 Projects  Project Id  Environments  Env Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Project Environment",
+        "description": "Delete an environment from a project.",
+        "operationId": "delete_project_environment_api_v1_projects__project_id__environments__env_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "env_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Env Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Project Environment Api V1 Projects  Project Id  Environments  Env Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{env_id}/activate": {
+      "post": {
+        "summary": "Activate Project Environment",
+        "description": "Activate one environment (pass 'none' to deactivate all).",
+        "operationId": "activate_project_environment_api_v1_projects__project_id__environments__env_id__activate_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "env_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Env Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Activate Project Environment Api V1 Projects  Project Id  Environments  Env Id  Activate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/collections/{collection_id}/folders": {
+      "post": {
+        "summary": "Create Collection Folder",
+        "description": "Create a folder inside a collection.",
+        "operationId": "create_collection_folder_api_v1_projects__project_id__collections__collection_id__folders_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Collection Folder Api V1 Projects  Project Id  Collections  Collection Id  Folders Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/collections/{collection_id}/folders/{folder_id}": {
+      "put": {
+        "summary": "Update Collection Folder",
+        "description": "Rename a folder inside a collection.",
+        "operationId": "update_collection_folder_api_v1_projects__project_id__collections__collection_id__folders__folder_id__put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          },
+          {
+            "name": "folder_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Collection Folder Api V1 Projects  Project Id  Collections  Collection Id  Folders  Folder Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Collection Folder",
+        "description": "Delete a folder and its contained endpoints.",
+        "operationId": "delete_collection_folder_api_v1_projects__project_id__collections__collection_id__folders__folder_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          },
+          {
+            "name": "folder_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Collection Folder Api V1 Projects  Project Id  Collections  Collection Id  Folders  Folder Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/collections/{collection_id}/endpoints/{endpoint_id}/move": {
+      "put": {
+        "summary": "Move Collection Endpoint",
+        "description": "Move an endpoint into a folder or back to the collection root (folder_id=null).",
+        "operationId": "move_collection_endpoint_api_v1_projects__project_id__collections__collection_id__endpoints__endpoint_id__move_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          },
+          {
+            "name": "endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Endpoint Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Move Collection Endpoint Api V1 Projects  Project Id  Collections  Collection Id  Endpoints  Endpoint Id  Move Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/endpoints/{endpoint_id}/responses": {
+      "get": {
+        "summary": "List Endpoint Responses",
+        "description": "List saved responses for a saved endpoint.",
+        "operationId": "list_endpoint_responses_api_v1_projects__project_id__endpoints__endpoint_id__responses_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Endpoint Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Endpoint Responses Api V1 Projects  Project Id  Endpoints  Endpoint Id  Responses Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Save Endpoint Response",
+        "description": "Save an HTTP response example for a saved endpoint.",
+        "operationId": "save_endpoint_response_api_v1_projects__project_id__endpoints__endpoint_id__responses_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Endpoint Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Save Endpoint Response Api V1 Projects  Project Id  Endpoints  Endpoint Id  Responses Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/endpoints/{endpoint_id}/responses/{response_id}": {
+      "delete": {
+        "summary": "Delete Endpoint Response",
+        "description": "Delete one saved response for an endpoint.",
+        "operationId": "delete_endpoint_response_api_v1_projects__project_id__endpoints__endpoint_id__responses__response_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Endpoint Id"
+            }
+          },
+          {
+            "name": "response_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Response Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Endpoint Response Api V1 Projects  Project Id  Endpoints  Endpoint Id  Responses  Response Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/contracts/preview": {
       "post": {
         "summary": "Preview Contract",
@@ -3376,7 +5828,7 @@
     "/api/v1/http/send": {
       "post": {
         "summary": "Send Api Request",
-        "description": "Send one ad hoc HTTP request and return response details without persistence.",
+        "description": "Send one JSON request through the backend proxy.",
         "operationId": "send_api_request_api_v1_http_send_post",
         "requestBody": {
           "content": {
@@ -3414,10 +5866,31 @@
         }
       }
     },
+    "/api/v1/http/send/multipart": {
+      "post": {
+        "summary": "Send Api Request Multipart",
+        "description": "Send request metadata and transient file uploads through the proxy.",
+        "operationId": "send_api_request_multipart_api_v1_http_send_multipart_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Send Api Request Multipart Api V1 Http Send Multipart Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/http/execute-assertions": {
       "post": {
         "summary": "Execute Http Assertions",
-        "description": "Send one temporary HTTP request and evaluate supplied assertions.\n\nArgs:\n    request (HttpAssertionExecutionRequest): HTTP request and selected assertions.\n\nReturns:\n    dict: Response metadata and per-assertion plus aggregate results.\n\nRaises:\n    HTTPException: If the URL or method is invalid, or the request fails.",
+        "description": "Send one JSON request and evaluate supplied assertions.",
         "operationId": "execute_http_assertions_api_v1_http_execute_assertions_post",
         "requestBody": {
           "content": {
@@ -3455,105 +5928,20 @@
         }
       }
     },
-    "/api/v1/projects/{project_id}/endpoints": {
+    "/api/v1/http/execute-assertions/multipart": {
       "post": {
-        "summary": "Add Endpoint",
-        "description": "Add an endpoint to a project.\n\nArgs:\n    project_id (str): The project ID.\n    request (dict): The endpoint data.\n\nReturns:\n    dict: The added endpoint.\n\nRaises:\n    HTTPException: If project not found.",
-        "operationId": "add_endpoint_api_v1_projects__project_id__endpoints_post",
-        "parameters": [
-          {
-            "name": "project_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Project Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": true,
-                "title": "Request"
-              }
-            }
-          }
-        },
+        "summary": "Execute Http Assertions Multipart",
+        "description": "Send request metadata and transient file uploads, then evaluate assertions.",
+        "operationId": "execute_http_assertions_multipart_api_v1_http_execute_assertions_multipart_post",
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Add Endpoint Api V1 Projects  Project Id  Endpoints Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "summary": "Replace Endpoints",
-        "description": "Replace the project's endpoints with the supplied ordered collection.",
-        "operationId": "replace_endpoints_api_v1_projects__project_id__endpoints_put",
-        "parameters": [
-          {
-            "name": "project_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Project Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": true,
-                "title": "Request"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
                   "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Replace Endpoints Api V1 Projects  Project Id  Endpoints Put"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "title": "Response Execute Http Assertions Multipart Api V1 Http Execute Assertions Multipart Post"
                 }
               }
             }
@@ -3807,6 +6195,109 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/test-case-generation-jobs": {
+      "post": {
+        "summary": "Start Test Case Generation Job",
+        "description": "Queue project generation so browser/proxy request timeouts cannot lose its response.",
+        "operationId": "start_test_case_generation_job_api_v1_projects__project_id__test_case_generation_jobs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestCaseGenerationJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Start Test Case Generation Job Api V1 Projects  Project Id  Test Case Generation Jobs Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-case-generation-jobs/{job_id}": {
+      "get": {
+        "summary": "Get Test Case Generation Job",
+        "description": "Poll one project-owned generation job for completion or a clear error.",
+        "operationId": "get_test_case_generation_job_api_v1_projects__project_id__test_case_generation_jobs__job_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Test Case Generation Job Api V1 Projects  Project Id  Test Case Generation Jobs  Job Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/test-cases/save": {
       "post": {
         "summary": "Save Test Cases",
@@ -3992,6 +6483,16 @@
               "default": 0,
               "title": "Offset"
             }
+          },
+          {
+            "name": "include_total",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
+            }
           }
         ],
         "responses": {
@@ -3999,11 +6500,7 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Get Test Cases Api V1 Projects  Project Id  Test Cases Get"
-                }
+                "schema": {}
               }
             }
           },
@@ -4121,6 +6618,58 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-cases/bulk-delete": {
+      "post": {
+        "summary": "Delete Selected Test Cases",
+        "description": "Delete an explicitly selected set of current cases and their executions.",
+        "operationId": "delete_selected_test_cases_api_v1_projects__project_id__test_cases_bulk_delete_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestCaseBulkDeleteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Selected Test Cases Api V1 Projects  Project Id  Test Cases Bulk Delete Post"
+                }
               }
             }
           },
@@ -4272,6 +6821,16 @@
               "type": "string",
               "title": "Test Case Id"
             }
+          },
+          {
+            "name": "allow_superseded_snapshot",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Allow Superseded Snapshot"
+            }
           }
         ],
         "requestBody": {
@@ -4313,7 +6872,7 @@
     "/api/v1/test-cases/execute": {
       "post": {
         "summary": "Execute Test Case Endpoint",
-        "description": "Execute a single test case and capture full request/response details.\n\nArgs:\n    request (dict): Contains test_case_id, project_id, and optional assertions.\n\nReturns:\n    dict: Execution result with assertion detail.\n\nRaises:\n    HTTPException: If test case or project not found.",
+        "description": "Execute one saved case without file uploads.",
         "operationId": "execute_test_case_endpoint_api_v1_test_cases_execute_post",
         "requestBody": {
           "content": {
@@ -4353,6 +6912,27 @@
         }
       }
     },
+    "/api/v1/test-cases/execute/multipart": {
+      "post": {
+        "summary": "Execute Test Case Multipart Endpoint",
+        "description": "Execute one saved case with transient multipart file uploads.",
+        "operationId": "execute_test_case_multipart_endpoint_api_v1_test_cases_execute_multipart_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Execute Test Case Multipart Endpoint Api V1 Test Cases Execute Multipart Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/memory/state": {
       "get": {
         "summary": "Memory State",
@@ -4367,109 +6947,6 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Memory State Api V1 Memory State Get"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/projects/{project_id}/test-case-generation-jobs": {
-      "post": {
-        "summary": "Start Test Case Generation Job",
-        "description": "Queue project test generation and return a durable job identifier.",
-        "operationId": "start_test_case_generation_job_api_v1_projects__project_id__test_case_generation_jobs_post",
-        "parameters": [
-          {
-            "name": "project_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Project Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TestCaseGenerationJobRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "202": {
-            "description": "Generation job queued",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Generation Job"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/projects/{project_id}/test-case-generation-jobs/{job_id}": {
-      "get": {
-        "summary": "Get Test Case Generation Job",
-        "description": "Poll a project-owned job for completion and its generation response.",
-        "operationId": "get_test_case_generation_job_api_v1_projects__project_id__test_case_generation_jobs__job_id__get",
-        "parameters": [
-          {
-            "name": "project_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Project Id"
-            }
-          },
-          {
-            "name": "job_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Job Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Generation job state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Generation Job"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -4522,12 +6999,60 @@
             ],
             "title": "Body"
           },
+          "body_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "json",
+                  "text",
+                  "xml",
+                  "urlencoded",
+                  "multipart"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body Type"
+          },
+          "body_fields": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Body Fields"
+          },
           "timeout_seconds": {
             "type": "integer",
             "maximum": 120.0,
             "minimum": 1.0,
             "title": "Timeout Seconds",
             "default": 60
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "collection_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Id"
           }
         },
         "type": "object",
@@ -4965,6 +7490,11 @@
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "source_snapshot": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Source Snapshot"
           }
         },
         "type": "object",
@@ -4978,7 +7508,14 @@
       "KnowledgeHubUpdateRequest": {
         "properties": {
           "source_thread_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Source Thread Id"
           },
           "draft_event_id": {
@@ -5003,7 +7540,6 @@
         },
         "type": "object",
         "required": [
-          "source_thread_id",
           "pages"
         ],
         "title": "KnowledgeHubUpdateRequest",
@@ -5383,6 +7919,24 @@
         "title": "ProjectKnowledgeSubmissionRequest",
         "description": "User-authored text submitted for fact extraction and review."
       },
+      "TestCaseBulkDeleteRequest": {
+        "properties": {
+          "test_case_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Test Case Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "test_case_ids"
+        ],
+        "title": "TestCaseBulkDeleteRequest",
+        "description": "Saved test-case IDs to delete together after explicit confirmation."
+      },
       "TestCaseGenerateRequest": {
         "properties": {
           "parsed_curl": {
@@ -5525,6 +8079,33 @@
         "type": "object",
         "title": "TestCaseGenerateRequest"
       },
+      "TestCaseGenerationJobRequest": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "Single",
+              "General",
+              "Flow",
+              "Revision",
+              "FollowUp"
+            ],
+            "title": "Mode"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Payload"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "payload"
+        ],
+        "title": "TestCaseGenerationJobRequest",
+        "description": "Envelope for a durable, project-scoped background generation job."
+      },
       "TestCaseRevisionRequest": {
         "properties": {
           "source_activity_id": {
@@ -5560,6 +8141,17 @@
             },
             "type": "array",
             "title": "Keep Unchanged Case Ids"
+          },
+          "new_general_case_collection_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New General Case Collection Id"
           },
           "project_chat_thread_id": {
             "anyOf": [
@@ -5647,30 +8239,6 @@
           "type"
         ],
         "title": "ValidationError"
-      },
-      "TestCaseGenerationJobRequest": {
-        "properties": {
-          "mode": {
-            "type": "string",
-            "enum": [
-              "Single",
-              "General",
-              "Flow"
-            ],
-            "title": "Mode"
-          },
-          "payload": {
-            "type": "object",
-            "additionalProperties": true,
-            "title": "Payload"
-          }
-        },
-        "type": "object",
-        "required": [
-          "mode",
-          "payload"
-        ],
-        "title": "TestCaseGenerationJobRequest"
       }
     }
   }

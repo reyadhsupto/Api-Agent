@@ -1,6 +1,6 @@
 // Helper for formatting an HTTP request into a shell-safe cURL command.
 
-import type { ValueRow } from '@/types/api';
+import type { RequestBodyField, RequestBodyType, ValueRow } from '@/types/api';
 
 function shellEscape(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
@@ -23,6 +23,8 @@ export interface CurlSource {
   query_params?: ValueRow[] | Record<string, unknown>;
   body?: unknown;
   include_body?: boolean;
+  body_type?: RequestBodyType;
+  body_fields?: RequestBodyField[];
 }
 
 /**
@@ -42,14 +44,30 @@ export function buildCurlCommand(req: CurlSource): string {
 
   const parts: string[] = ['curl', '-X', method, shellEscape(fullUrl || 'http://localhost')];
   for (const [k, v] of enabledPairs(req.headers)) {
+    if ((req.body_type === 'multipart' || req.body_type === 'urlencoded') && k.toLowerCase() === 'content-type') continue;
     parts.push('-H', shellEscape(`${k}: ${v}`));
   }
 
-  const hasBody = req.include_body !== false && req.body !== null && req.body !== undefined && req.body !== '';
+  const hasBody = req.include_body !== false && (
+    req.body_type === 'urlencoded' || req.body_type === 'multipart'
+      ? (req.body_fields || []).some((field) => field.enabled && field.key.trim())
+      : req.body !== null && req.body !== undefined && req.body !== ''
+  );
   if (hasBody && !['GET', 'HEAD'].includes(method)) {
-    const bodyStr = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
-    if (bodyStr.trim()) {
-      parts.push('-d', shellEscape(bodyStr));
+    if (req.body_type === 'multipart') {
+      for (const field of req.body_fields || []) {
+        if (!field.enabled || !field.key.trim()) continue;
+        const value = field.kind === 'file' ? '@' + (field.filename || 'CHOOSE_FILE') : field.value;
+        parts.push('-F', shellEscape(field.key + '=' + value));
+      }
+    } else if (req.body_type === 'urlencoded') {
+      for (const field of req.body_fields || []) {
+        if (!field.enabled || !field.key.trim()) continue;
+        parts.push('--data-urlencode', shellEscape(field.key + '=' + field.value));
+      }
+    } else {
+      const bodyStr = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+      if (bodyStr.trim()) parts.push('-d', shellEscape(bodyStr));
     }
   }
   return parts.join(' ');

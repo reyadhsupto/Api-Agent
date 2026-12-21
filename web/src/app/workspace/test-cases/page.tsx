@@ -8,7 +8,6 @@ import Icon from '@/components/ui/Icon';
 import TestCaseCard from '@/components/test-cases/TestCaseCard';
 import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
 import RevisionDialog from '@/components/test-cases/RevisionDialog';
-import TestRunManager from '@/components/test-cases/TestRunManager';
 import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import {
   Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Modal, Notice, Select, Skeleton,
@@ -25,6 +24,17 @@ import type {
 } from '@/types/api';
 
 const MODES = ['Single', 'General', 'Flow'] as const;
+
+interface RuntimeFileField { id: string; key: string; caseName: string; }
+
+function multipartFileFields(testCase: TestCase): RuntimeFileField[] {
+  const requests = testCase.is_flow
+    ? (testCase.steps || []).map((step) => step.endpoint)
+    : [testCase.request];
+  return requests.flatMap((request) => (request?.body_type === 'multipart' ? request.body_fields || [] : []))
+    .filter((field) => field.enabled && field.kind === 'file' && field.key.trim())
+    .map((field) => ({ id: field.id, key: field.key, caseName: testCase.name }));
+}
 
 /** Download a blob without leaving the page. */
 function downloadBlob(blob: Blob, filename: string): void {
@@ -81,14 +91,16 @@ export default function TestCasesPage() {
   const [runProgressVisible, setRunProgressVisible] = useState(false);
   const [cooldown, setCooldown] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
-  const [loadedRunId, setLoadedRunId] = useState<string | null>(null);
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [manualBuilderOpen, setManualBuilderOpen] = useState(false);
-  const [suiteManagerOpen, setSuiteManagerOpen] = useState(false);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
   const [deleteSelectedOpen, setDeleteSelectedOpen] = useState(false);
   const [testCollections, setTestCollections] = useState<Array<{ id: string; name: string }>>([]);
-  const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> } | null>(null);
+  const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>>; files: Record<string, File> } | null>(null);
+  const [filePickerFields, setFilePickerFields] = useState<RuntimeFileField[]>([]);
+  const [filePickerValues, setFilePickerValues] = useState<Record<string, File>>({});
+  const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const [filePickerTargets, setFilePickerTargets] = useState<TestCase[]>([]);
   const [pendingManualCase, setPendingManualCase] = useState<TestCase | null>(null);
   const [manualFailureReason, setManualFailureReason] = useState('');
   const [executionRecords, setExecutionRecords] = useState<Array<Record<string, unknown>>>([]);
@@ -127,7 +139,6 @@ export default function TestCasesPage() {
   })();
   const revisions = project?.test_case_revisions || [];
   const order = project?.generation_order_ids || [];
-  const runs = project?.test_runs || [];
 
   useEffect(() => {
     if (!projectId) return;
@@ -515,7 +526,7 @@ export default function TestCasesPage() {
   };
 
   /** Run cases in order, stopping at General cases for a manual tester decision. */
-  const continueExecutionRun = async (initial: { id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>> }) => {
+  const continueExecutionRun = async (initial: { id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>>; files: Record<string, File> }) => {
     const current = { ...initial, outcomes: [...initial.outcomes] };
     setRunningCases(true); setRunProgressVisible(true); setRunErrors([]);
     while (current.index < current.targets.length) {
@@ -527,7 +538,7 @@ export default function TestCasesPage() {
         return;
       }
       try {
-        const result = await executeCase(projectId, item);
+        const result = await executeCase(projectId, item, current.files);
         current.outcomes.push({
           test_case_id: item.id,
           status: result.status,
@@ -562,6 +573,18 @@ export default function TestCasesPage() {
     }
     const targetIds = new Set(targets.map((item) => item.id));
     const orderedTargets = cases.filter((item) => targetIds.has(item.id));
+    const neededFields = orderedTargets.flatMap(multipartFileFields);
+    if (neededFields.length) {
+      setFilePickerTargets(orderedTargets);
+      setFilePickerFields(neededFields);
+      setFilePickerValues({});
+      setFilePickerOpen(true);
+      return;
+    }
+    await startSelectedRun(orderedTargets, {});
+  };
+
+  const startSelectedRun = async (orderedTargets: TestCase[], files: Record<string, File>) => {
     setBusy(true);
     setRunningCases(true);
     setRunProgressVisible(true);
@@ -569,7 +592,7 @@ export default function TestCasesPage() {
     setFlash(null);
     setProgress({ done: 0, total: orderedTargets.length });
     try {
-      const run = { id: crypto.randomUUID(), name: 'Run · ' + new Date().toLocaleString(), targets: orderedTargets, index: 0, outcomes: [] as Array<Record<string, unknown>> };
+      const run = { id: crypto.randomUUID(), name: 'Run · ' + new Date().toLocaleString(), targets: orderedTargets, index: 0, outcomes: [] as Array<Record<string, unknown>>, files };
       await persistExecutionRun(run, 'running');
       await continueExecutionRun(run);
     } catch (caught) {
@@ -725,25 +748,12 @@ export default function TestCasesPage() {
               aria-expanded={manualBuilderOpen}
               onClick={() => {
                 setManualBuilderOpen((open) => !open);
-                setSuiteManagerOpen(false);
               }}
             >
               {manualBuilderOpen ? 'Close manual case form' : 'Add manual case'}
             </Button>
-            <Button
-              small
-              icon={suiteManagerOpen ? 'chevronDown' : 'layers'}
-              tone={suiteManagerOpen ? 'secondary' : 'ghost'}
-              aria-expanded={suiteManagerOpen}
-              onClick={() => {
-                setSuiteManagerOpen((open) => !open);
-                setManualBuilderOpen(false);
-              }}
-            >
-              {suiteManagerOpen ? 'Close suite manager' : 'Create or manage test suites'}
-            </Button>
             <span className="ml-auto text-[10.5px] text-text-mute">
-              {String(cases.length) + ' cases · ' + String(runs.length) + ' suites'}
+              {String(cases.length) + ' cases'}
             </span>
           </div>
 
@@ -752,22 +762,7 @@ export default function TestCasesPage() {
               projectId={projectId}
               endpoints={endpoints}
               revisions={revisions}
-              runs={runs}
               onCreated={afterCreated}
-            />
-          ) : null}
-          {suiteManagerOpen ? (
-            <TestRunManager
-              projectId={projectId}
-              runs={runs}
-              selectedIds={selected.length > 0 ? selected : visibleCases.map((item) => item.id)}
-              loadedRunId={loadedRunId}
-              onLoad={(runId) => {
-                setLoadedRunId(runId);
-                const run = runs.find((item) => item.id === runId);
-                setSelected(run ? run.case_ids || [] : []);
-              }}
-              onChanged={() => refreshProject()}
             />
           ) : null}
 
@@ -1436,6 +1431,47 @@ export default function TestCasesPage() {
             {affectedCollections.size === 0 ? <li>None</li> : null}
           </ul>
         </div>
+      </div>
+    </Modal>
+    <Modal
+      open={filePickerOpen}
+      title="Choose files for this run"
+      description="Files are sent for this run only and are not saved with the test cases."
+      onClose={() => setFilePickerOpen(false)}
+      footer={(
+        <>
+          <Button small onClick={() => setFilePickerOpen(false)}>Cancel</Button>
+          <Button
+            small
+            tone="primary"
+            icon="play"
+            disabled={filePickerFields.some((field) => !filePickerValues[field.id])}
+            onClick={() => {
+              const unique = Array.from(new Map(filePickerFields.map((field) => [field.id, field])).values());
+              if (unique.some((field) => !filePickerValues[field.id])) return;
+              setFilePickerOpen(false);
+              void startSelectedRun(filePickerTargets, filePickerValues);
+            }}
+          >
+            Start run
+          </Button>
+        </>
+      )}
+    >
+      <div className="max-h-[55vh] space-y-3 overflow-y-auto">
+        {Array.from(new Map(filePickerFields.map((field) => [field.id, field])).values()).map((field) => (
+          <label key={field.id} className="block text-xs font-semibold text-text-dim">
+            <span className="mb-1 block">{field.key} <span className="font-normal text-text-mute">· {field.caseName}</span></span>
+            <input
+              type="file"
+              className="block w-full rounded-md border border-line bg-panel px-2 py-1.5 text-xs text-text"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) setFilePickerValues((current) => ({ ...current, [field.id]: file }));
+              }}
+            />
+          </label>
+        ))}
       </div>
     </Modal>
     <Modal

@@ -290,6 +290,8 @@ class ApiRequest(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     query_params: dict[str, Any] = Field(default_factory=dict)
     body: Optional[str | dict | list] = None
+    body_type: Optional[Literal["json", "text", "xml", "urlencoded", "multipart"]] = None
+    body_fields: list[dict[str, Any]] = Field(default_factory=list)
     timeout_seconds: int = Field(default=60, ge=1, le=120)
     project_id: Optional[str] = None
     collection_id: Optional[str] = None

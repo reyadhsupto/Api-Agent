@@ -9,7 +9,7 @@ import {
 import { buildManualCase } from '@/lib/manualcase';
 import { saveCases } from '@/lib/testcases';
 import { api } from '@/lib/api';
-import type { SavedRequest, TestCase, TestCaseRevision, TestRun } from '@/types/api';
+import type { SavedRequest, TestCase, TestCaseRevision } from '@/types/api';
 
 /**
  * Render the manual case builder.
@@ -25,13 +25,11 @@ export default function ManualCaseBuilder({
   projectId,
   endpoints,
   revisions = [],
-  runs = [],
   onCreated,
 }: {
   projectId: string;
   endpoints: SavedRequest[];
   revisions?: TestCaseRevision[];
-  runs?: TestRun[];
   onCreated: () => Promise<void> | void;
 }) {
   const [mode, setMode] = useState<'single' | 'flow' | 'general'>('single');
@@ -44,7 +42,6 @@ export default function ManualCaseBuilder({
   const [collectionName, setCollectionName] = useState('');
   const [createCollectionName, setCreateCollectionName] = useState('');
   const [revisionId, setRevisionId] = useState('');
-  const [suiteId, setSuiteId] = useState('');
   const [collections, setCollections] = useState<Array<{ id: string; name: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,21 +111,12 @@ export default function ManualCaseBuilder({
         if (mode === 'general') { testCase.case_collection_id = collectionId; testCase.case_collection_name = collectionName; }
       }
       if (revisionId) {
-        const response = await api.post<{ test_cases: TestCase[] }>(`/api/v1/projects/${projectId}/test-case-revisions/${revisionId}/append-manual`, { test_case: testCase });
-        if (suiteId) {
-          const suite = runs.find((item) => item.id === suiteId);
-          const appendedCaseId = response.test_cases[response.test_cases.length - 1]?.id;
-          if (suite && appendedCaseId) await api.put(`/api/v1/projects/${projectId}/test-runs/${suiteId}`, { name: suite.name, case_ids: [...new Set([...suite.case_ids, appendedCaseId])] });
-        }
+        await api.post(`/api/v1/projects/${projectId}/test-case-revisions/${revisionId}/append-manual`, { test_case: testCase });
       } else {
         await saveCases(projectId, [testCase]);
-        if (suiteId) {
-          const suite = runs.find((item) => item.id === suiteId);
-          if (suite) await api.put(`/api/v1/projects/${projectId}/test-runs/${suiteId}`, { name: suite.name, case_ids: [...new Set([...suite.case_ids, testCase.id])] });
-        }
       }
       setName('');
-      setDescription(''); setManualSteps(''); setRevisionId(''); setSuiteId('');
+      setDescription(''); setManualSteps(''); setRevisionId('');
       setFlowOrder([]);
       if (mode === 'single') setRequestId('');
       await onCreated();
@@ -220,7 +208,6 @@ export default function ManualCaseBuilder({
         </Select>
         <div className="flex gap-1"><Input value={createCollectionName} onChange={(event) => setCreateCollectionName(event.target.value)} placeholder="New case collection" aria-label="New case collection name" /><Button small onClick={() => void createCollection()} disabled={!createCollectionName.trim()}>Create</Button></div>
         <Select value={revisionId} onChange={(event) => setRevisionId(event.target.value)} aria-label="Add to revision"><option value="">Save outside a revision</option>{revisions.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</Select>
-        <Select value={suiteId} onChange={(event) => setSuiteId(event.target.value)} aria-label="Add to test suite"><option value="">No test suite</option>{runs.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select>
       </div>
 
       {mode === 'flow' && endpoints.length > 0 ? (

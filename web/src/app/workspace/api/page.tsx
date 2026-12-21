@@ -25,11 +25,14 @@ import { interpolateValue } from '@/lib/http-client';
 import { formatBytes, formatCount, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
 import type {
   ApiRequest, Assertions, Collection, CollectionAuth, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
-  ParsedCurl, Project, ProjectEnvironment, RequestAuth, SavedRequest, ValueRow, VariableType,
+  ParsedCurl, Project, ProjectEnvironment, RequestAuth, RequestBodyField, RequestBodyType, SavedRequest, ValueRow, VariableType,
 } from '@/types/api';
 
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
-const BODY_TYPES = ['json', 'text', 'xml'] as const;
+const BODY_TYPES: Array<{ value: RequestBodyType; label: string }> = [
+  { value: 'json', label: 'JSON' }, { value: 'text', label: 'Text' }, { value: 'xml', label: 'XML' },
+  { value: 'urlencoded', label: 'x-www-form-urlencoded' }, { value: 'multipart', label: 'form-data' },
+];
 
 /** One editable key/value row. */
 interface Row {
@@ -53,7 +56,9 @@ interface Draft {
   query: Row[];
   body: string;
   includeBody: boolean;
-  bodyType: 'json' | 'text' | 'xml';
+  bodyType: RequestBodyType;
+  bodyFields: RequestBodyField[];
+  bodyFiles: Record<string, File>;
   authType: RequestAuth['mode'];
   token: string;
   username: string;
@@ -172,6 +177,7 @@ function signatureOf(draft: Draft): string {
     query: draft.query.map((row) => [row.key.trim(), row.key ? row.value : '', row.enabled]),
     body: draft.includeBody ? draft.body.trim() : '',
     bodyType: draft.bodyType,
+    bodyFields: draft.bodyFields.map((field) => [field.id, field.key, field.value, field.enabled, field.kind, field.description]),
     authType: draft.authType,
     token: draft.token,
     username: draft.username,
@@ -190,6 +196,17 @@ function rowsToObject(rows: Row[]): Record<string, string> {
     if (key && row.enabled && !(key in result)) result[key] = row.value;
   });
   return result;
+}
+
+function emptyBodyField(kind: RequestBodyField['kind'] = 'text'): RequestBodyField {
+  return { id: newId(), key: '', value: '', enabled: true, kind };
+}
+
+function multipartEnvelope(request: unknown, files: Record<string, File>): FormData {
+  const form = new FormData();
+  form.append('request', JSON.stringify(request));
+  for (const [fieldId, file] of Object.entries(files)) form.append('upload_' + fieldId, file, file.name);
+  return form;
 }
 
 /** Return the authorization header implied by the auth fields, if any. */
@@ -262,6 +279,8 @@ function buildRequest(draft: Draft, project?: Project | null): ApiRequest {
     headers,
     query_params: rowsToObject(draft.query),
     body: (body ?? null) as ApiRequest['body'],
+    body_type: draft.includeBody ? draft.bodyType : undefined,
+    body_fields: draft.includeBody ? draft.bodyFields : [],
     timeout_seconds: 120,
     ...(project?.id ? { project_id: project.id } : {}),
     ...(draft.collectionId ? { collection_id: draft.collectionId } : {}),
@@ -281,8 +300,12 @@ function newDraft(saved?: SavedRequest, collectionId?: string): Draft {
     headers: toRows(saved?.headers),
     query: toRows(saved?.query_params),
     body: bodyText(saved?.body),
-    includeBody: saved ? saved.include_body !== false && saved?.body != null : false,
-    bodyType: 'json',
+    includeBody: saved
+      ? saved.include_body !== false && (saved.body != null || Boolean(saved.body_fields?.length))
+      : false,
+    bodyType: saved?.body_type || 'json',
+    bodyFields: Array.isArray(saved?.body_fields) ? saved.body_fields.map((field) => ({ ...field, id: field.id || newId() })) : [],
+    bodyFiles: {},
     authType: saved ? ((saved.auth?.mode || 'none') as Draft['authType']) : 'inherit',
     token: String(saved?.auth?.token || ''),
     username: String(saved?.auth?.username || ''),
@@ -763,8 +786,10 @@ export default function ApiWorkspacePage() {
         headers: toRows(parsed.headers),
         query: toRows(parsed.query_params),
         body: bodyText(parsed.body),
-        includeBody: parsed.body != null,
-        bodyType: 'json',
+        includeBody: parsed.body != null || Boolean(parsed.body_fields?.length),
+        bodyType: parsed.body_type || 'json',
+        bodyFields: parsed.body_fields || [],
+        bodyFiles: {},
         response: undefined,
       };
       return { ...next, dirty: signatureOf(next) !== item.baseline };
@@ -823,27 +848,30 @@ export default function ApiWorkspacePage() {
     if (!active) return;
     update({ busy: true });
     const reqPayload = buildRequest(active, project);
+    const proxyPayload = active.bodyType === 'multipart'
+      ? multipartEnvelope(reqPayload, active.bodyFiles)
+      : reqPayload;
     try {
       let result: HttpResult;
       if (sendMode === 'direct') {
         try {
           const vars = resolveProjectVariables(project, active.collectionId);
-          result = await sendBrowserRequest(reqPayload, vars);
+          result = await sendBrowserRequest(reqPayload, vars, 60_000, active.bodyFiles);
         } catch (err) {
           if (err instanceof TypeError) {
-            result = await api.post<HttpResult>('/api/v1/http/send', reqPayload, { timeoutMs: LLM_TIMEOUT_MS });
+            result = await api.post<HttpResult>(active.bodyType === 'multipart' ? '/api/v1/http/send/multipart' : '/api/v1/http/send', proxyPayload, { timeoutMs: LLM_TIMEOUT_MS });
             showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success');
           } else {
             throw err;
           }
         }
       } else {
-        result = await api.post<HttpResult>('/api/v1/http/send', reqPayload, { timeoutMs: LLM_TIMEOUT_MS });
+        result = await api.post<HttpResult>(active.bodyType === 'multipart' ? '/api/v1/http/send/multipart' : '/api/v1/http/send', proxyPayload, { timeoutMs: LLM_TIMEOUT_MS });
       }
-      update({ response: result, busy: false });
+      update({ response: result, busy: false, bodyFiles: {} });
       setFlash({ tone: result.status < 400 ? 'ok' : 'bad', text: 'Response ' + String(result.status) + ' in ' + formatLatency(result.elapsed_ms) });
     } catch (reason) {
-      update({ busy: false });
+      update({ busy: false, bodyFiles: {} });
       fail(reason);
     }
   };
@@ -863,13 +891,14 @@ export default function ApiWorkspacePage() {
       if (sendMode === 'direct') {
         try {
           const vars = resolveProjectVariables(project, active.collectionId);
-          const rawResult = await sendBrowserRequest(reqPayload, vars);
+          const rawResult = await sendBrowserRequest(reqPayload, vars, 60_000, active.bodyFiles);
           result = evaluateClientAssertions(rawResult, checks);
         } catch (err) {
           if (err instanceof TypeError) {
+            const assertionPayload = { request: reqPayload, assertions: checks };
             result = await api.post<HttpResult>(
-              '/api/v1/http/execute-assertions',
-              { request: reqPayload, assertions: checks },
+              active.bodyType === 'multipart' ? '/api/v1/http/execute-assertions/multipart' : '/api/v1/http/execute-assertions',
+              active.bodyType === 'multipart' ? multipartEnvelope(assertionPayload, active.bodyFiles) : assertionPayload,
               { timeoutMs: LLM_TIMEOUT_MS },
             );
             showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success');
@@ -878,17 +907,18 @@ export default function ApiWorkspacePage() {
           }
         }
       } else {
+        const assertionPayload = { request: reqPayload, assertions: checks };
         result = await api.post<HttpResult>(
-          '/api/v1/http/execute-assertions',
-          { request: reqPayload, assertions: checks },
+          active.bodyType === 'multipart' ? '/api/v1/http/execute-assertions/multipart' : '/api/v1/http/execute-assertions',
+          active.bodyType === 'multipart' ? multipartEnvelope(assertionPayload, active.bodyFiles) : assertionPayload,
           { timeoutMs: LLM_TIMEOUT_MS },
         );
       }
-      update({ response: result, busy: false });
+      update({ response: result, busy: false, bodyFiles: {} });
       const passed = result.assertion_results?.filter((item) => item.passed).length ?? 0;
       setFlash({ tone: result.assertions_passed ? 'ok' : 'bad', text: String(passed) + ' of ' + String(checks.length) + ' checks passed.' });
     } catch (reason) {
-      update({ busy: false });
+      update({ busy: false, bodyFiles: {} });
       fail(reason);
     }
   };
@@ -919,6 +949,8 @@ export default function ApiWorkspacePage() {
       headers: active.headers.filter((row) => row.key.trim()),
       query_params: active.query.filter((row) => row.key.trim()),
       body,
+      body_type: active.bodyType,
+      body_fields: active.bodyFields,
       include_body: active.includeBody,
       auth: {
         mode: active.authType,
@@ -966,7 +998,7 @@ export default function ApiWorkspacePage() {
   };
 
   /** Copy a draft or saved request as a cURL command. */
-  const copyAsCurl = async (source: { method: string; url: string; headers?: ValueRow[] | Record<string, unknown>; query_params?: ValueRow[] | Record<string, unknown>; body?: unknown; include_body?: boolean }, collectionId?: string) => {
+  const copyAsCurl = async (source: { method: string; url: string; headers?: ValueRow[] | Record<string, unknown>; query_params?: ValueRow[] | Record<string, unknown>; body?: unknown; body_type?: RequestBodyType; body_fields?: RequestBodyField[]; include_body?: boolean }, collectionId?: string) => {
     try {
       const variables = resolveProjectVariables(project, collectionId);
       const resolved = interpolateValue(source, variables);
@@ -2005,17 +2037,17 @@ export default function ApiWorkspacePage() {
                           </label>
                           <Select
                             value={active.bodyType}
-                            aria-label="Body language"
-                            title="Choose how the request body is formatted and sent."
-                            className="h-7 !w-[5rem] shrink-0 px-1 pr-5 text-[10.5px]"
-                            style={{ width: '5rem' }}
+                            aria-label="Body type"
+                            title="Choose JSON, text, XML, URL-encoded form, or multipart form data."
+                            className="h-7 !w-[10rem] shrink-0 px-1 pr-5 text-[10.5px]"
+                            style={{ width: '10rem' }}
                             disabled={!active.includeBody}
                             onChange={(event) => update({
                               bodyType: event.target.value as Draft['bodyType'],
                             })}
                           >
                             {BODY_TYPES.map((type) => (
-                              <option key={type} value={type}>{type.toUpperCase()}</option>
+                              <option key={type.value} value={type.value}>{type.label}</option>
                             ))}
                           </Select>
                           <Button
@@ -2040,19 +2072,111 @@ export default function ApiWorkspacePage() {
                             {bodyJsonValid ? 'valid JSON' : 'invalid JSON: sent as raw text'}
                           </span>
                         ) : null}
-                        <VariableTextarea
-                          rows={9}
-                          aria-label="Request body"
-                          title="Request payload. JSON is parsed before sending when JSON is selected."
-                          placeholder='{"key": "value"}'
-                          value={active.body}
-                          disabled={!active.includeBody}
-                          project={project}
-                          collectionId={active.collectionId}
-                          onSaved={applyProjectVariableUpdate}
-                          onSubmit={() => void send()}
-                          onChange={(body) => update({ body })}
-                        />
+                        {active.bodyType === 'urlencoded' || active.bodyType === 'multipart' ? (
+                          <div className="space-y-2" aria-label="Form body fields">
+                            {active.bodyFields.map((field, index) => (
+                              <div key={field.id} className="grid min-w-0 grid-cols-[auto_minmax(5rem,1fr)_minmax(6rem,1.4fr)_auto] items-center gap-1.5 rounded-md border border-line-soft p-1.5">
+                                <Checkbox
+                                  checked={field.enabled}
+                                  aria-label={'Enable form field ' + String(index + 1)}
+                                  disabled={!active.includeBody}
+                                  onChange={(event) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, enabled: event.target.checked } : item) })}
+                                />
+                                <Input
+                                  value={field.key}
+                                  aria-label="Form field name"
+                                  placeholder="Key"
+                                  className="h-7 min-w-0 text-xs"
+                                  disabled={!active.includeBody}
+                                  onChange={(event) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, key: event.target.value } : item) })}
+                                />
+                                {active.bodyType === 'multipart' ? (
+                                  <div className="flex min-w-0 items-center gap-1">
+                                    <Select
+                                      value={field.kind}
+                                      aria-label="Multipart field type"
+                                      className="h-7 w-[4.5rem] shrink-0 px-1 text-[10px]"
+                                      disabled={!active.includeBody}
+                                      onChange={(event) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, kind: event.target.value as RequestBodyField['kind'] } : item) })}
+                                    >
+                                      <option value="text">Text</option>
+                                      <option value="file">File</option>
+                                    </Select>
+                                    {field.kind === 'file' ? (
+                                      <input
+                                        key={field.id + ':' + String(active.bodyFiles[field.id]?.name || '')}
+                                        type="file"
+                                        aria-label={'Select file for ' + (field.key || 'multipart field')}
+                                        className="min-w-0 flex-1 text-[10px] text-text-dim"
+                                        disabled={!active.includeBody}
+                                        onChange={(event) => {
+                                          const file = event.target.files?.[0];
+                                          if (!file) return;
+                                          update({ bodyFiles: { ...active.bodyFiles, [field.id]: file } });
+                                        }}
+                                      />
+                                    ) : (
+                                      <VariableInput
+                                        value={field.value}
+                                        aria-label="Form field value"
+                                        placeholder="Value"
+                                        project={project}
+                                        collectionId={active.collectionId}
+                                        onSaved={applyProjectVariableUpdate}
+                                        onChange={(value) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, value } : item) })}
+                                      />
+                                    )}
+                                  </div>
+                                ) : (
+                                  <VariableInput
+                                    value={field.value}
+                                    aria-label="Form field value"
+                                    placeholder="Value"
+                                    project={project}
+                                    collectionId={active.collectionId}
+                                    onSaved={applyProjectVariableUpdate}
+                                    onChange={(value) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, value } : item) })}
+                                  />
+                                )}
+                                <IconButton
+                                  icon="close"
+                                  label="Remove form field"
+                                  onClick={() => {
+                                    update({
+                                      bodyFields: active.bodyFields.filter((item) => item.id !== field.id),
+                                      bodyFiles: Object.fromEntries(Object.entries(active.bodyFiles).filter(([id]) => id !== field.id)),
+                                    });
+                                  }}
+                                />
+                              </div>
+                            ))}
+                            <Button
+                              small
+                              icon="plus"
+                              disabled={!active.includeBody}
+                              onClick={() => update({ bodyFields: [...active.bodyFields, emptyBodyField()] })}
+                            >
+                              Add field
+                            </Button>
+                            {active.bodyType === 'multipart' ? (
+                              <p className="text-[10px] text-text-mute">Files are selected for this request and are not saved with the request.</p>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <VariableTextarea
+                            rows={9}
+                            aria-label="Request body"
+                            title="Request payload. JSON is parsed before sending when JSON is selected."
+                            placeholder='{"key": "value"}'
+                            value={active.body}
+                            disabled={!active.includeBody}
+                            project={project}
+                            collectionId={active.collectionId}
+                            onSaved={applyProjectVariableUpdate}
+                            onSubmit={() => void send()}
+                            onChange={(body) => update({ body })}
+                          />
+                        )}
                       </div>
                     ) : null}
 
