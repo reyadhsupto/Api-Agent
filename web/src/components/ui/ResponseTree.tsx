@@ -76,7 +76,7 @@ function JsonNode({
           ? <span className="text-warn">{String(value)}</span>
           : <span className="text-text-mute">null</span>;
     return (
-      <div className="pl-4 font-mono text-[11.5px] leading-relaxed">
+      <div className="pl-4 font-mono text-body-sm leading-relaxed">
         {label !== undefined ? <span className="text-accent">&quot;{label}&quot;: </span> : null}
         {rendered}
       </div>
@@ -90,19 +90,19 @@ function JsonNode({
   const closeBracket = isArray ? ']' : '}';
 
   return (
-    <div className="pl-3 font-mono text-[11.5px] leading-relaxed">
+    <div className="pl-3 font-mono text-body-sm leading-relaxed">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         className="inline-flex items-center gap-1 rounded px-1 text-left hover:bg-hover"
       >
-        <span className="inline-block w-3 text-center text-[10px] text-text-mute">
+        <span className="inline-block w-3 text-center text-micro text-text-mute">
           {open ? '▾' : '▸'}
         </span>
         {label !== undefined ? <span className="text-accent">&quot;{label}&quot;: </span> : null}
         <span className="text-text-dim">{openBracket}</span>
         {!open ? (
-          <span className="rounded bg-panel-alt px-1 text-[10px] text-text-mute">
+          <span className="rounded bg-panel-alt px-1 text-micro text-text-mute">
             {entries.length} {isArray ? 'items' : 'keys'}
           </span>
         ) : null}
@@ -181,7 +181,7 @@ function XmlNodeView({
   const attrText = node.attrs.map(([k, v]) => ` ${k}="${v}"`).join('');
   if (node.children.length === 0) {
     return (
-      <div className="pl-4 font-mono text-[11.5px] leading-relaxed">
+      <div className="pl-4 font-mono text-body-sm leading-relaxed">
         <span className="text-accent">&lt;{node.tag}{attrText}&gt;</span>
         {node.text ? <span className="text-ok">{node.text}</span> : null}
         <span className="text-accent">&lt;/{node.tag}&gt;</span>
@@ -190,18 +190,18 @@ function XmlNodeView({
   }
 
   return (
-    <div className="pl-3 font-mono text-[11.5px] leading-relaxed">
+    <div className="pl-3 font-mono text-body-sm leading-relaxed">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         className="inline-flex items-center gap-1 rounded px-1 text-left hover:bg-hover"
       >
-        <span className="inline-block w-3 text-center text-[10px] text-text-mute">
+        <span className="inline-block w-3 text-center text-micro text-text-mute">
           {open ? '▾' : '▸'}
         </span>
         <span className="text-accent">&lt;{node.tag}{attrText}&gt;</span>
         {!open ? (
-          <span className="rounded bg-panel-alt px-1 text-[10px] text-text-mute">
+          <span className="rounded bg-panel-alt px-1 text-micro text-text-mute">
             {node.children.length} nodes
           </span>
         ) : null}
@@ -254,7 +254,7 @@ export default function ResponseTree({
 
   if (!parsedJson && !parsedXml) {
     return (
-      <pre className="aa-scroll max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line-soft bg-panel-alt p-3 font-mono text-[11.5px] leading-relaxed text-text">
+      <pre className="aa-scroll max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line-soft bg-panel-alt p-3 font-mono text-body-sm leading-relaxed text-text">
         {text || 'Empty response body'}
       </pre>
     );
@@ -263,7 +263,7 @@ export default function ResponseTree({
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-end">
-        <span className="text-[10.5px] text-text-mute">
+        <span className="text-caption text-text-mute">
           {parsedJson ? 'JSON breakpoints' : 'XML breakpoints'}
         </span>
       </div>

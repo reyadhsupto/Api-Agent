@@ -9,8 +9,9 @@ import { Badge, Button, Input, Modal, cx } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { useSession } from '@/context/AuthContext';
 import { api } from '@/lib/api';
+import WorkflowSketch from '@/components/login/WorkflowSketch';
 import ThemeToggle from './ThemeToggle';
-import { WORKSPACE_MODULES } from '@/lib/navigation';
+import { MODULE_GROUP_COPY, MODULE_GROUPS, WORKSPACE_MODULES } from '@/lib/navigation';
 
 interface NavEntry {
   label: string;
@@ -30,10 +31,52 @@ interface StaticPageEntry {
   icon?: string;
 }
 
-const NAV: NavEntry[] = [
-  { label: 'Home', href: '/workspace', icon: 'home', hint: 'Workspace overview' },
-  ...WORKSPACE_MODULES,
-];
+const HOME: NavEntry = { label: 'Home', href: '/workspace', icon: 'home', hint: 'Workspace overview' };
+
+/**
+ * Render one sidebar destination with its active indicator.
+ *
+ * @param props - Destination, active state, rail mode, and tooltip handlers.
+ * @returns Navigation link element.
+ */
+function NavLink({
+  item,
+  active,
+  collapsed,
+  onTooltip,
+  onTooltipEnd,
+}: {
+  item: NavEntry;
+  active: boolean;
+  collapsed: boolean;
+  onTooltip: (event: React.MouseEvent<HTMLElement> | React.FocusEvent<HTMLElement>, label: string) => void;
+  onTooltipEnd: () => void;
+}) {
+  const tip = `${item.label} · ${item.hint}`;
+  return (
+    <Link
+      href={item.href}
+      aria-current={active ? 'page' : undefined}
+      aria-label={collapsed ? item.label : undefined}
+      onMouseEnter={(event) => onTooltip(event, tip)}
+      onMouseLeave={onTooltipEnd}
+      onFocus={(event) => onTooltip(event, tip)}
+      onBlur={onTooltipEnd}
+      className={cx(
+        'relative flex items-center gap-2.5 rounded-md px-2 py-1.5 text-body-sm transition-colors',
+        collapsed && 'justify-center px-1 py-2',
+        active
+          ? 'bg-active font-semibold text-text'
+          : 'text-text-dim hover:bg-hover hover:text-text',
+      )}
+    >
+      {active ? <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-0.5 rounded-r bg-accent" /> : null}
+      <Icon name={item.icon} size={15} className={cx('shrink-0', active ? 'text-accent' : 'text-text-mute')} />
+      {!collapsed && <span className="min-w-0 truncate">{item.label}</span>}
+      {collapsed ? <span className="sr-only">{item.label}: {item.hint}</span> : null}
+    </Link>
+  );
+}
 
 /**
  * Render the persistent project rail and workspace navigation.
@@ -115,15 +158,13 @@ export default function Sidebar() {
       collapsed ? 'w-16' : 'w-64',
     )}>
       <div className={cx('flex items-center gap-2.5 border-b border-line py-3.5', collapsed ? 'justify-center px-2' : 'px-4')}>
-        <span className="flex h-8 w-8 items-center justify-center rounded-md border border-line-accent bg-accent-soft text-[12px] font-extrabold tracking-tight text-text">
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-accent-fill font-mono text-caption font-bold text-on-accent">
           AA
         </span>
         {!collapsed && (
           <span className="min-w-0">
-            <span className="block truncate text-[13px] font-bold leading-tight text-text">Api-Agent</span>
-            <span className="block text-[10px] font-semibold uppercase tracking-[0.09em] text-text-mute">
-              QA Workbench
-            </span>
+            <span className="block truncate text-body font-bold leading-tight text-text">Api-Agent</span>
+            <span className="block text-micro text-text-mute">QA workbench</span>
           </span>
         )}
         {!collapsed ? (
@@ -151,7 +192,7 @@ export default function Sidebar() {
         {!collapsed ? <>
         <label
           htmlFor="sidebar-project"
-          className="mb-1.5 block text-[10px] font-semibold uppercase tracking-[0.09em] text-text-mute"
+          className="mb-1.5 block text-micro font-semibold uppercase tracking-eyebrow text-text-mute"
         >
           Project
         </label>
@@ -162,7 +203,7 @@ export default function Sidebar() {
           onChange={(event) => setSelectedProjectId(event.target.value || null)}
           disabled={isLoading || projects.length === 0}
           className={cx(
-            'h-9 w-full cursor-pointer rounded-md border border-line-strong bg-panel-alt px-2 text-[12.5px] font-medium text-text',
+            'h-9 w-full cursor-pointer rounded-md border border-line-strong bg-panel-alt px-2 text-body-sm font-medium text-text',
             'hover:border-line-contrast focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25',
             'disabled:cursor-not-allowed disabled:opacity-50',
           )}
@@ -178,7 +219,7 @@ export default function Sidebar() {
 
         {!collapsed && (
           <details className="mt-2">
-            <summary className="flex cursor-pointer list-none items-center gap-1 text-[11px] font-semibold text-text-dim hover:text-text [&::-webkit-details-marker]:hidden">
+            <summary className="flex cursor-pointer list-none items-center gap-1 text-caption font-semibold text-text-dim hover:text-text [&::-webkit-details-marker]:hidden">
               <Icon name="plus" size={12} />
               New project
             </summary>
@@ -202,7 +243,7 @@ export default function Sidebar() {
               >
                 {busy ? 'Creating' : 'Create project'}
               </Button>
-              {error ? <p className="text-[11px] text-bad">{error}</p> : null}
+              {error ? <p className="text-caption text-bad">{error}</p> : null}
             </div>
           </details>
         )}
@@ -211,114 +252,63 @@ export default function Sidebar() {
 
       <nav className="aa-scroll flex-1 overflow-y-auto p-2">
         <ul className="flex flex-col gap-0.5">
-          {NAV.map((item) => {
-            const active = pathname === item.href || (
-              item.href !== '/workspace' && pathname.startsWith(item.href + '/')
-            );
-            return (
-              <li key={item.href}>
-                <Link
-                  href={item.href}
-                  aria-current={active ? 'page' : undefined}
-                  aria-label={collapsed ? item.label : undefined}
-                  onMouseEnter={(event) => showCollapsedTooltip(event, `${item.label} · ${item.hint}`)}
-                  onMouseLeave={() => setCollapsedTooltip(null)}
-                  onFocus={(event) => showCollapsedTooltip(event, `${item.label} · ${item.hint}`)}
-                  onBlur={() => setCollapsedTooltip(null)}
-                  className={cx(
-                    'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
-                    collapsed && 'justify-center px-1',
-                    'overflow-hidden',
-                    active
-                      ? 'border-line-accent bg-accent-soft text-text'
-                      : 'border-transparent text-text-dim hover:bg-hover hover:text-text',
-                  )}
-                >
-                  <div className="shrink-0"><Icon name={item.icon} size={15} /></div>
-                  {!collapsed && (
-                    <span className="min-w-0 overflow-hidden">
-                      <span className="block truncate text-[12.5px] font-semibold">{item.label}</span>
-                      <span className="block truncate text-[10.5px] text-text-mute">{item.hint}</span>
-                    </span>
-                  )}
-                  {collapsed ? <span className="sr-only">{item.label}: {item.hint}</span> : null}
-                </Link>
-              </li>
-            );
-          })}
-          {identity?.role === 'super_admin' ? (
-            <li>
-              <Link
-                href="/workspace/admin"
-                aria-current={pathname === '/workspace/admin' ? 'page' : undefined}
-                aria-label={collapsed ? 'Admin' : undefined}
-                onMouseEnter={(event) => showCollapsedTooltip(event, 'Administration · Accounts and project access')}
-                onMouseLeave={() => setCollapsedTooltip(null)}
-                onFocus={(event) => showCollapsedTooltip(event, 'Administration · Accounts and project access')}
-                onBlur={() => setCollapsedTooltip(null)}
-                className={cx(
-                  'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
-                  collapsed && 'justify-center px-1',
-                  'overflow-hidden',
-                  pathname === '/workspace/admin'
-                    ? 'border-line-accent bg-accent-soft text-text'
-                    : 'border-transparent text-text-dim hover:bg-hover hover:text-text',
-                )}
-              >
-                <div className="shrink-0"><Icon name="layers" size={15} /></div>
-                {!collapsed && (
-                  <span className="min-w-0 overflow-hidden">
-                    <span className="block truncate text-[12.5px] font-semibold">Admin</span>
-                    <span className="block truncate text-[10.5px] text-text-mute">Accounts &amp; permissions</span>
-                  </span>
-                )}
-              </Link>
-            </li>
-          ) : null}
+          <li>
+            <NavLink item={HOME} active={pathname === '/workspace'} collapsed={collapsed} onTooltip={showCollapsedTooltip} onTooltipEnd={() => setCollapsedTooltip(null)} />
+          </li>
         </ul>
+        {MODULE_GROUPS.map((group) => (
+          <div key={group} className={cx('mt-2.5', collapsed && 'border-t border-line-soft pt-2')}>
+            {!collapsed ? (
+              <p className="mb-1 px-2 text-micro font-semibold uppercase tracking-eyebrow text-text-mute">{group}</p>
+            ) : null}
+            <ul className="flex flex-col gap-0.5">
+              {WORKSPACE_MODULES.filter((item) => item.group === group).map((item) => (
+                <li key={item.href}>
+                  <NavLink
+                    item={item}
+                    active={pathname === item.href || pathname.startsWith(item.href + '/')}
+                    collapsed={collapsed}
+                    onTooltip={showCollapsedTooltip}
+                    onTooltipEnd={() => setCollapsedTooltip(null)}
+                  />
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+        {identity?.role === 'super_admin' ? (
+          <ul className={cx('mt-2.5 flex flex-col gap-0.5', collapsed && 'border-t border-line-soft pt-2')}>
+            <li>
+              <NavLink
+                item={{ label: 'Admin', href: '/workspace/admin', icon: 'lock', hint: 'Accounts & permissions' }}
+                active={pathname === '/workspace/admin'}
+                collapsed={collapsed}
+                onTooltip={showCollapsedTooltip}
+                onTooltipEnd={() => setCollapsedTooltip(null)}
+              />
+            </li>
+          </ul>
+        ) : null}
         {staticPages.length > 0 ? (
           <div className="mt-3 border-t border-line-soft pt-2">
             {!collapsed ? (
-              <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-[0.09em] text-text-mute">
+              <p className="mb-1 px-2 text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
                 Tools
               </p>
             ) : null}
             <ul className="flex flex-col gap-0.5">
               {staticPages.map((page) => {
                 const href = `/workspace/tools/${encodeURIComponent(page.slug)}`;
-                const active = pathname === href;
+                const icon = ALLOWED_TOOL_ICONS.has(page.icon as IconName) ? (page.icon as IconName) : 'file';
                 return (
                   <li key={page.slug}>
-                    <Link
-                      href={href}
-                      aria-current={active ? 'page' : undefined}
-                      aria-label={collapsed ? page.title : undefined}
-                      onMouseEnter={(event) => showCollapsedTooltip(event, `${page.title} · ${page.hint}`)}
-                      onMouseLeave={() => setCollapsedTooltip(null)}
-                      onFocus={(event) => showCollapsedTooltip(event, `${page.title} · ${page.hint}`)}
-                      onBlur={() => setCollapsedTooltip(null)}
-                      className={cx(
-                        'flex items-center gap-2 rounded-md border px-2 py-2 transition-colors',
-                        collapsed && 'justify-center px-1',
-                        'overflow-hidden',
-                        active
-                          ? 'border-line-accent bg-accent-soft text-text'
-                          : 'border-transparent text-text-dim hover:bg-hover hover:text-text',
-                      )}
-                    >
-                      <div className="shrink-0">
-                        <Icon
-                          name={ALLOWED_TOOL_ICONS.has(page.icon as IconName) ? (page.icon as IconName) : 'file'}
-                          size={15}
-                        />
-                      </div>
-                      {!collapsed && (
-                        <span className="min-w-0 overflow-hidden">
-                          <span className="block truncate text-[12.5px] font-semibold">{page.title}</span>
-                          <span className="block truncate text-[10.5px] text-text-mute">{page.hint}</span>
-                        </span>
-                      )}
-                    </Link>
+                    <NavLink
+                      item={{ label: page.title, href, icon, hint: page.hint }}
+                      active={pathname === href}
+                      collapsed={collapsed}
+                      onTooltip={showCollapsedTooltip}
+                      onTooltipEnd={() => setCollapsedTooltip(null)}
+                    />
                   </li>
                 );
               })}
@@ -343,7 +333,7 @@ export default function Sidebar() {
           )}
         >
           <Icon name="info" size={15} />
-          {!collapsed ? <span className="text-[12.5px] font-semibold">Project flow</span> : null}
+          {!collapsed ? <span className="text-body-sm font-semibold">Project flow</span> : null}
         </button>
       </div>
 
@@ -353,13 +343,13 @@ export default function Sidebar() {
         ) : null}
         <ThemeToggle compact={collapsed} />
         {!collapsed && (
-          <p className="mt-2 text-[10px] text-text-mute">v0.2.0 / FastAPI + Next.js</p>
+          <p className="mt-2 text-micro text-text-mute">v0.2.0 / FastAPI + Next.js</p>
         )}
       </div>
       {collapsedTooltip && collapsed ? (
         <div
           role="tooltip"
-          className="pointer-events-none fixed z-[100] -translate-y-1/2 max-w-64 break-words rounded-md border border-line-strong bg-elevated px-2.5 py-1.5 text-[11px] font-medium text-text shadow-2"
+          className="pointer-events-none fixed z-[100] -translate-y-1/2 max-w-64 break-words rounded-md border border-line-strong bg-elevated px-2.5 py-1.5 text-caption font-medium text-text shadow-2"
           style={{ top: collapsedTooltip.top, left: collapsedTooltip.left }}
         >
           {collapsedTooltip.label}
@@ -398,15 +388,15 @@ export default function Sidebar() {
                 >
                   <Icon name={selected ? 'check' : 'database'} size={14} className={selected ? 'text-accent' : 'text-text-mute'} />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[12px] font-semibold">{project.name}</span>
-                    <span className="block truncate font-mono text-[9px] text-text-mute">{project.id}</span>
+                    <span className="block truncate text-body-sm font-semibold">{project.name}</span>
+                    <span className="block truncate font-mono text-micro text-text-mute">{project.id}</span>
                   </span>
                   {selected ? <Badge tone="accent" dot={false}>Current</Badge> : null}
                 </button>
               );
             })}
             {visibleProjects.length === 0 ? (
-              <p className="px-3 py-4 text-center text-[11px] text-text-mute">
+              <p className="px-3 py-4 text-center text-caption text-text-mute">
                 {projects.length ? 'No projects match your search.' : 'No projects available.'}
               </p>
             ) : null}
@@ -420,30 +410,81 @@ export default function Sidebar() {
         onClose={() => setProjectFlowOpen(false)}
         wide
       >
-        <div className="grid gap-3 sm:grid-cols-2">
-          {[
-            { step: '1', title: 'Home', text: 'Choose a project and get an overview of its testing workspace.' },
-            { step: '2', title: 'API Workspace', text: 'Create collections & folders, upload docs (PDF, DOCX, Markdown, TXT) or import OpenAPI/Postman collections, edit requests, inspect responses, and discover dependent flows.' },
-            { step: '3', title: 'Test Cases', text: 'Select endpoints, add run-specific requirements, generate independent cases or flows, edit them, and execute tests.' },
-            { step: '4', title: 'Project Chat', text: 'Discuss product behavior and uncertainties. Review conversation context, prepare Knowledge Hub updates, and save approved project knowledge.' },
-            { step: '5', title: 'Activity Logs', text: 'Review generation and Knowledge Hub prompts, responses, saved versions, and outcomes.' },
-          ].map((item) => (
-            <section key={item.step} className="rounded-lg border border-line-soft bg-panel-alt p-3">
-              <div className="flex items-center gap-2">
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[11px] font-bold text-accent">{item.step}</span>
-                <h3 className="text-[12.5px] font-bold text-text">{item.title}</h3>
-              </div>
-              <p className="mt-2 text-[11.5px] leading-relaxed text-text-dim">{item.text}</p>
-            </section>
-          ))}
-          <section className="rounded-lg border border-line-soft bg-panel-alt p-3 sm:col-span-2">
-            <h3 className="text-[12.5px] font-bold text-text">Typical sequence</h3>
-            <p className="mt-2 text-[11.5px] leading-relaxed text-text-dim">
-              Import and organise requests in API Workspace. Build and run cases in Test Cases. Use Project Chat to review product knowledge, then check prompts and results in Activity Logs.
-            </p>
-          </section>
-        </div>
+        <ProjectFlowGuide isAdmin={identity?.role === 'super_admin'} onNavigate={() => setProjectFlowOpen(false)} />
       </Modal>
     </aside>
+  );
+}
+
+interface FlowStep {
+  href: string;
+  label: string;
+  guide: string;
+}
+
+/** Workspace entry step shown before the grouped modules. */
+const HOME_STEP: FlowStep = {
+  href: '/workspace',
+  label: 'Home',
+  guide: 'Choose a project and see its endpoint, case, suite, and run counts.',
+};
+
+/** Administration step, shown only to super admins. */
+const ADMIN_STEP: FlowStep = {
+  href: '/workspace/admin',
+  label: 'Admin',
+  guide: 'Manage accounts and project permissions, and mount custom HTML pages under Tools in the sidebar.',
+};
+
+/**
+ * Render the Project flow guide: every workspace page, grouped and numbered in
+ * sidebar order, with a link to each page and the usual end-to-end sequence.
+ */
+function ProjectFlowGuide({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigate: () => void }) {
+  let step = 1;
+  const sections: Array<{ title: string; copy: string; steps: Array<FlowStep & { number: number }> }> = [
+    { title: 'Start', copy: 'Pick the project every other page works in.', steps: [{ ...HOME_STEP, number: step++ }] },
+    ...MODULE_GROUPS.map((group) => ({
+      title: group,
+      copy: MODULE_GROUP_COPY[group],
+      steps: WORKSPACE_MODULES.filter((module) => module.group === group).map((module) => ({ ...module, number: step++ })),
+    })),
+    ...(isAdmin ? [{ title: 'Administer', copy: 'Visible to super admins only.', steps: [{ ...ADMIN_STEP, number: step++ }] }] : []),
+  ];
+
+  return (
+    <div className="space-y-5">
+      <div className="aa-scene rounded-md border border-line-soft px-4 py-3">
+        <WorkflowSketch className="mx-auto w-full max-w-[520px]" />
+      </div>
+      {sections.map((section) => (
+        <section key={section.title}>
+          <h3 className="text-body-sm font-semibold text-text">
+            {section.title} <span className="font-normal text-text-mute">· {section.copy}</span>
+          </h3>
+          <ol className="mt-1.5 divide-y divide-line-soft border-y border-line-soft">
+            {section.steps.map((item) => (
+              <li key={item.href} className="grid grid-cols-[2rem_9rem_minmax(0,1fr)] gap-x-3 py-2 max-sm:grid-cols-[2rem_minmax(0,1fr)]">
+                <span className="pt-px text-right font-mono text-caption tabular-nums text-text-mute">{item.number}.</span>
+                <Link href={item.href} onClick={onNavigate} className="text-body-sm font-semibold text-text underline-offset-2 hover:text-accent hover:underline">
+                  {item.label}
+                </Link>
+                <p className="text-body-sm leading-relaxed text-text-dim max-sm:col-start-2">{item.guide}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+      ))}
+      <section>
+        <h3 className="text-body-sm font-semibold text-text">Typical sequence</h3>
+        <ol className="mt-1.5 list-decimal space-y-1 pl-5 text-body-sm leading-relaxed text-text-dim">
+          <li>Import or compose requests in API Workspace, and save product knowledge from Project Chat to the Knowledge Hub.</li>
+          <li>Generate or write cases in Test Cases. Create a release revision when requirements change.</li>
+          <li>Group cases into Test Suites, or into a Test Plan linked to requirements from Traceability.</li>
+          <li>Start the run in Test Runs and log failures in Bug Reports.</li>
+          <li>Write the UAT report and collect sign-off in Release Sign-off, send the release mail, and check prompts and outcomes in Activity Logs.</li>
+        </ol>
+      </section>
+    </div>
   );
 }

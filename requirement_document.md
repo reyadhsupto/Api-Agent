@@ -1,10 +1,10 @@
 # Product Requirements Document - Api-Agent
 
 ## 1. Overview
-Api-Agent is a local, single-user tool that manages API requests, uses free-tier AI models to generate functional test cases (positive, negative, edge, race), executes them, and displays detailed request/response metadata with assertion results. Project data and saved request collections persist in PostgreSQL; a unified API Workspace supports request composition and quick checks.
+Api-Agent is a local, multi-user QA workspace (with role-based project access) that manages API requests, uses configurable AI providers (free-tier models plus optional paid Anthropic Claude) to generate functional test cases (positive, negative, edge, race), executes them, and displays detailed request/response metadata with assertion results. Project data and saved request collections persist in PostgreSQL; a unified API Workspace supports request composition and quick checks.
 
 ## 2. Goals
-- Accept single-line or multiline cURL in the request URL field and auto-parse after one second of inactivity into structured request components.
+- Accept single-line or multiline cURL in the request URL field and auto-parse after three seconds of inactivity into structured request components.
 - Generate AI-powered test cases based on the parsed request and optional business requirements.
 - Execute generated test cases against the target API.
 - Display execution results including request URL, headers, path params, query params, payload, response payload, status, latency, headers, and assertion output.
@@ -17,7 +17,6 @@ Api-Agent is a local, single-user tool that manages API requests, uses free-tier
 - Allow the model to return as many complete flow scenarios as the provider output limit supports; do not request a fixed count.
 
 ## 3. Non-Goals (Out of Scope for MVP)
-- Multi-user workspaces and authentication.
 - Postman environment, collection scripts, and authentication import.
 - Export of test cases or reports (JSON, HTML, PDF, JUnit).
 - Scheduled or recurring test executions.
@@ -56,7 +55,8 @@ I want to compose a temporary request in the API Workspace, import cURL, and ins
 - Allow multiple assertion instances per type and enable/disable each assertion before execution.
 
 ### FR-04: LLM Fallback
-- Maintain an ordered list of free-tier LLM providers.
+- Maintain an ordered list of LLM providers (`LLM_PROVIDER_ORDER`): optional paid Anthropic Claude first, then the free-tier providers.
+- Treat an Anthropic refusal (`stop_reason: refusal`) as a provider failure and continue with the next provider.
 - On rate limit or token exhaustion from Provider A, automatically retry with Provider B.
 - Surface a warning to the user when fallback occurs.
 

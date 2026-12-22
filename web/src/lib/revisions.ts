@@ -20,7 +20,9 @@ export interface RevisionInput {
 
 /**
  * Fetch all generation history because older generated collections can still
- * be valid revision sources.
+ * be valid revision sources. Uses the summary view: full records carry
+ * prompts and responses that can total many megabytes, which made this list
+ * exceed the request timeout on larger projects.
  *
  * @param projectId - Owning project.
  * @param limit - Records to request.
@@ -31,7 +33,7 @@ export async function listActivities(
 ): Promise<{ activities: GenerationActivity[]; total: number }> {
   const path = '/api/v1/projects/' + encodeURIComponent(projectId) + '/generation-activity';
   const first = await api.get<{ activities?: GenerationActivity[]; total?: number }>(
-    path + '?limit=' + String(pageSize) + '&offset=0',
+    path + '?view=summary&limit=' + String(pageSize) + '&offset=0',
   );
   const total = Number(first?.total ?? first?.activities?.length ?? 0);
   const activities = Array.isArray(first?.activities) ? [...first.activities] : [];
@@ -41,7 +43,7 @@ export async function listActivities(
       (_, index) => {
         const offset = activities.length + index * pageSize;
         return api.get<{ activities?: GenerationActivity[] }>(
-          path + '?limit=' + String(pageSize) + '&offset=' + String(offset),
+          path + '?view=summary&limit=' + String(pageSize) + '&offset=' + String(offset),
         );
       },
     ),

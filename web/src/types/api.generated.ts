@@ -36,6 +36,44 @@ export interface Body_preview_contract_upload_api_v1_contracts_upload_preview_po
   base_url?: string;
 }
 
+/** A comment on a bug. */
+export interface BugCommentRequest {
+  text: string;
+}
+
+/** A new bug report, optionally linked to cases and to the run it was found in. */
+export interface BugCreateRequest {
+  title: string;
+  description?: string;
+  steps_to_reproduce?: string;
+  expected_result?: string;
+  actual_result?: string;
+  environment?: string;
+  severity?: "Blocker" | "Critical" | "Major" | "Minor";
+  priority?: "Critical" | "High" | "Medium" | "Low";
+  assignee?: string;
+  case_ids?: string[];
+  run_id?: string | null;
+  run_name?: string | null;
+}
+
+/** Changes to a bug. Only the fields sent are changed; each change is kept in its history. Closing, Won't fix, Duplicate, and Reopened need a ``note``. */
+export interface BugUpdateRequest {
+  title?: string | null;
+  description?: string | null;
+  steps_to_reproduce?: string | null;
+  expected_result?: string | null;
+  actual_result?: string | null;
+  environment?: string | null;
+  severity?: "Blocker" | "Critical" | "Major" | "Minor" | null;
+  priority?: "Critical" | "High" | "Medium" | "Low" | null;
+  assignee?: string | null;
+  case_ids?: string[] | null;
+  status?: "Open" | "In Progress" | "Fixed" | "Ready for retest" | "Closed" | "Reopened" | "Won't fix" | "Duplicate" | null;
+  note?: string;
+  duplicate_of?: string | null;
+}
+
 /** Set generation eligibility for every saved request in one collection. */
 export interface CollectionGenerationEligibilityRequest {
   enabled: boolean;
@@ -210,6 +248,21 @@ export interface ProjectKnowledgeSubmissionRequest {
   source_name?: string;
   scope_id?: string | null;
   question_id?: string | null;
+}
+
+/** Pause, resume, complete, or reopen an execution run. Pausing needs a reason. Completing needs one while cases are still not executed. Resuming and reopening take an optional note. */
+export interface RunLifecycleRequest {
+  action: "pause" | "resume" | "complete" | "reopen";
+  category?: string;
+  reason?: string;
+}
+
+/** A tester verdict for one or more cases in an execution run. */
+export interface RunResultRequest {
+  case_ids: string[];
+  status: "passed" | "failed" | "blocked" | "skipped";
+  failure_reason?: string;
+  remarks?: string;
 }
 
 /** Saved test-case IDs to delete together after explicit confirmation. */

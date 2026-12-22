@@ -97,6 +97,76 @@ class ManualTestResultRequest(BaseModel):
     note: str = ""  # Backward compatibility with earlier manual-result clients.
 
 
+class RunResultRequest(BaseModel):
+    """A tester verdict for one or more cases in an execution run."""
+
+    case_ids: list[str] = Field(min_length=1, max_length=2000)
+    status: Literal["passed", "failed", "blocked", "skipped"]
+    failure_reason: str = Field(default="", max_length=2000)
+    remarks: str = Field(default="", max_length=4000)
+
+
+class RunLifecycleRequest(BaseModel):
+    """Pause, resume, complete, or reopen an execution run.
+
+    Pausing needs a reason. Completing needs one while cases are still not
+    executed. Resuming and reopening take an optional note.
+    """
+
+    action: Literal["pause", "resume", "complete", "reopen"]
+    category: str = Field(default="", max_length=80)
+    reason: str = Field(default="", max_length=2000)
+
+
+BugSeverity = Literal["Blocker", "Critical", "Major", "Minor"]
+BugPriority = Literal["Critical", "High", "Medium", "Low"]
+BugStatus = Literal["Open", "In Progress", "Fixed", "Ready for retest", "Closed", "Reopened", "Won't fix", "Duplicate"]
+
+
+class BugCreateRequest(BaseModel):
+    """A new bug report, optionally linked to cases and to the run it was found in."""
+
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=8000)
+    steps_to_reproduce: str = Field(default="", max_length=8000)
+    expected_result: str = Field(default="", max_length=4000)
+    actual_result: str = Field(default="", max_length=4000)
+    environment: str = Field(default="", max_length=500)
+    severity: BugSeverity = "Major"
+    priority: BugPriority = "Medium"
+    assignee: str = Field(default="", max_length=120)
+    case_ids: list[str] = Field(default_factory=list, max_length=5000)
+    run_id: str | None = Field(default=None, max_length=120)
+    run_name: str | None = Field(default=None, max_length=300)
+
+
+class BugUpdateRequest(BaseModel):
+    """Changes to a bug. Only the fields sent are changed; each change is kept in its history.
+
+    Closing, Won't fix, Duplicate, and Reopened need a ``note``.
+    """
+
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    description: str | None = Field(default=None, max_length=8000)
+    steps_to_reproduce: str | None = Field(default=None, max_length=8000)
+    expected_result: str | None = Field(default=None, max_length=4000)
+    actual_result: str | None = Field(default=None, max_length=4000)
+    environment: str | None = Field(default=None, max_length=500)
+    severity: BugSeverity | None = None
+    priority: BugPriority | None = None
+    assignee: str | None = Field(default=None, max_length=120)
+    case_ids: list[str] | None = Field(default=None, max_length=5000)
+    status: BugStatus | None = None
+    note: str = Field(default="", max_length=4000)
+    duplicate_of: str | None = Field(default=None, max_length=120)
+
+
+class BugCommentRequest(BaseModel):
+    """A comment on a bug."""
+
+    text: str = Field(min_length=1, max_length=4000)
+
+
 class ProjectChatThreadRequest(BaseModel):
     """Create or edit a project chat thread."""
 

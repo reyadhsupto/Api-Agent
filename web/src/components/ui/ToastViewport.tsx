@@ -97,11 +97,12 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: numbe
       }}
       className={`aa-toast pointer-events-auto relative overflow-hidden rounded-lg border bg-elevated px-3.5 py-3 shadow-3 animate-[aa-toast-in_180ms_ease-out] focus-within:ring-2 focus-within:ring-accent/35 ${item.tone === 'success' ? 'border-ok/50' : 'border-bad/55'}`}
     >
-      <div className="flex items-start gap-2.5">
-        <span className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${item.tone === 'success' ? 'bg-ok/15 text-ok' : 'bg-bad/15 text-bad'}`}>
+      <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-1 ${item.tone === 'success' ? 'bg-ok' : 'bg-bad'}`} />
+      <div className="flex items-start gap-2.5 pl-1">
+        <span className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${item.tone === 'success' ? 'bg-ok-soft text-ok' : 'bg-bad-soft text-bad'}`}>
           <Icon name={item.tone === 'success' ? 'check' : 'alert'} size={13} />
         </span>
-        <p className="min-w-0 flex-1 text-[12px] leading-relaxed text-text">{item.message}</p>
+        <p className="min-w-0 flex-1 text-body-sm leading-relaxed text-text">{item.message}</p>
         <button
           type="button"
           aria-label="Dismiss notification"

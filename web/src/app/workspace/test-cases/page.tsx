@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 
 import PageShell, { PageHeader } from '@/components/layout/PageShell';
 import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
@@ -8,6 +9,7 @@ import Icon from '@/components/ui/Icon';
 import TestCaseCard from '@/components/test-cases/TestCaseCard';
 import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
 import RevisionDialog from '@/components/test-cases/RevisionDialog';
+import CascadeDeleteDialog from '@/components/test-cases/CascadeDeleteDialog';
 import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import {
   Badge, Button, Card, Checkbox, EmptyState, Input, Menu, MethodBadge, Modal, Notice, Select, Skeleton,
@@ -17,8 +19,9 @@ import { useProject } from '@/context/ProjectContext';
 import { useAsync } from '@/lib/hooks';
 import { api } from '@/lib/api';
 import { formatCount } from '@/lib/format';
-import { answerClarifications, executeCase, exportCasesCsv, generateCases, recordManualOutcome, saveCases } from '@/lib/testcases';
+import { answerClarifications, executeCase, exportCasesCsv, generateCases, saveCases } from '@/lib/testcases';
 import { showToast } from '@/components/ui/toast';
+import type { CascadeTarget } from '@/lib/cascadeDelete';
 import type {
   BriefScope, ChatThread, ClarificationQuestion, CoverageSummary, GenerationResponse, TestCase,
 } from '@/types/api';
@@ -95,14 +98,14 @@ export default function TestCasesPage() {
   const [manualBuilderOpen, setManualBuilderOpen] = useState(false);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
   const [deleteSelectedOpen, setDeleteSelectedOpen] = useState(false);
+  const [cascadeTarget, setCascadeTarget] = useState<CascadeTarget | null>(null);
   const [testCollections, setTestCollections] = useState<Array<{ id: string; name: string }>>([]);
-  const [activeExecutionRun, setActiveExecutionRun] = useState<{ id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>>; files: Record<string, File> } | null>(null);
   const [filePickerFields, setFilePickerFields] = useState<RuntimeFileField[]>([]);
   const [filePickerValues, setFilePickerValues] = useState<Record<string, File>>({});
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [filePickerTargets, setFilePickerTargets] = useState<TestCase[]>([]);
-  const [pendingManualCase, setPendingManualCase] = useState<TestCase | null>(null);
-  const [manualFailureReason, setManualFailureReason] = useState('');
+  // The run a flash message is about, so its "Open run" link never sticks to a later message.
+  const [flashRun, setFlashRun] = useState<{ id: string; message: string } | null>(null);
   const [executionRecords, setExecutionRecords] = useState<Array<Record<string, unknown>>>([]);
 
   useEffect(() => {
@@ -140,11 +143,14 @@ export default function TestCasesPage() {
   const revisions = project?.test_case_revisions || [];
   const order = project?.generation_order_ids || [];
 
-  useEffect(() => {
+  /** Load the test-case collections shown in the collection filter. */
+  const loadTestCollections = useCallback(() => {
     if (!projectId) return;
     api.get<Array<{ id: string; name: string }>>(`/api/v1/projects/${projectId}/workspace-records/test-case-collections`)
       .then(setTestCollections).catch(() => setTestCollections([]));
   }, [projectId]);
+
+  useEffect(() => { loadTestCollections(); }, [loadTestCollections]);
 
   useEffect(() => {
     if (!projectId) {
@@ -382,6 +388,40 @@ export default function TestCasesPage() {
     && revisionFilter !== 'unversioned'
     && revisionFilter !== latestRevision?.id;
 
+  // The revision or collection picked in the filters can be deleted with its cases.
+  const filteredRevision = revisions.find((revision) => revision.id === revisionFilter);
+  const revisionDeleteTarget: CascadeTarget | null = filteredRevision
+    ? { kind: 'revision', id: filteredRevision.id, name: filteredRevision.label || 'Revision ' + String(filteredRevision.ordinal || '') }
+    : null;
+  const collectionDeleteTarget: CascadeTarget | null = collectionFilter.startsWith('general:')
+    ? { kind: 'general', id: collectionFilter.slice(8), name: generalCollections.find((item) => item.id === collectionFilter.slice(8))?.name || 'General scenarios' }
+    : collectionFilter.startsWith('case:')
+      ? { kind: 'test', id: collectionFilter.slice(5), name: testCollectionNames.get(collectionFilter.slice(5)) || collectionFilter.slice(5) }
+      : null;
+
+  /** Whether a case went with a deleted revision or collection. */
+  const belongsTo = (target: CascadeTarget, item: TestCase): boolean => {
+    if (target.kind === 'revision') {
+      return item.revision_id === target.id || (filteredRevision?.case_ids || []).map(String).includes(item.id);
+    }
+    if (target.kind === 'general') return item.case_kind === 'general' && (item.case_collection_id || '__general_scenarios__') === target.id;
+    return item.test_collection_id === target.id;
+  };
+
+  /** Drop local state for the deleted cases, reset the filter, and reload the project. */
+  const afterCascadeDelete = async (target: CascadeTarget, deletedCases: number): Promise<void> => {
+    const gone = new Set(cases.filter((item) => belongsTo(target, item)).map((item) => item.id));
+    setGenerated((previous) => previous.filter((item) => !gone.has(item.id)));
+    setSelected((previous) => previous.filter((id) => !gone.has(id)));
+    setExpanded((previous) => previous.filter((id) => !gone.has(id)));
+    if (target.kind === 'revision') setRevisionFilter('latest');
+    else setCollectionFilter('All');
+    setCascadeTarget(null);
+    showToast(`Deleted ${target.kind === 'revision' ? 'revision' : 'collection'} "${target.name}" and ${formatCount(deletedCases, 'case')}.`, 'success');
+    if (target.kind === 'test') loadTestCollections();
+    await refreshProject();
+  };
+
   /** Result counts across every case, for the toolbar summary. */
   const statusCounts: Record<'passed' | 'failed' | 'error' | 'not_run', number> = {
     passed: 0, failed: 0, error: 0, not_run: 0,
@@ -521,21 +561,22 @@ export default function TestCasesPage() {
     await api.post(`/api/v1/projects/${projectId}/workspace-records/test-execution-runs`, {
       id: run.id, name: run.name, status,
       total: run.targets.length, completed: run.index, outcomes: run.outcomes,
-      case_ids: run.targets.map((item) => item.id), plan_id: new URLSearchParams(window.location.search).get('test_plan') || null,
+      case_ids: run.targets.map((item) => item.id),
+      case_kinds: Object.fromEntries(run.targets.map((item) => [item.id, item.case_kind === 'general' ? 'manual' : item.is_flow ? 'flow' : 'api'])),
+      case_names: Object.fromEntries(run.targets.map((item) => [item.id, item.name])), plan_id: new URLSearchParams(window.location.search).get('test_plan') || null,
     });
   };
 
-  /** Run cases in order, stopping at General cases for a manual tester decision. */
+  /** Run automated cases in order. General cases are left for a tester on the run page. */
   const continueExecutionRun = async (initial: { id: string; name: string; targets: TestCase[]; index: number; outcomes: Array<Record<string, unknown>>; files: Record<string, File> }) => {
     const current = { ...initial, outcomes: [...initial.outcomes] };
     setRunningCases(true); setRunProgressVisible(true); setRunErrors([]);
     while (current.index < current.targets.length) {
       const item = current.targets[current.index];
       if (item.case_kind === 'general') {
-        await persistExecutionRun(current, 'waiting_manual');
-        setActiveExecutionRun(current); setPendingManualCase(item); setManualFailureReason('');
-        setRunningCases(false); setRunProgressVisible(false);
-        return;
+        current.index += 1;
+        setProgress({ done: current.index, total: current.targets.length });
+        continue;
       }
       try {
         const result = await executeCase(projectId, item, current.files);
@@ -557,10 +598,15 @@ export default function TestCasesPage() {
       setProgress({ done: current.index, total: current.targets.length });
       await persistExecutionRun(current, 'running');
     }
-    const finalStatus = current.outcomes.some((item) => item.status === 'failed' || item.status === 'error') ? 'failed' : 'passed';
-    await persistExecutionRun(current, finalStatus);
-    setActiveExecutionRun(null); setRunningCases(false); setBusy(false);
-    setFlash(`Run completed: ${finalStatus.toUpperCase()} (${current.targets.length} cases).`);
+    const manualCount = current.targets.filter((item) => item.case_kind === 'general').length;
+    const automatedStatus = current.outcomes.some((item) => item.status === 'failed' || item.status === 'error') ? 'failed' : 'passed';
+    await persistExecutionRun(current, manualCount ? 'in_progress' : automatedStatus);
+    setRunningCases(false); setBusy(false);
+    const message = manualCount
+      ? `Automated cases finished: ${automatedStatus}. ${formatCount(manualCount, 'manual case')} ${manualCount === 1 ? 'is' : 'are'} waiting for a tester in the run.`
+      : `Run completed: ${automatedStatus.toUpperCase()} (${current.targets.length} cases).`;
+    setFlashRun({ id: current.id, message });
+    setFlash(message);
     await refreshProject();
   };
 
@@ -599,21 +645,6 @@ export default function TestCasesPage() {
       setRunningCases(false); setBusy(false); setRunProgressVisible(false);
       showToast(caught instanceof Error ? caught.message : 'Could not start test run', 'error');
     }
-  };
-
-  /** Record a manual case outcome then resume the remaining ordered cases. */
-  const completeManualRunCase = async (status: 'passed' | 'failed') => {
-    if (!activeExecutionRun || !pendingManualCase) return;
-    try {
-      const failureReason = status === 'failed' ? manualFailureReason.trim() : '';
-      const result = await recordManualOutcome(projectId, pendingManualCase.id, status, failureReason);
-      const next = { ...activeExecutionRun, index: activeExecutionRun.index + 1, outcomes: [...activeExecutionRun.outcomes, { test_case_id: pendingManualCase.id, status, failure_reason: failureReason }] };
-      setStatuses((previous) => ({ ...previous, [pendingManualCase.id]: status }));
-      setPendingManualCase(null); setActiveExecutionRun(next);
-      setProgress({ done: next.index, total: next.targets.length });
-      void result;
-      await continueExecutionRun(next);
-    } catch (caught) { showToast(caught instanceof Error ? caught.message : 'Could not save manual outcome', 'error'); }
   };
 
   /** Download the CSV for selected cases, or every visible case. */
@@ -708,7 +739,7 @@ export default function TestCasesPage() {
         <div className="mb-3">
           <Notice tone="info">
             <div className="flex items-start gap-2">
-              <span className="min-w-0 flex-1">{flash}</span>
+              <span className="min-w-0 flex-1">{flash}{flashRun && flashRun.message === flash ? <> <Link href={`/workspace/runs/${flashRun.id}`} className="font-semibold text-accent">Open run</Link></> : null}</span>
               <button
                 type="button"
                 aria-label="Dismiss message"
@@ -752,7 +783,7 @@ export default function TestCasesPage() {
             >
               {manualBuilderOpen ? 'Close manual case form' : 'Add manual case'}
             </Button>
-            <span className="ml-auto text-[10.5px] text-text-mute">
+            <span className="ml-auto text-caption text-text-mute">
               {String(cases.length) + ' cases'}
             </span>
           </div>
@@ -768,7 +799,7 @@ export default function TestCasesPage() {
 
           <Card className="p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-[12.5px] font-bold text-text">Generate cases</h2>
+              <h2 className="text-body-sm font-bold text-text">Generate cases</h2>
               <div className="flex flex-wrap items-center gap-1">
                 {MODES.map((value) => (
                   <Button
@@ -784,7 +815,7 @@ export default function TestCasesPage() {
               </div>
             </div>
 
-            <p className="mt-1.5 text-[10.5px] text-text-mute">
+            <p className="mt-1.5 text-caption text-text-mute">
               {mode === 'Flow'
                 ? 'Drag selected requests into the order they should run. Order is saved to this project.'
                 : mode === 'General'
@@ -794,7 +825,7 @@ export default function TestCasesPage() {
 
             <div className="aa-scroll mt-2 max-h-[8rem] overflow-y-auto rounded-md border border-line bg-panel-alt p-1.5">
               {eligibleEndpoints.length === 0 ? (
-                <p className="px-1 py-1 text-[11px] text-text-mute">
+                <p className="px-1 py-1 text-caption text-text-mute">
                   No requests are enabled for generation. Enable requests in API Workspace first.
                 </p>
               ) : null}
@@ -839,12 +870,12 @@ export default function TestCasesPage() {
                       onChange={() => setEndpointIds(toggle(endpointIds, endpoint.id))}
                     />
                     {mode === 'Flow' ? (
-                      <span className="w-5 shrink-0 text-center font-mono text-[9.5px] text-text-mute" title="Selected Flow position">
+                      <span className="w-5 shrink-0 text-center font-mono text-micro text-text-mute" title="Selected Flow position">
                         {checked ? String(position + 1) : '–'}
                       </span>
                     ) : null}
                     <MethodBadge method={endpoint.method} />
-                    <span className="min-w-0 flex-1 truncate text-[11.5px] text-text">
+                    <span className="min-w-0 flex-1 truncate text-body-sm text-text">
                       {endpoint.name || endpoint.url}
                     </span>
                     {mode === 'Flow' && checked ? (
@@ -891,14 +922,14 @@ export default function TestCasesPage() {
 
             {(savedCases || []).length > 0 ? (
               <details className="mt-2 rounded-md border border-line bg-panel-alt px-2 py-1.5">
-                <summary className="cursor-pointer list-none text-[11px] font-semibold text-text-dim [&::-webkit-details-marker]:hidden">
+                <summary className="cursor-pointer list-none text-caption font-semibold text-text-dim [&::-webkit-details-marker]:hidden">
                   {'Examples (' + String(exampleIds.length) + ')'}
                 </summary>
                 <div className="aa-scroll mt-1.5 flex max-h-[8rem] flex-col gap-1 overflow-y-auto">
                   {(savedCases || []).map((item) => (
                     <label
                       key={item.id}
-                      className="flex cursor-pointer items-center gap-1.5 text-[11px] text-text-dim"
+                      className="flex cursor-pointer items-center gap-1.5 text-caption text-text-dim"
                     >
                       <Checkbox
                         checked={exampleIds.includes(item.id)}
@@ -913,17 +944,17 @@ export default function TestCasesPage() {
             ) : null}
 
             <details className="mt-2 rounded-md border border-line bg-panel-alt px-2 py-1.5">
-              <summary className="cursor-pointer list-none text-[11px] font-semibold text-text-dim [&::-webkit-details-marker]:hidden">
+              <summary className="cursor-pointer list-none text-caption font-semibold text-text-dim [&::-webkit-details-marker]:hidden">
                 {'Project context (' + String(briefIds.length + (threadId ? 1 : 0)) + ')'}
               </summary>
                                <div className="aa-scroll mt-1.5 flex max-h-[13rem] flex-col gap-1.5 overflow-y-auto">
-                <p className="text-[10px] text-text-mute">
+                <p className="text-micro text-text-mute">
                   Only checked Knowledge Hub pages are sent. Select a feature and its linked services for focused generation.
                 </p>
                 {(scopes.data || []).map((scope) => (
                   <label
                     key={scope.id}
-                    className="flex cursor-pointer items-center gap-1.5 text-[11px] text-text-dim"
+                    className="flex cursor-pointer items-center gap-1.5 text-caption text-text-dim"
                   >
                     <Checkbox
                       checked={briefIds.includes(scope.id)}
@@ -931,7 +962,7 @@ export default function TestCasesPage() {
                       onChange={() => setBriefIds(toggle(briefIds, scope.id))}
                     />
                     <span className="truncate">{scope.name || scope.id}</span>
-                    <span className="ml-auto shrink-0 text-[9.5px] uppercase tracking-[0.06em] text-text-mute">
+                    <span className="ml-auto shrink-0 text-micro uppercase tracking-label text-text-mute">
                       {scope.scope_type || 'feature'}
                     </span>
                   </label>
@@ -954,7 +985,7 @@ export default function TestCasesPage() {
 
             <Textarea
               rows={3}
-              className="mt-2 text-[11.5px]"
+              className="mt-2 text-body-sm"
               value={requirements}
               aria-label="Business requirements"
               title="Requirements for this generation action only. Saved project and feature knowledge is included separately; this field does not update it."
@@ -987,7 +1018,7 @@ export default function TestCasesPage() {
             {note ? (
               <p
                 className={cx(
-                  'mt-1.5 aa-wrap-anywhere text-[10.5px]',
+                  'mt-1.5 aa-wrap-anywhere text-caption',
                   phase === 'error' ? 'text-bad' : phase === 'done' ? 'text-ok' : 'text-text-mute',
                 )}
               >
@@ -1000,7 +1031,7 @@ export default function TestCasesPage() {
             <Card className="p-3">
               <details open>
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
-                  <span className="flex items-center gap-1.5 text-[12.5px] font-bold text-text">
+                  <span className="flex items-center gap-1.5 text-body-sm font-bold text-text">
                     <Icon name="chevronDown" size={13} />
                     Requirement coverage
                   </span>
@@ -1016,16 +1047,16 @@ export default function TestCasesPage() {
                     const refLabel = item.ref || item.requirement_id;
                     const reqText = item.statement || item.requirement || item.description || refLabel || 'Requirement';
                     return (
-                      <div key={String(index)} className="rounded-md border border-line-soft bg-panel-alt px-2.5 py-2 text-[11px]">
+                      <div key={String(index)} className="rounded-md border border-line-soft bg-panel-alt px-2.5 py-2 text-caption">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Badge tone={tone}>{statusRaw}</Badge>
                           {refLabel ? (
-                            <span className="font-mono text-[10px] font-semibold text-text-mute">{refLabel}</span>
+                            <span className="font-mono text-micro font-semibold text-text-mute">{refLabel}</span>
                           ) : null}
                           <span className="min-w-0 font-medium text-text">{reqText}</span>
                         </div>
                         {item.note ? (
-                          <p className="mt-1 aa-wrap-anywhere text-[10.5px] text-text-dim">
+                          <p className="mt-1 aa-wrap-anywhere text-caption text-text-dim">
                             <span className="font-semibold text-text-mute">{isCovered ? 'Evidence: ' : 'Gap: '}</span>
                             {item.note}
                           </p>
@@ -1034,12 +1065,12 @@ export default function TestCasesPage() {
                     );
                   })}
                   {([...(summary.unsupported_coverage || []), ...(summary.unsupported_claims || [])]).map((claim, index) => (
-                    <p key={String(index)} className="aa-wrap-anywhere text-[10.5px] text-warn">
+                    <p key={String(index)} className="aa-wrap-anywhere text-caption text-warn">
                       Unsupported coverage claim: {claim}
                     </p>
                   ))}
                   {summary.note ? (
-                    <p className="aa-wrap-anywhere text-[10.5px] text-text-mute">{summary.note}</p>
+                    <p className="aa-wrap-anywhere text-caption text-text-mute">{summary.note}</p>
                   ) : null}
                 </div>
               </details>
@@ -1050,13 +1081,13 @@ export default function TestCasesPage() {
             <Card className="p-3">
               <details open>
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
-                  <span className="flex items-center gap-1.5 text-[12.5px] font-bold text-text">
+                  <span className="flex items-center gap-1.5 text-body-sm font-bold text-text">
                     <Icon name="chevronDown" size={13} />
                     Clarifications
                   </span>
                   <Badge tone="warn">{formatCount(questions.length, 'question')}</Badge>
                 </summary>
-                <p className="mt-1.5 text-[10.5px] text-text-mute">
+                <p className="mt-1.5 text-caption text-text-mute">
                   Answer what you know, then refine the suite with the same providers.
                 </p>
                 <div className="mt-2 flex flex-col gap-2">
@@ -1067,11 +1098,11 @@ export default function TestCasesPage() {
                     const whyText = isText ? undefined : item.why;
                     return (
                       <div key={key} className="flex flex-col gap-1">
-                        <span className="text-[11.5px] font-medium text-text">
+                        <span className="text-body-sm font-medium text-text">
                           {questionText}
                         </span>
                         {whyText ? (
-                          <span className="text-[10px] text-text-mute">{whyText}</span>
+                          <span className="text-micro text-text-mute">{whyText}</span>
                         ) : null}
                         <Input
                           value={answers[key] || ''}
@@ -1162,7 +1193,7 @@ export default function TestCasesPage() {
               >
                 Delete All
               </Button>
-              <span className="ml-auto text-[10.5px] font-semibold text-text-mute">
+              <span className="ml-auto text-caption font-semibold text-text-mute">
                 {progress
                   ? String(progress.done) + ' / ' + String(progress.total)
                   : formatCount(visibleCases.length, 'case')}
@@ -1215,6 +1246,22 @@ export default function TestCasesPage() {
                 <option value="not_run">Not run</option>
               </Select>
             </div>
+            {revisionDeleteTarget || collectionDeleteTarget ? (
+              <div className="mt-1.5 flex flex-wrap justify-end gap-1.5">
+                {revisionDeleteTarget ? (
+                  <Button small tone="ghost" icon="trash" className="text-text-mute hover:text-bad" disabled={busy}
+                    title="Delete this revision and its cases" onClick={() => setCascadeTarget(revisionDeleteTarget)}>
+                    Delete revision
+                  </Button>
+                ) : null}
+                {collectionDeleteTarget ? (
+                  <Button small tone="ghost" icon="trash" className="text-text-mute hover:text-bad" disabled={busy}
+                    title="Delete this collection and every case in it" onClick={() => setCascadeTarget(collectionDeleteTarget)}>
+                    Delete collection
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
 
             {progress ? (
               <div className="mt-2 h-1.5 w-full overflow-hidden rounded-pill bg-chip-fill">
@@ -1232,7 +1279,7 @@ export default function TestCasesPage() {
             {runErrors.length > 0 ? (
               <div className="mt-2 flex flex-col gap-1">
                 {runErrors.map((item, index) => (
-                  <p key={String(index)} className="aa-wrap-anywhere text-[10.5px] text-bad">
+                  <p key={String(index)} className="aa-wrap-anywhere text-caption text-bad">
                     {item}
                   </p>
                 ))}
@@ -1251,7 +1298,7 @@ export default function TestCasesPage() {
             {visibleGroups.map((group) => (
               <section key={group.id} className="flex flex-col gap-2">
                 <div className="flex items-center gap-2 border-b border-line-soft px-1 pb-1.5">
-                  <h3 className="min-w-0 flex-1 truncate text-[11px] font-semibold text-text-dim">{group.title}</h3>
+                  <h3 className="min-w-0 flex-1 truncate text-caption font-semibold text-text-dim">{group.title}</h3>
                   <Badge tone="neutral" dot={false}>{formatCount(group.cases.length, 'case')}</Badge>
                 </div>
                 {group.cases.map((item) => (
@@ -1342,10 +1389,10 @@ export default function TestCasesPage() {
       ) : null}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <section className="rounded-md border border-line bg-panel-alt px-3 py-2">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">
+          <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">
             {'Selected cases · ' + String(selectedCases.length)}
           </p>
-          <ul className="aa-scroll mt-1 max-h-36 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Selected case names">
+          <ul className="aa-scroll mt-1 max-h-36 space-y-1 overflow-y-auto text-caption text-text-dim" aria-label="Selected case names">
             {selectedCases.map((item) => (
               <li key={item.id} className="truncate" title={item.name}>{item.name || 'Untitled case'}</li>
             ))}
@@ -1353,10 +1400,10 @@ export default function TestCasesPage() {
         </section>
         <div className="flex flex-col gap-2">
           <section className="rounded-md border border-line bg-panel-alt px-3 py-2">
-            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">
+            <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">
               {'Affected revisions · ' + String(selectedAffectedRevisions.length)}
             </p>
-            <ul className="aa-scroll mt-1 max-h-16 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Selected cases affected revisions">
+            <ul className="aa-scroll mt-1 max-h-16 space-y-1 overflow-y-auto text-caption text-text-dim" aria-label="Selected cases affected revisions">
               {selectedAffectedRevisions.map((revision) => (
                 <li key={revision.id} className="truncate" title={revision.label}>
                   {revision.label || 'Revision ' + String(revision.ordinal || '')}
@@ -1366,10 +1413,10 @@ export default function TestCasesPage() {
             </ul>
           </section>
           <section className="rounded-md border border-line bg-panel-alt px-3 py-2">
-            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">
+            <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">
               {'Affected collections · ' + String(selectedAffectedCollections.size)}
             </p>
-            <ul className="aa-scroll mt-1 max-h-16 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Selected cases affected collections">
+            <ul className="aa-scroll mt-1 max-h-16 space-y-1 overflow-y-auto text-caption text-text-dim" aria-label="Selected cases affected collections">
               {[...selectedAffectedCollections.entries()].map(([key, name]) => (
                 <li key={key} className="truncate" title={name}>{name}</li>
               ))}
@@ -1378,10 +1425,12 @@ export default function TestCasesPage() {
           </section>
         </div>
       </div>
-      <p className="mt-2 text-[10.5px] text-text-mute">
+      <p className="mt-2 text-caption text-text-mute">
         Revision and collection records remain; only these cases and their execution history are deleted.
       </p>
     </Modal>
+    <CascadeDeleteDialog projectId={projectId} target={cascadeTarget}
+      onClose={() => setCascadeTarget(null)} onDeleted={afterCascadeDelete} />
     <Modal
       open={deleteAllOpen}
       title="Delete all test cases?"
@@ -1407,13 +1456,13 @@ export default function TestCasesPage() {
       ) : null}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" aria-label="Deletion impact">
         <div className="rounded-md border border-line bg-panel-alt px-3 py-2">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Test cases</p>
+          <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">Test cases</p>
           <p className="mt-1 text-lg font-bold tabular-nums text-text">{String(cases.length)}</p>
         </div>
         <div className="rounded-md border border-line bg-panel-alt px-3 py-2">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Affected revisions</p>
+          <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">Affected revisions</p>
           <p className="mt-1 text-lg font-bold tabular-nums text-text">{String(affectedRevisions.length)}</p>
-          <ul className="aa-scroll mt-1 max-h-24 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Affected revision names">
+          <ul className="aa-scroll mt-1 max-h-24 space-y-1 overflow-y-auto text-caption text-text-dim" aria-label="Affected revision names">
             {affectedRevisions.length ? affectedRevisions.map((revision) => (
               <li key={revision.id} className="truncate" title={revision.label}>
                 {revision.label || 'Revision ' + String(revision.ordinal || '')}
@@ -1422,9 +1471,9 @@ export default function TestCasesPage() {
           </ul>
         </div>
         <div className="rounded-md border border-line bg-panel-alt px-3 py-2">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Affected collections</p>
+          <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">Affected collections</p>
           <p className="mt-1 text-lg font-bold tabular-nums text-text">{String(affectedCollections.size)}</p>
-          <ul className="aa-scroll mt-1 max-h-24 space-y-1 overflow-y-auto text-[10.5px] text-text-dim" aria-label="Affected collection names">
+          <ul className="aa-scroll mt-1 max-h-24 space-y-1 overflow-y-auto text-caption text-text-dim" aria-label="Affected collection names">
             {[...affectedCollections.entries()].map(([key, name]) => (
               <li key={key} className="truncate" title={name}>{name}</li>
             ))}
@@ -1460,11 +1509,11 @@ export default function TestCasesPage() {
     >
       <div className="max-h-[55vh] space-y-3 overflow-y-auto">
         {Array.from(new Map(filePickerFields.map((field) => [field.id, field])).values()).map((field) => (
-          <label key={field.id} className="block text-xs font-semibold text-text-dim">
+          <label key={field.id} className="block text-caption font-semibold text-text-dim">
             <span className="mb-1 block">{field.key} <span className="font-normal text-text-mute">· {field.caseName}</span></span>
             <input
               type="file"
-              className="block w-full rounded-md border border-line bg-panel px-2 py-1.5 text-xs text-text"
+              className="block w-full rounded-md border border-line bg-panel px-2 py-1.5 text-caption text-text"
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 if (file) setFilePickerValues((current) => ({ ...current, [field.id]: file }));
@@ -1473,18 +1522,6 @@ export default function TestCasesPage() {
           </label>
         ))}
       </div>
-    </Modal>
-    <Modal
-      open={Boolean(pendingManualCase)}
-      title="Manual test case required"
-      description={pendingManualCase ? `Record the result for “${pendingManualCase.name}” to continue this test run.` : undefined}
-      onClose={() => undefined}
-      footer={<><Button onClick={() => void completeManualRunCase('failed')} tone="dangerSolid">Failed</Button><Button onClick={() => void completeManualRunCase('passed')} tone="success">Passed</Button></>}
-    >
-      <label className="block text-xs font-semibold text-text-dim">Failure reason (optional)
-        <Textarea className="mt-2" value={manualFailureReason} onChange={(event) => setManualFailureReason(event.target.value)} placeholder="What did you observe?" />
-      </label>
-      <p className="mt-3 text-[11px] text-text-mute">The run is paused here. Mark the manual case to resume the remaining cases.</p>
     </Modal>
     {phase === 'running' && !progressVisible ? (
       <TaskProgressStatus label="Test case generation is still running" onClick={() => setProgressVisible(true)} />

@@ -142,7 +142,9 @@ def parse_curl(curl_string: str) -> dict:
         else:
             body = "&".join(data_parts)
             method = "POST" if method == "GET" else method
-    if urlencoded_parts:
+    if urlencoded_parts and get_with_data:
+        query_params.update(parse_qsl("&".join(urlencoded_parts), keep_blank_values=True))
+    elif urlencoded_parts:
         body = "&".join(urlencoded_parts)
         method = "POST" if method == "GET" else method
     if isinstance(body, str) and body.lstrip().startswith(("{", "[")) and "\\" in body:
@@ -169,7 +171,6 @@ def parse_curl(curl_string: str) -> dict:
     )
     body_fields = form_fields
     if body_type == "urlencoded" and not body_fields and body is not None:
-        from urllib.parse import parse_qsl
         body_fields = [
             {"id": str(uuid.uuid4()), "key": key, "value": value, "enabled": True, "kind": "text"}
             for key, value in parse_qsl(body or "", keep_blank_values=True)

@@ -10,7 +10,7 @@ import {
 } from '@/components/ui/primitives';
 import { formatLatency, prettyPayload, truncate } from '@/lib/format';
 import { api } from '@/lib/api';
-import { deleteCase, executeCase, recordManualOutcome, saveCases } from '@/lib/testcases';
+import { OUTCOME_FILL, deleteCase, executeCase, outcomeTone, recordManualOutcome, saveCases } from '@/lib/testcases';
 import { showToast } from '@/components/ui/toast';
 import type { Assertions, ExecutionResult, TestCase } from '@/types/api';
 
@@ -218,9 +218,7 @@ export default function TestCaseCard({
         title={visibleLatestStatus ? 'Latest execution: ' + visibleLatestStatus : undefined}
         className={cx(
           'absolute inset-y-0 left-0 z-10 w-1',
-          visibleLatestStatus === 'passed' ? 'bg-ok' :
-            visibleLatestStatus === 'failed' ? 'bg-bad' :
-              visibleLatestStatus === 'error' ? 'bg-warn' : 'bg-transparent',
+          OUTCOME_FILL[outcomeTone(visibleLatestStatus)],
         )}
       />
       <div className="flex flex-wrap items-center gap-2 px-3 py-2">
@@ -232,7 +230,7 @@ export default function TestCaseCard({
         <button
           type="button"
           onClick={onToggle}
-          className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] font-bold text-text"
+          className="inline-flex min-w-0 items-center gap-1.5 text-body-sm font-bold text-text"
         >
           <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={13} />
           <span className="truncate">{name || 'Untitled case'}</span>
@@ -250,7 +248,7 @@ export default function TestCaseCard({
           <Badge key={`req-${reqRef}`} tone="neutral" dot={false}>{reqRef}</Badge>
         ))}
         {((testCase.technique_tags || []).length + (testCase.requirement_refs || []).length) > 4 ? (
-          <button type="button" className="text-[10px] font-semibold text-accent hover:underline" onClick={() => setShowAllTags((value) => !value)}>
+          <button type="button" className="text-micro font-semibold text-accent hover:underline" onClick={() => setShowAllTags((value) => !value)}>
             {showAllTags ? 'Show fewer' : '+' + String((testCase.technique_tags || []).length + (testCase.requirement_refs || []).length - 4) + ' more'}
           </button>
         ) : null}
@@ -308,8 +306,8 @@ export default function TestCaseCard({
 
       {testCase.description ? (
         <div className="mx-3 mb-2 rounded-md border border-line-soft bg-panel-alt px-2.5 py-2">
-          <p className="mb-0.5 text-[9px] font-bold uppercase tracking-[0.08em] text-text-mute">Overview</p>
-          <p className="text-[11px] leading-relaxed text-text-dim">{testCase.description}</p>
+          <p className="mb-0.5 text-micro font-bold uppercase tracking-eyebrow text-text-mute">Overview</p>
+          <p className="text-caption leading-relaxed text-text-dim">{testCase.description}</p>
         </div>
       ) : null}
 
@@ -323,8 +321,8 @@ export default function TestCaseCard({
         <section className="mx-3 mb-2 overflow-hidden rounded-lg border border-line-strong bg-panel-alt">
           <header className="flex items-center justify-between gap-2 border-b border-line-soft px-3 py-2">
             <div className="min-w-0">
-              <h3 className="text-[10.5px] font-bold uppercase tracking-[0.08em] text-text">Test process</h3>
-              <p className="mt-0.5 text-[9.5px] text-text-mute">
+              <h3 className="text-caption font-bold uppercase tracking-eyebrow text-text">Test process</h3>
+              <p className="mt-0.5 text-micro text-text-mute">
                 {'Follow these steps in order: 1 through ' + String(processStepCount)}
               </p>
             </div>
@@ -335,10 +333,10 @@ export default function TestCaseCard({
           <ol className="divide-y divide-line-soft">
             {isGeneral ? manualSteps.map((step, index) => (
               <li key={String(index)} className="grid grid-cols-[1.6rem_minmax(0,1fr)] gap-2 px-3 py-2.5">
-                <span className="flex h-6 w-6 items-center justify-center rounded-full border border-line-strong bg-panel text-[10px] font-bold text-accent">
+                <span className="flex h-6 w-6 items-center justify-center rounded-full border border-line-strong bg-panel text-micro font-bold text-accent">
                   {index + 1}
                 </span>
-                <p className="min-w-0 self-center whitespace-pre-wrap text-[11.5px] leading-relaxed text-text">
+                <p className="min-w-0 self-center whitespace-pre-wrap text-body-sm leading-relaxed text-text">
                   {step}
                 </p>
               </li>
@@ -353,15 +351,15 @@ export default function TestCaseCard({
               );
               return (
                 <li key={String(step.step_id || step.step_order || index)} className="grid grid-cols-[1.6rem_minmax(0,1fr)] gap-2 px-3 py-2.5">
-                  <span className="flex h-6 w-6 items-center justify-center rounded-full border border-line-strong bg-panel text-[10px] font-bold text-accent">
+                  <span className="flex h-6 w-6 items-center justify-center rounded-full border border-line-strong bg-panel text-micro font-bold text-accent">
                     {index + 1}
                   </span>
                   <div className="min-w-0 self-center">
-                    <p className="whitespace-pre-wrap text-[11.5px] font-medium leading-relaxed text-text">
+                    <p className="whitespace-pre-wrap text-body-sm font-medium leading-relaxed text-text">
                       {instruction}
                     </p>
                     {endpointLabel ? (
-                      <p className="mt-0.5 aa-wrap-anywhere font-mono text-[9.5px] text-text-mute">
+                      <p className="mt-0.5 aa-wrap-anywhere font-mono text-micro text-text-mute">
                         {endpointLabel}
                       </p>
                     ) : null}
@@ -393,7 +391,7 @@ export default function TestCaseCard({
           <div className="pt-2.5">
             {tab === 'details' ? (
               <div className="grid gap-2.5 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-[10px] font-semibold uppercase tracking-wide text-text-mute">
+                <label className="flex flex-col gap-1 text-micro font-semibold uppercase tracking-wide text-text-mute">
                   Case title
                   <Input
                     value={name}
@@ -403,7 +401,7 @@ export default function TestCaseCard({
                     onChange={(event) => { setName(event.target.value); touch(); }}
                   />
                 </label>
-                <label className="flex flex-col gap-1 text-[10px] font-semibold uppercase tracking-wide text-text-mute sm:col-span-2">
+                <label className="flex flex-col gap-1 text-micro font-semibold uppercase tracking-wide text-text-mute sm:col-span-2">
                   Overview
                   <Textarea
                     rows={3}
@@ -421,7 +419,7 @@ export default function TestCaseCard({
               <div className="flex flex-col gap-2.5">
                 {isGeneral ? (
                   <div className="flex flex-col gap-2 rounded-md border border-line bg-panel-alt p-2.5">
-                    <p className="text-[11px] text-text-dim">
+                    <p className="text-caption text-text-dim">
                       Run opens a prompt to record this scenario as passed or failed.
                     </p>
                   </div>
@@ -438,13 +436,13 @@ export default function TestCaseCard({
 
             {tab === 'request' ? (
               <div className="flex flex-col gap-1.5">
-                <p className="text-[10.5px] text-text-mute">
+                <p className="text-caption text-text-mute">
                   {isFlow
                     ? 'Flows run their stored steps in order. Steps are read-only here.'
                     : 'Edit the request JSON, then save the case to keep the change.'}
                 </p>
                 {isFlow ? (
-                  <pre className="aa-scroll aa-wrap-anywhere max-h-[22rem] overflow-auto rounded-md border border-code-border bg-code-bg p-3 font-mono text-[11px] text-text">
+                  <pre className="aa-scroll aa-wrap-anywhere max-h-[22rem] overflow-auto rounded-md border border-code-border bg-code-bg p-3 font-mono text-caption text-text">
                     {prettyPayload(testCase.steps)}
                   </pre>
                 ) : (
@@ -452,7 +450,7 @@ export default function TestCaseCard({
                     rows={10}
                     spellCheck={false}
                     aria-label="Request JSON"
-                    className="font-mono text-[11px]"
+                    className="font-mono text-caption"
                     value={requestText}
                     readOnly={readOnly}
                     onChange={(event) => { setRequestText(event.target.value); touch(); }}
@@ -463,11 +461,11 @@ export default function TestCaseCard({
 
             {tab === 'result' ? (
               !result ? (
-                <p className="text-[11px] text-text-mute">Run this case to see its response.</p>
+                <p className="text-caption text-text-mute">Run this case to see its response.</p>
               ) : (
                 <div className="flex flex-col gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={result.status === 'passed' ? 'ok' : result.status === 'failed' ? 'bad' : 'warn'}>
+                    <Badge tone={outcomeTone(result.status)}>
                       {result.status}
                     </Badge>
                     <MethodBadge method={result.request_method} />
@@ -475,18 +473,18 @@ export default function TestCaseCard({
                     {result.latency_ms ? <Badge tone="neutral">{formatLatency(result.latency_ms)}</Badge> : null}
                   </div>
 
-                  <p className="aa-wrap-anywhere font-mono text-[10.5px] text-text-dim">
+                  <p className="aa-wrap-anywhere font-mono text-caption text-text-dim">
                     {result.request_url || '(no request URL recorded)'}
                   </p>
 
                   {result.assertion_detail ? (
-                    <p className="aa-wrap-anywhere text-[11px] text-text-dim">{result.assertion_detail}</p>
+                    <p className="aa-wrap-anywhere text-caption text-text-dim">{result.assertion_detail}</p>
                   ) : null}
 
                   {result.request_body ? (
                     <details className="rounded-md border border-line bg-panel-alt px-2 py-1.5">
-                      <summary className="cursor-pointer text-[11px] font-semibold text-text-dim">Request body</summary>
-                      <pre className="aa-scroll aa-wrap-anywhere mt-1 max-h-[16rem] overflow-auto font-mono text-[10.5px] text-text">
+                      <summary className="cursor-pointer text-caption font-semibold text-text-dim">Request body</summary>
+                      <pre className="aa-scroll aa-wrap-anywhere mt-1 max-h-[16rem] overflow-auto font-mono text-caption text-text">
                         {prettyPayload(result.request_body)}
                       </pre>
                     </details>
@@ -494,8 +492,8 @@ export default function TestCaseCard({
 
                   {result.response_body ? (
                     <details className="rounded-md border border-line bg-panel-alt px-2 py-1.5" open>
-                      <summary className="cursor-pointer text-[11px] font-semibold text-text-dim">Response body</summary>
-                      <pre className="aa-scroll aa-wrap-anywhere mt-1 max-h-[20rem] overflow-auto font-mono text-[10.5px] text-text">
+                      <summary className="cursor-pointer text-caption font-semibold text-text-dim">Response body</summary>
+                      <pre className="aa-scroll aa-wrap-anywhere mt-1 max-h-[20rem] overflow-auto font-mono text-caption text-text">
                         {prettyPayload(result.response_body)}
                       </pre>
                     </details>
@@ -508,7 +506,7 @@ export default function TestCaseCard({
               <div className="flex flex-col gap-2">
                 {busy && history === null ? <Spinner label="Loading execution history" /> : null}
                 {history !== null && history.length === 0 ? (
-                  <p className="text-[11px] text-text-mute">This case has not been executed yet.</p>
+                  <p className="text-caption text-text-mute">This case has not been executed yet.</p>
                 ) : null}
                 {flag ? (
                   <Notice tone="warn">
@@ -520,9 +518,9 @@ export default function TestCaseCard({
                     key={String(item.id || index)}
                     className="rounded-md border border-line bg-panel-alt px-2 py-1.5"
                   >
-                    <summary className="flex cursor-pointer flex-wrap items-center gap-1.5 text-[11px] text-text-dim">
-                      <span className="font-mono text-[10px] text-text-mute">#{String(history.length - index)}</span>
-                      <Badge tone={item.status === 'passed' ? 'ok' : item.status === 'failed' ? 'bad' : 'warn'}>
+                    <summary className="flex cursor-pointer flex-wrap items-center gap-1.5 text-caption text-text-dim">
+                      <span className="font-mono text-micro text-text-mute">#{String(history.length - index)}</span>
+                      <Badge tone={outcomeTone(item.status)}>
                         {item.status}
                       </Badge>
                       <span>{formatLatency(item.latency_ms)}</span>
@@ -530,10 +528,10 @@ export default function TestCaseCard({
                         {truncate(String(item.created_at || item.executed_at || ''), 22)}
                       </span>
                     </summary>
-                    <p className="aa-wrap-anywhere mt-1 text-[11px] text-text-dim">
+                    <p className="aa-wrap-anywhere mt-1 text-caption text-text-dim">
                       {item.assertion_detail || 'No assertion detail recorded.'}
                     </p>
-                    <pre className="aa-scroll aa-wrap-anywhere mt-1 max-h-[14rem] overflow-auto font-mono text-[10px] text-text-mute">
+                    <pre className="aa-scroll aa-wrap-anywhere mt-1 max-h-[14rem] overflow-auto font-mono text-micro text-text-mute">
                       {prettyPayload(item)}
                     </pre>
                   </details>
@@ -577,7 +575,7 @@ export default function TestCaseCard({
       )}
     >
       <div className="flex flex-col gap-3">
-        <p className="text-[11px] text-text-dim">
+        <p className="text-caption text-text-dim">
           {'Confirm marking this case as ' + (manualOutcome === 'passed' ? 'passed.' : 'failed.')}
         </p>
         {manualOutcome === 'failed' ? (

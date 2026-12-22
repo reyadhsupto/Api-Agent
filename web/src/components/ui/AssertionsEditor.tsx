@@ -109,7 +109,7 @@ export default function AssertionsEditor({ value, onChange, hint, readOnly = fal
 
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-[11px] text-text-mute">
+      <p className="text-caption text-text-mute">
         {enabled} enabled{hint ? ' - ' + hint : ''}
       </p>
 
@@ -118,14 +118,14 @@ export default function AssertionsEditor({ value, onChange, hint, readOnly = fal
         const active = group.some((item) => item.enabled);
         return (
           <details key={type} className="rounded-md border border-line bg-panel-alt">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-[12px] font-semibold text-text [&::-webkit-details-marker]:hidden">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-body-sm font-semibold text-text [&::-webkit-details-marker]:hidden">
               <span className="inline-flex items-center gap-2">
                 <Icon name="chevronRight" size={12} className="text-text-mute" />
                 {LABELS[type]}
               </span>
               <span
                 className={cx(
-                  'rounded-pill border px-1.5 py-0.5 text-[10px]',
+                  'rounded-pill border px-1.5 py-0.5 text-micro',
                   active
                     ? 'border-line-accent bg-accent-soft text-text'
                     : 'border-chip-line bg-chip-fill text-text-mute',
@@ -137,7 +137,7 @@ export default function AssertionsEditor({ value, onChange, hint, readOnly = fal
 
             <div className="flex flex-col gap-2 border-t border-line px-3 py-2">
               {group.length === 0 ? (
-                <p className="text-[11px] text-text-mute">No checks in this group.</p>
+                <p className="text-caption text-text-mute">No checks in this group.</p>
               ) : null}
 
               {group.map((config, instance) => (
@@ -213,7 +213,7 @@ export default function AssertionsEditor({ value, onChange, hint, readOnly = fal
                         aria-label="JSON Schema"
                         placeholder='{"type":"object","required":["id"]}'
                         onChange={(event) => update(type, instance, { schema: event.target.value })}
-                        className="min-h-[5rem] font-mono text-[11.5px]"
+                        className="min-h-[5rem] font-mono text-body-sm"
                       />
                     ) : null}
 

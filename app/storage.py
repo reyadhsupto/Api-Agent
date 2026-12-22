@@ -7,7 +7,7 @@ import os
 import re
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterator
 
 import psycopg
@@ -21,6 +21,83 @@ except ImportError:  # pragma: no cover - optional when pooling is disabled
 logger = logging.getLogger(__name__)
 
 
+# Every JSON column and the default it had as TEXT. A None default means the
+# column never had one. The jsonb migration and scripts/check_json_columns.py
+# both read this list.
+JSONB_COLUMNS: tuple[tuple[str, str, str | None], ...] = (
+    ("projects", "generation_order_json", "[]"),
+    ("collections", "auth_json", '{"mode":"none"}'),
+    ("collections", "variables_json", "[]"),
+    ("endpoints", "payload_json", None),
+    ("test_cases", "payload_json", None),
+    ("test_runs", "case_ids_json", "[]"),
+    ("project_workspace_records", "payload_json", None),
+    ("executions", "payload_json", None),
+    ("generation_activity", "payload_json", None),
+    ("test_case_generation_jobs", "payload_json", None),
+    ("project_brief_versions", "source_snapshot_json", "{}"),
+    ("project_chat_messages", "sources_json", "[]"),
+    ("project_chat_messages", "endpoint_sources_json", "[]"),
+    ("project_chat_messages", "provider_metadata_json", "{}"),
+    ("project_knowledge_submissions", "proposal_json", "[]"),
+    ("project_knowledge_submissions", "conflicts_json", "[]"),
+    ("project_knowledge_submissions", "questions_json", "[]"),
+    ("project_knowledge_events", "payload_json", "{}"),
+    ("test_case_revisions", "case_ids_json", "[]"),
+    ("project_environments", "variables_json", "[]"),
+    ("endpoint_responses", "headers_json", "{}"),
+    ("static_html_pages", "project_ids_json", "[]"),
+)
+
+# Shared with initialize() so schema changes from several processes never interleave.
+SCHEMA_LOCK_KEY = 866421
+
+
+GENERATION_JOB_RESULT_RETENTION_DAYS_DEFAULT = 7
+GENERATION_JOB_RESULT_RETENTION_DAYS_RANGE = (1, 3650)
+_WARNED_ENV: set[str] = set()
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Read a whole-number setting from the environment, clamped to a range.
+
+    An unset or blank variable gives ``default``; an invalid one gives
+    ``default`` and a single warning; an out-of-range one is clamped with a
+    single warning.
+
+    Args:
+        name: Environment variable name.
+        default: Value used when the variable is unset or invalid.
+        minimum: Smallest accepted value.
+        maximum: Largest accepted value.
+
+    Returns:
+        int: The effective value.
+    """
+    raw = os.getenv(name, "").strip().replace("_", "").replace(",", "")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        if name not in _WARNED_ENV:
+            _WARNED_ENV.add(name)
+            logger.warning("%s=%r is not a whole number; using %s.", name, os.getenv(name), default)
+        return default
+    clamped = max(minimum, min(maximum, value))
+    if clamped != value and name not in _WARNED_ENV:
+        _WARNED_ENV.add(name)
+        logger.warning("%s=%s is outside %s to %s; using %s.", name, value, minimum, maximum, clamped)
+    return clamped
+
+
+def generation_job_result_retention_days() -> int:
+    """Return how many days a finished generation job keeps its result."""
+    low, high = GENERATION_JOB_RESULT_RETENTION_DAYS_RANGE
+    return _env_int("GENERATION_JOB_RESULT_RETENTION_DAYS",
+                    GENERATION_JOB_RESULT_RETENTION_DAYS_DEFAULT, low, high)
+
+
 def _now() -> str:
     """Return a UTC ISO-8601 timestamp for persisted records."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -29,6 +106,45 @@ def _now() -> str:
 def _execute(connection, query: str, params=()):
     """Run existing repository SQL using psycopg's positional placeholders."""
     return connection.execute(query.replace("?", "%s"), params)
+
+
+def _json_value(value, default=None):
+    """Return a JSON column value as Python data, whatever its storage type.
+
+    psycopg returns ``jsonb`` columns already decoded, while legacy ``TEXT``
+    columns come back as strings. Both are accepted so the code keeps working
+    on a table the jsonb migration has not converted yet, or after a rollback.
+
+    Args:
+        value: Decoded data, a JSON string, bytes, or None.
+        default: Value returned for None, an empty string, or invalid JSON.
+
+    Returns:
+        The decoded value, or ``default`` when there is nothing valid to decode.
+    """
+    if value is None:
+        return default
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        value = bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        if not value.strip():
+            return default
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return default
+    return value
+
+
+def _strip_nul(value):
+    """Replace NUL characters, which PostgreSQL jsonb cannot store, in nested data."""
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd")
+    if isinstance(value, dict):
+        return {_strip_nul(key) if isinstance(key, str) else key: _strip_nul(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strip_nul(item) for item in value]
+    return value
 
 
 def _coerce_variable_value(value, value_type: str | None):
@@ -169,13 +285,13 @@ class Database:
             # Serialise DDL across processes and test workers. Two concurrent
             # initialisations otherwise take ALTER TABLE locks in different
             # orders and PostgreSQL reports a deadlock.
-            _execute(connection, "SELECT pg_advisory_xact_lock(?)", (866421,))
+            _execute(connection, "SELECT pg_advisory_xact_lock(?)", (SCHEMA_LOCK_KEY,))
             schema = """
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
-                    generation_order_json TEXT NOT NULL DEFAULT '[]',
+                    generation_order_json JSONB NOT NULL DEFAULT '[]',
                     is_default BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -185,7 +301,7 @@ class Database:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     ordinal INTEGER NOT NULL,
-                    auth_json TEXT NOT NULL DEFAULT '{"mode":"none"}',
+                    auth_json JSONB NOT NULL DEFAULT '{"mode":"none"}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -194,7 +310,7 @@ class Database:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     collection_id TEXT,
                     ordinal INTEGER NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json JSONB NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS endpoint_migrations (
                     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
@@ -206,7 +322,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     ordinal INTEGER NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json JSONB NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS general_case_collections (
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -223,7 +339,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
-                    case_ids_json TEXT NOT NULL DEFAULT '[]',
+                    case_ids_json JSONB NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -235,7 +351,7 @@ class Database:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     record_type TEXT NOT NULL,
                     id TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
+                    payload_json JSONB NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(project_id,record_type,id)
@@ -247,7 +363,7 @@ class Database:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     test_case_id TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json JSONB NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_executions_project
                     ON executions(project_id, created_at);
@@ -255,7 +371,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     created_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json JSONB NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_generation_activity_project_time
                     ON generation_activity(project_id, created_at DESC);
@@ -263,7 +379,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     status TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
+                    payload_json JSONB NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -316,7 +432,7 @@ class Database:
                     content TEXT NOT NULL,
                     is_current BOOLEAN NOT NULL DEFAULT FALSE,
                     source_thread_id TEXT REFERENCES project_chat_threads(id) ON DELETE SET NULL,
-                    source_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    source_snapshot_json JSONB NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     UNIQUE(scope_id, version_number)
                 );
@@ -330,9 +446,9 @@ class Database:
                     ordinal INTEGER NOT NULL,
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
-                    sources_json TEXT NOT NULL DEFAULT '[]',
-                    endpoint_sources_json TEXT NOT NULL DEFAULT '[]',
-                    provider_metadata_json TEXT NOT NULL DEFAULT '{}',
+                    sources_json JSONB NOT NULL DEFAULT '[]',
+                    endpoint_sources_json JSONB NOT NULL DEFAULT '[]',
+                    provider_metadata_json JSONB NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     UNIQUE(thread_id, ordinal)
                 );
@@ -368,9 +484,9 @@ class Database:
                     question_id TEXT,
                     gist TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'pending_review',
-                    proposal_json TEXT NOT NULL DEFAULT '[]',
-                    conflicts_json TEXT NOT NULL DEFAULT '[]',
-                    questions_json TEXT NOT NULL DEFAULT '[]',
+                    proposal_json JSONB NOT NULL DEFAULT '[]',
+                    conflicts_json JSONB NOT NULL DEFAULT '[]',
+                    questions_json JSONB NOT NULL DEFAULT '[]',
                     extraction_error TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     reviewed_at TEXT
@@ -415,7 +531,7 @@ class Database:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     submission_id TEXT REFERENCES project_knowledge_submissions(id) ON DELETE SET NULL,
                     event_type TEXT NOT NULL,
-                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    payload_json JSONB NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_knowledge_events_project
@@ -429,7 +545,7 @@ class Database:
                     previous_requirements TEXT NOT NULL DEFAULT '',
                     previous_release_notes TEXT NOT NULL DEFAULT '',
                     release_notes TEXT NOT NULL DEFAULT '',
-                    case_ids_json TEXT NOT NULL DEFAULT '[]',
+                    case_ids_json JSONB NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     UNIQUE(project_id, ordinal)
                 );
@@ -479,7 +595,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
-                    variables_json TEXT NOT NULL DEFAULT '[]',
+                    variables_json JSONB NOT NULL DEFAULT '[]',
                     is_active BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -492,7 +608,7 @@ class Database:
                     endpoint_id TEXT NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     status_code INTEGER NOT NULL,
-                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    headers_json JSONB NOT NULL DEFAULT '{}',
                     body TEXT NOT NULL DEFAULT '',
                     elapsed_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
@@ -518,7 +634,7 @@ class Database:
                     icon TEXT NOT NULL DEFAULT 'file',
                     serial_order INTEGER NOT NULL DEFAULT 100,
                     html_content TEXT NOT NULL,
-                    project_ids_json TEXT NOT NULL DEFAULT '[]',
+                    project_ids_json JSONB NOT NULL DEFAULT '[]',
                     enabled BOOLEAN NOT NULL DEFAULT TRUE,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -531,18 +647,18 @@ class Database:
                     _execute(connection, statement)
             _execute(
                 connection,
-                "ALTER TABLE projects ADD COLUMN IF NOT EXISTS generation_order_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE projects ADD COLUMN IF NOT EXISTS generation_order_json JSONB NOT NULL DEFAULT '[]'",
             )
             _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS collection_id TEXT")
             _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS folder_id TEXT")
-            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS variables_json TEXT NOT NULL DEFAULT '[]'")
-            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS auth_json TEXT NOT NULL DEFAULT '{\"mode\":\"none\"}'")
+            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS variables_json JSONB NOT NULL DEFAULT '[]'")
+            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS auth_json JSONB NOT NULL DEFAULT '{\"mode\":\"none\"}'")
             _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS draft_event_id TEXT")
-            _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS source_snapshot_json TEXT NOT NULL DEFAULT '{}'")
+            _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS source_snapshot_json JSONB NOT NULL DEFAULT '{}'")
             _execute(connection, "ALTER TABLE test_case_revisions ADD COLUMN IF NOT EXISTS previous_release_notes TEXT NOT NULL DEFAULT ''")
-            _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS sources_json TEXT NOT NULL DEFAULT '[]'")
-            _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS endpoint_sources_json TEXT NOT NULL DEFAULT '[]'")
-            _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS provider_metadata_json TEXT NOT NULL DEFAULT '{}'")
+            _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS sources_json JSONB NOT NULL DEFAULT '[]'")
+            _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS endpoint_sources_json JSONB NOT NULL DEFAULT '[]'")
+            _execute(connection, "ALTER TABLE project_chat_messages ADD COLUMN IF NOT EXISTS provider_metadata_json JSONB NOT NULL DEFAULT '{}'")
             _execute(connection, "ALTER TABLE project_chat_threads ADD COLUMN IF NOT EXISTS summary_through_ordinal INTEGER NOT NULL DEFAULT -1")
             _execute(connection, "CREATE INDEX IF NOT EXISTS idx_collections_project_order ON collections(project_id, ordinal)")
             _execute(connection, "CREATE INDEX IF NOT EXISTS idx_endpoints_collection_order ON endpoints(collection_id, ordinal)")
@@ -563,12 +679,143 @@ class Database:
                     END IF;
                 END $$;
             """)
+        self.migrate_json_columns_to_jsonb()
         self.ensure_default_project()
         self.migrate_legacy_endpoints()
         self.migrate_legacy_chat_briefs()
         self.migrate_approved_knowledge_to_hub()
         self.migrate_general_case_collections()
         self.migrate_inline_business_requirements()
+        self.migrate_inline_generation_requirements()
+        self.prune_generation_job_results()
+
+    def json_column_types(self, connection) -> dict[tuple[str, str], str]:
+        """Return the current data type of every registered JSON column.
+
+        Args:
+            connection: An open PostgreSQL connection.
+
+        Returns:
+            dict: ``(table, column) -> data_type``, for example ``"text"`` or ``"jsonb"``.
+        """
+        tables = sorted({table for table, _column, _default in JSONB_COLUMNS})
+        rows = _execute(
+            connection,
+            "SELECT table_name,column_name,data_type FROM information_schema.columns "
+            "WHERE table_schema=current_schema() AND table_name=ANY(?)",
+            (tables,),
+        ).fetchall()
+        wanted = {(table, column) for table, column, _default in JSONB_COLUMNS}
+        return {
+            (row["table_name"], row["column_name"]): row["data_type"]
+            for row in rows if (row["table_name"], row["column_name"]) in wanted
+        }
+
+    @staticmethod
+    def _supports_input_validation(connection) -> bool:
+        """Return whether the server has pg_input_is_valid (PostgreSQL 16 or later)."""
+        return int(connection.info.server_version) >= 160000
+
+    def repair_swapped_chat_metadata(self, connection) -> int:
+        """Swap back chat rows whose provider metadata and timestamp were written in reverse.
+
+        An older insert stored the timestamp in ``provider_metadata_json`` and the
+        metadata in ``created_at``. Only rows where the metadata column is not JSON
+        and the timestamp column is a JSON object are touched.
+
+        Args:
+            connection: An open connection; the metadata column must still be TEXT.
+
+        Returns:
+            int: Number of rows repaired.
+        """
+        result = _execute(
+            connection,
+            "UPDATE project_chat_messages "
+            "SET provider_metadata_json=created_at, created_at=provider_metadata_json "
+            "WHERE NOT pg_input_is_valid(provider_metadata_json,'jsonb') "
+            "AND left(btrim(created_at),1)='{' AND pg_input_is_valid(created_at,'jsonb')",
+        )
+        return int(result.rowcount or 0)
+
+    def migrate_json_columns_to_jsonb(self) -> dict:
+        """Convert the JSON columns stored as TEXT to jsonb, one table at a time.
+
+        Safe to run on every start: columns already jsonb are skipped, so a
+        converted database costs one catalog query. Each table is converted in
+        its own short transaction with a single ALTER TABLE, so the table is
+        rewritten once. A table holding a value that is not valid JSON is left
+        as TEXT and logged; the application reads both forms.
+
+        Returns:
+            dict: ``converted`` and ``left_as_text`` lists of ``table.column``,
+            ``invalid`` counts per column, and ``repaired_chat_rows``.
+        """
+        report = {"converted": [], "left_as_text": [], "invalid": {}, "repaired_chat_rows": 0}
+        with self.session() as connection:
+            types = self.json_column_types(connection)
+        pending: dict[str, list[tuple[str, str | None]]] = {}
+        for table, column, default in JSONB_COLUMNS:
+            if types.get((table, column)) == "text":
+                pending.setdefault(table, []).append((column, default))
+        for table, columns in pending.items():
+            with self.session() as connection:
+                _execute(connection, "SELECT pg_advisory_xact_lock(?)", (SCHEMA_LOCK_KEY,))
+                # Another process may have converted it while this one waited.
+                current = self.json_column_types(connection)
+                columns = [(column, default) for column, default in columns
+                           if current.get((table, column)) == "text"]
+                if not columns:
+                    continue
+                validates = self._supports_input_validation(connection)
+                if validates and table == "project_chat_messages" and any(
+                    column == "provider_metadata_json" for column, _default in columns
+                ):
+                    report["repaired_chat_rows"] = self.repair_swapped_chat_metadata(connection)
+                    if report["repaired_chat_rows"]:
+                        logger.info("Repaired %s chat messages with swapped metadata and timestamp.",
+                                    report["repaired_chat_rows"])
+                if validates:
+                    invalid = {}
+                    for column, _default in columns:
+                        count = _execute(
+                            connection,
+                            f"SELECT COUNT(*) AS count FROM {table} "
+                            f"WHERE NULLIF(btrim({column}),'') IS NOT NULL "
+                            f"AND NOT pg_input_is_valid({column},'jsonb')",
+                        ).fetchone()["count"]
+                        if count:
+                            invalid[f"{table}.{column}"] = int(count)
+                    if invalid:
+                        report["invalid"].update(invalid)
+                        report["left_as_text"].extend(f"{table}.{column}" for column, _default in columns)
+                        for name, count in invalid.items():
+                            logger.warning("Kept %s as TEXT: %s rows are not valid JSON. "
+                                           "Fix them and restart to convert it to jsonb.", name, count)
+                        continue
+                clauses = []
+                for column, default in columns:
+                    fallback = default if default is not None else "{}"
+                    clauses.append(f"ALTER COLUMN {column} DROP DEFAULT")
+                    clauses.append(
+                        f"ALTER COLUMN {column} TYPE jsonb "
+                        f"USING COALESCE(NULLIF(btrim({column}),''),'{fallback}')::jsonb"
+                    )
+                    if default is not None:
+                        clauses.append(f"ALTER COLUMN {column} SET DEFAULT '{default}'::jsonb")
+                try:
+                    with connection.transaction():
+                        _execute(connection, f"ALTER TABLE {table} " + ", ".join(clauses))
+                except psycopg.Error as exc:
+                    # Only reached on PostgreSQL before 16, where values can't be
+                    # validated up front. The savepoint keeps the table as it was.
+                    report["left_as_text"].extend(f"{table}.{column}" for column, _default in columns)
+                    logger.warning("Kept %s as TEXT: conversion to jsonb failed (%s).",
+                                   table, str(exc).splitlines()[0])
+                    continue
+                report["converted"].extend(f"{table}.{column}" for column, _default in columns)
+                logger.info("Converted %s to jsonb.", ", ".join(f"{table}.{column}" for column, _default in columns))
+        return report
 
     def migrate_general_case_collections(self) -> None:
         """Seed collection groups from saved General cases without changing cases."""
@@ -846,7 +1093,7 @@ class Database:
         if not row:
             return None
         try:
-            source_snapshot = json.loads(row["source_snapshot_json"] or "{}")
+            source_snapshot = _json_value(row["source_snapshot_json"], {})
         except (TypeError, json.JSONDecodeError):
             source_snapshot = {}
         return self.save_project_brief_version(
@@ -920,9 +1167,7 @@ class Database:
         for row in rows:
             scope = dict(row)
             try:
-                scope["current_source_snapshot"] = json.loads(
-                    scope.pop("current_source_snapshot_json") or "{}"
-                )
+                scope["current_source_snapshot"] = _json_value(scope.pop("current_source_snapshot_json"), {})
             except (TypeError, json.JSONDecodeError):
                 scope["current_source_snapshot"] = {}
                 scope.pop("current_source_snapshot_json", None)
@@ -1003,9 +1248,7 @@ class Database:
         for row in rows:
             version = dict(row)
             try:
-                version["source_snapshot"] = json.loads(
-                    version.pop("source_snapshot_json", "{}") or "{}"
-                )
+                version["source_snapshot"] = _json_value(version.pop("source_snapshot_json", "{}"), {})
             except (TypeError, json.JSONDecodeError):
                 version["source_snapshot"] = {}
                 version.pop("source_snapshot_json", None)
@@ -1227,13 +1470,23 @@ class Database:
 
     @staticmethod
     def _decode(payload: str) -> dict:
-        """Decode a persisted JSON object."""
-        return json.loads(payload)
+        """Decode a persisted JSON object from a jsonb value or legacy JSON text."""
+        if isinstance(payload, (bytes, bytearray, memoryview)):
+            payload = bytes(payload).decode("utf-8")
+        return json.loads(payload) if isinstance(payload, str) else payload
 
     @staticmethod
     def _encode(payload: dict) -> str:
-        """Encode an API payload as compact UTF-8 JSON."""
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        """Encode an API payload as compact UTF-8 JSON that jsonb accepts.
+
+        The text form is sent for jsonb and legacy TEXT columns alike: psycopg
+        passes strings untyped, so PostgreSQL parses it into the column's type.
+        jsonb rejects the NUL character, so any is replaced first.
+        """
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if "\\u0000" in text:
+            text = json.dumps(_strip_nul(payload), ensure_ascii=False, separators=(",", ":"))
+        return text
 
     def project_exists(self, project_id: str) -> bool:
         """Return whether a project exists without loading any child records."""
@@ -1252,7 +1505,7 @@ class Database:
                 return None
             summary = dict(project)
             try:
-                summary["generation_order_ids"] = json.loads(summary.pop("generation_order_json", "[]") or "[]")
+                summary["generation_order_ids"] = _json_value(summary.pop("generation_order_json", "[]"), [])
             except (TypeError, json.JSONDecodeError):
                 summary["generation_order_ids"] = []
                 summary.pop("generation_order_json", None)
@@ -1285,14 +1538,14 @@ class Database:
             for collection in collections:
                 item = dict(collection)
                 try:
-                    item["auth"] = json.loads(item.pop("auth_json", "{\"mode\":\"none\"}") or "{\"mode\":\"none\"}")
+                    item["auth"] = _json_value(item.pop("auth_json", "{\"mode\":\"none\"}"), {'mode': 'none'})
                     if not isinstance(item["auth"], dict):
                         item["auth"] = {"mode": "none"}
                 except (TypeError, json.JSONDecodeError):
                     item["auth"] = {"mode": "none"}
                     item.pop("auth_json", None)
                 try:
-                    item["variables"] = json.loads(item.pop("variables_json", "[]") or "[]")
+                    item["variables"] = _json_value(item.pop("variables_json", "[]"), [])
                     if not isinstance(item["variables"], list):
                         item["variables"] = []
                 except (TypeError, json.JSONDecodeError):
@@ -1395,9 +1648,11 @@ class Database:
                     "SELECT COUNT(*) AS count FROM test_cases WHERE project_id=?",
                     (project_id,),
                 ).fetchone()["count"]
+            # ::text keeps this a string for both jsonb and legacy TEXT columns.
             rows = _execute(
                 connection,
-                "SELECT payload_json FROM test_cases WHERE project_id=? ORDER BY ordinal,id LIMIT ? OFFSET ?",
+                "SELECT payload_json::text AS payload_json FROM test_cases WHERE project_id=? "
+                "ORDER BY ordinal,id LIMIT ? OFFSET ?",
                 (project_id, limit, offset),
             ).fetchall()
             payloads = []
@@ -1695,7 +1950,7 @@ class Database:
             if not project:
                 return None
             try:
-                saved_order = json.loads(project["generation_order_json"] or "[]")
+                saved_order = _json_value(project["generation_order_json"], [])
             except (TypeError, json.JSONDecodeError):
                 saved_order = []
             if not isinstance(saved_order, list):
@@ -1823,7 +2078,7 @@ class Database:
                 )
             ]
             try:
-                saved_order = json.loads(result.pop("generation_order_json", "[]") or "[]")
+                saved_order = _json_value(result.pop("generation_order_json", "[]"), [])
             except (TypeError, json.JSONDecodeError):
                 saved_order = []
                 result.pop("generation_order_json", None)
@@ -1850,12 +2105,12 @@ class Database:
             ):
                 collection = dict(collection_row)
                 try:
-                    collection["variables"] = json.loads(collection.pop("variables_json", "[]") or "[]")
+                    collection["variables"] = _json_value(collection.pop("variables_json", "[]"), [])
                 except (TypeError, json.JSONDecodeError):
                     collection["variables"] = []
                     collection.pop("variables_json", None)
                 try:
-                    collection["auth"] = json.loads(collection.pop("auth_json", "{\"mode\":\"none\"}") or "{\"mode\":\"none\"}")
+                    collection["auth"] = _json_value(collection.pop("auth_json", "{\"mode\":\"none\"}"), {'mode': 'none'})
                     if not isinstance(collection["auth"], dict):
                         collection["auth"] = {"mode": "none"}
                 except (TypeError, json.JSONDecodeError):
@@ -1943,7 +2198,7 @@ class Database:
         """
         run = dict(row)
         try:
-            run["case_ids"] = json.loads(run.pop("case_ids_json", "[]") or "[]")
+            run["case_ids"] = _json_value(run.pop("case_ids_json", "[]"), [])
         except (TypeError, json.JSONDecodeError):
             run["case_ids"] = []
             run.pop("case_ids_json", None)
@@ -2310,6 +2565,37 @@ class Database:
             ).fetchall()
         return [self._decode(row["payload_json"]) for row in rows]
 
+    def list_workspace_records_matching(
+        self, project_id: str, record_type: str, field: str, value: str,
+    ) -> list[dict] | None:
+        """Return workspace records whose top-level ``field`` equals ``value``.
+
+        The match runs in PostgreSQL, so only matching records are transferred.
+        Tables are small today; if this filter becomes hot, an expression index
+        on ``(project_id, record_type, (payload_json->>'run_id'))`` is the place
+        to add one.
+
+        Args:
+            project_id: Owning project.
+            record_type: Workspace record type, such as ``bug-reports``.
+            field: Top-level payload key to compare.
+            value: Text value the key must equal.
+
+        Returns:
+            list[dict] | None: Matching records, newest first, or None for an unknown project.
+        """
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(
+                connection,
+                "SELECT payload_json FROM project_workspace_records "
+                "WHERE project_id=? AND record_type=? AND payload_json::jsonb->>?=? "
+                "ORDER BY updated_at DESC,id",
+                (project_id, record_type, field, str(value)),
+            ).fetchall()
+        return [self._decode(row["payload_json"]) for row in rows]
+
     def save_workspace_record(self, project_id: str, record_type: str, record: dict) -> dict | None:
         """Create or update a project-scoped workflow record without changing its identity."""
         now = _now()
@@ -2438,6 +2724,126 @@ class Database:
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
         return int(deleted)
 
+    def count_case_executions(self, project_id: str, test_case_ids: list[str]) -> int:
+        """Return how many saved execution results belong to the given cases."""
+        if not test_case_ids:
+            return 0
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT COUNT(*) AS total FROM executions WHERE project_id=? AND test_case_id=ANY(?)",
+                (project_id, list(test_case_ids)),
+            ).fetchone()
+        return int(row["total"] if row else 0)
+
+    def cascade_delete_cases(
+        self, project_id: str, test_case_ids: list[str], *,
+        revision_ids: list[str] | None = None,
+        general_collection_id: str | None = None,
+        test_collection_id: str | None = None,
+        case_names: dict[str, str] | None = None,
+    ) -> dict | None:
+        """Delete cases with everything that points at them, in one transaction.
+
+        Removes the cases and their execution results, then trims the deleted
+        IDs from suites, revisions, Test Plans, and requirements. Revisions in
+        ``revision_ids``, and revisions left without cases, are deleted. Bug
+        reports stay: deleted cases are unlinked and listed on the bug under
+        ``deleted_cases`` with their names. The given general collection or
+        test-case collection record is deleted as well.
+
+        Args:
+            project_id: Owning project.
+            test_case_ids: Cases to delete; unknown IDs are ignored.
+            revision_ids: Revisions to delete whatever cases they keep.
+            general_collection_id: General collection row to delete, if any.
+            test_collection_id: ``test-case-collections`` record to delete, if any.
+            case_names: Case names by ID, recorded on unlinked bugs.
+
+        Returns:
+            dict | None: Counts of what changed, or None for an unknown project.
+        """
+        deleted_ids = list(dict.fromkeys(str(value) for value in test_case_ids))
+        deleted = set(deleted_ids)
+        drop_revisions = {str(value) for value in revision_ids or []}
+        names = case_names or {}
+        now = _now()
+        counts = {
+            "cases": 0, "executions": 0, "revisions_deleted": 0, "revisions_updated": 0,
+            "suites_updated": 0, "plans_updated": 0, "requirements_updated": 0, "bugs_updated": 0,
+            "collection_deleted": False,
+        }
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            if deleted_ids:
+                counts["executions"] = _execute(connection,
+                    "DELETE FROM executions WHERE project_id=? AND test_case_id=ANY(?)", (project_id, deleted_ids),
+                ).rowcount
+                counts["cases"] = _execute(connection,
+                    "DELETE FROM test_cases WHERE project_id=? AND id=ANY(?)", (project_id, deleted_ids),
+                ).rowcount
+
+            for row in _execute(connection,
+                    "SELECT id,case_ids_json FROM test_case_revisions WHERE project_id=?", (project_id,)).fetchall():
+                members = [str(value) for value in _json_value(row["case_ids_json"], [])]
+                kept = [value for value in members if value not in deleted]
+                if str(row["id"]) in drop_revisions or (members and not kept):
+                    _execute(connection, "DELETE FROM test_case_revisions WHERE project_id=? AND id=?",
+                             (project_id, row["id"]))
+                    counts["revisions_deleted"] += 1
+                elif kept != members:
+                    _execute(connection, "UPDATE test_case_revisions SET case_ids_json=? WHERE project_id=? AND id=?",
+                             (self._encode(kept), project_id, row["id"]))
+                    counts["revisions_updated"] += 1
+
+            for row in _execute(connection,
+                    "SELECT id,case_ids_json FROM test_runs WHERE project_id=?", (project_id,)).fetchall():
+                members = [str(value) for value in _json_value(row["case_ids_json"], [])]
+                kept = [value for value in members if value not in deleted]
+                if kept != members:
+                    _execute(connection, "UPDATE test_runs SET case_ids_json=?,updated_at=? WHERE project_id=? AND id=?",
+                             (self._encode(kept), now, project_id, row["id"]))
+                    counts["suites_updated"] += 1
+
+            record_counts = {"test-plans": "plans_updated", "requirements": "requirements_updated",
+                             "bug-reports": "bugs_updated"}
+            rows = _execute(connection,
+                "SELECT record_type,id,payload_json FROM project_workspace_records "
+                "WHERE project_id=? AND record_type=ANY(?)",
+                (project_id, list(record_counts)),
+            ).fetchall()
+            for row in rows:
+                payload = _json_value(row["payload_json"], {})
+                members = [str(value) for value in payload.get("case_ids") or []] if isinstance(payload, dict) else []
+                removed = [value for value in members if value in deleted]
+                if not removed:
+                    continue
+                payload["case_ids"] = [value for value in members if value not in deleted]
+                if row["record_type"] == "bug-reports":
+                    payload["deleted_cases"] = [*(payload.get("deleted_cases") or []), *(
+                        {"id": value, "name": names.get(value, ""), "deleted_at": now} for value in removed
+                    )]
+                payload["updated_at"] = now
+                _execute(connection,
+                    "UPDATE project_workspace_records SET payload_json=?,updated_at=? "
+                    "WHERE project_id=? AND record_type=? AND id=?",
+                    (self._encode(payload), now, project_id, row["record_type"], row["id"]),
+                )
+                counts[record_counts[row["record_type"]]] += 1
+
+            if general_collection_id:
+                counts["collection_deleted"] = bool(_execute(connection,
+                    "DELETE FROM general_case_collections WHERE project_id=? AND id=?",
+                    (project_id, general_collection_id),
+                ).rowcount) or counts["cases"] > 0
+            if test_collection_id:
+                counts["collection_deleted"] = bool(_execute(connection,
+                    "DELETE FROM project_workspace_records WHERE project_id=? AND record_type=? AND id=?",
+                    (project_id, "test-case-collections", test_collection_id),
+                ).rowcount)
+            _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
+        return counts
+
     def clear_test_cases(self, project_id: str) -> bool:
         """Remove every saved case and its execution history from a project."""
         with self.session() as connection:
@@ -2470,15 +2876,26 @@ class Database:
         return testcase
 
     def find_test_case(self, test_case_id: str, project_id: str | None = None) -> tuple[str, dict] | None:
-        """Find a test case in the requested project or across all projects."""
-        projects = [project_id] if project_id else [item["id"] for item in self.list_projects()]
-        for candidate_id in projects:
-            project = self.get_project(candidate_id)
-            if project:
-                testcase = next((item for item in project["test_cases"] if item["id"] == test_case_id), None)
-                if testcase:
-                    return candidate_id, testcase
-        return None
+        """Find a test case in the requested project or across all projects.
+
+        One primary-key lookup; it used to load every project in full and
+        search their case lists in Python.
+        """
+        with self.session() as connection:
+            if project_id:
+                row = _execute(connection,
+                    "SELECT project_id,payload_json FROM test_cases WHERE id=? AND project_id=?",
+                    (test_case_id, project_id),
+                ).fetchone()
+            else:
+                row = _execute(connection,
+                    "SELECT project_id,payload_json FROM test_cases WHERE id=?",
+                    (test_case_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        testcase = self._decode(row["payload_json"])
+        return (str(row["project_id"]), testcase) if isinstance(testcase, dict) else None
 
     def append_execution(self, project_id: str, test_case_id: str, result: dict) -> None:
         """Persist an execution result with a creation timestamp."""
@@ -2507,7 +2924,7 @@ class Database:
         """Decode revision membership from its normalized project row."""
         revision = dict(row)
         try:
-            revision["case_ids"] = json.loads(revision.pop("case_ids_json", "[]") or "[]")
+            revision["case_ids"] = _json_value(revision.pop("case_ids_json", "[]"), [])
         except (TypeError, json.JSONDecodeError):
             revision["case_ids"] = []
         return revision
@@ -2615,40 +3032,56 @@ class Database:
                 "VALUES(?,?,?,?,?,?)",
                 (job["id"], project_id, job["status"], self._encode({**job, "payload": payload}), now, now),
             )
+        try:
+            self.prune_generation_job_results()
+        except psycopg.Error:
+            # Pruning is housekeeping; it must never stop a job from starting.
+            logger.warning("Could not clear old generation job results.", exc_info=True)
         return job
 
     def update_test_case_generation_job(
         self, project_id: str, job_id: str, status: str, *, result: dict | None = None,
         error: str | None = None,
     ) -> dict | None:
-        """Update a job state and its eventual response or readable error."""
+        """Update a job state and its eventual response or readable error.
+
+        The fields are merged in PostgreSQL, so the stored request payload and
+        any earlier result are not read back just to write them again.
+        """
         now = _now()
         with self.session() as connection:
             row = _execute(connection,
-                "SELECT payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
-                (project_id, job_id),
+                "UPDATE test_case_generation_jobs SET status=?,updated_at=?,payload_json=("
+                "payload_json::jsonb || jsonb_build_object("
+                "'status', ?::text, 'result', ?::jsonb, 'error', ?::text, 'updated_at', ?::text)) "
+                "WHERE project_id=? AND id=? "
+                "RETURNING (payload_json::jsonb - 'payload' - 'result') AS job",
+                (status, now, status, self._encode(result), error, now, project_id, job_id),
             ).fetchone()
-            if row is None:
-                return None
-            job = self._decode(row["payload_json"])
-            job.update({"status": status, "result": result, "error": error, "updated_at": now})
-            _execute(connection,
-                "UPDATE test_case_generation_jobs SET status=?,payload_json=?,updated_at=? "
-                "WHERE project_id=? AND id=?",
-                (status, self._encode(job), now, project_id, job_id),
-            )
-        return {key: value for key, value in job.items() if key != "payload"}
+        if row is None:
+            return None
+        job = _json_value(row["job"], {})
+        job["result"] = result
+        return job
 
     def get_test_case_generation_job(self, project_id: str, job_id: str) -> dict | None:
-        """Fetch a generation job without exposing its submitted payload."""
+        """Fetch a generation job without exposing its submitted payload.
+
+        Clients poll this every few seconds, so only the status fields are read;
+        the result, which can be megabytes, is included once the job succeeded.
+        """
         with self.session() as connection:
             row = _execute(connection,
-                "SELECT id,payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
+                "SELECT id,(payload_json::jsonb - 'payload' - 'result') AS job,"
+                "CASE WHEN payload_json::jsonb->>'status'='succeeded' "
+                "THEN payload_json::jsonb->'result' END AS result "
+                "FROM test_case_generation_jobs WHERE project_id=? AND id=?",
                 (project_id, job_id),
             ).fetchone()
         if row is None:
             return None
-        job = self._decode(row["payload_json"])
+        job = _json_value(row["job"], {})
+        job["result"] = _json_value(row["result"], None)
         # The table key is authoritative if an older or malformed payload has
         # a stale embedded ID. This keeps the polling response aligned to its URL.
         job["id"] = str(row["id"])
@@ -2659,11 +3092,44 @@ class Database:
         """Return the stored worker payload for a job owned by this project."""
         with self.session() as connection:
             row = _execute(connection,
-                "SELECT payload_json FROM test_case_generation_jobs WHERE project_id=? AND id=?",
+                "SELECT payload_json::jsonb->'payload' AS payload FROM test_case_generation_jobs "
+                "WHERE project_id=? AND id=?",
                 (project_id, job_id),
             ).fetchone()
-        job = self._decode(row["payload_json"]) if row else None
-        return job.get("payload") if isinstance(job, dict) else None
+        payload = _json_value(row["payload"], None) if row else None
+        return payload if isinstance(payload, dict) else None
+
+    def prune_generation_job_results(self, retention_days: int | None = None) -> int:
+        """Clear the stored result of finished generation jobs past the retention period.
+
+        A job's result is only needed until the client that polled it has
+        received it; the cases and the generation activity it produced are saved
+        separately. The job row stays, with ``result_cleared_at`` set.
+
+        Args:
+            retention_days: Days to keep results; defaults to
+                ``GENERATION_JOB_RESULT_RETENTION_DAYS`` (7).
+
+        Returns:
+            int: Number of jobs whose result was cleared.
+        """
+        days = retention_days if retention_days is not None else generation_job_result_retention_days()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        now = _now()
+        with self.session() as connection:
+            result = _execute(connection,
+                "UPDATE test_case_generation_jobs SET payload_json=("
+                "jsonb_set(payload_json::jsonb, '{result}', 'null'::jsonb) "
+                "|| jsonb_build_object('result_cleared_at', ?::text)) "
+                "WHERE status IN ('succeeded','failed') AND updated_at < ? "
+                "AND jsonb_typeof(payload_json::jsonb->'result') IS DISTINCT FROM 'null' "
+                "AND payload_json::jsonb->'result' IS NOT NULL",
+                (now, cutoff),
+            )
+            cleared = int(result.rowcount or 0)
+        if cleared:
+            logger.info("Cleared the stored result of %s generation jobs older than %s days.", cleared, days)
+        return cleared
 
     def get_or_create_general_case_collection(self, project_id: str, name: str) -> dict | None:
         """Resolve a named General scenario group or create a distinct group."""
@@ -2731,15 +3197,15 @@ class Database:
             ).fetchall()]
             for message in thread["messages"]:
                 try:
-                    message["knowledge_sources"] = json.loads(message.pop("sources_json", "[]") or "[]")
+                    message["knowledge_sources"] = _json_value(message.pop("sources_json", "[]"), [])
                 except (TypeError, json.JSONDecodeError):
                     message["knowledge_sources"] = []
                 try:
-                    message["endpoint_sources"] = json.loads(message.pop("endpoint_sources_json", "[]") or "[]")
+                    message["endpoint_sources"] = _json_value(message.pop("endpoint_sources_json", "[]"), [])
                 except (TypeError, json.JSONDecodeError):
                     message["endpoint_sources"] = []
                 try:
-                    message["provider_metadata"] = json.loads(message.pop("provider_metadata_json", "{}") or "{}")
+                    message["provider_metadata"] = _json_value(message.pop("provider_metadata_json", "{}"), {})
                 except (TypeError, json.JSONDecodeError):
                     message["provider_metadata"] = {}
         return thread
@@ -2958,10 +3424,38 @@ class Database:
         item = dict(row)
         for column, output in (("proposal_json", "proposals"), ("conflicts_json", "conflicts"), ("questions_json", "questions")):
             try:
-                item[output] = json.loads(item.pop(column) or "{}" ).get("items", [])
+                item[output] = _json_value(item.pop(column), {}).get("items", [])
             except (TypeError, ValueError, AttributeError):
                 item[output] = []
         return item
+
+    def get_knowledge_question(self, project_id: str, question_id: str) -> dict | None:
+        """Return one project knowledge question, or None if it is not in this project."""
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT * FROM project_knowledge_questions WHERE project_id=? AND id=?",
+                (project_id, question_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_knowledge_submission(self, project_id: str, submission_id: str) -> dict | None:
+        """Return one decoded knowledge submission, or None if it is not in this project."""
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT * FROM project_knowledge_submissions WHERE project_id=? AND id=?",
+                (project_id, submission_id),
+            ).fetchone()
+        return self._decode_knowledge_submission(dict(row)) if row else None
+
+    def get_project_overview_scope(self, project_id: str) -> dict | None:
+        """Return the project-wide knowledge scope, or None if the project has none."""
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT id,scope_type,name FROM project_brief_scopes "
+                "WHERE project_id=? AND scope_type='project' ORDER BY created_at,id LIMIT 1",
+                (project_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def list_knowledge_ledger(self, project_id: str) -> dict | None:
         """Return project scopes, active/history facts, source submissions, questions, and events."""
@@ -2976,12 +3470,18 @@ class Database:
                 "SELECT * FROM project_knowledge_submissions WHERE project_id=? ORDER BY created_at DESC", (project_id,)).fetchall()]
             questions = [dict(row) for row in _execute(connection,
                 "SELECT * FROM project_knowledge_questions WHERE project_id=? ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END,created_at DESC", (project_id,)).fetchall()]
+            # Draft events carry every drafted page; the ledger lists events, so
+            # it returns their page count instead of the pages themselves.
             events = [dict(row) for row in _execute(connection,
-                "SELECT * FROM project_knowledge_events WHERE project_id=? ORDER BY created_at DESC LIMIT 500", (project_id,)).fetchall()]
+                "SELECT id,project_id,submission_id,event_type,created_at,"
+                "(payload_json::jsonb - 'pages') AS payload_json,"
+                "CASE WHEN jsonb_typeof(payload_json::jsonb->'pages')='array' "
+                "THEN jsonb_array_length(payload_json::jsonb->'pages') ELSE 0 END AS page_count "
+                "FROM project_knowledge_events WHERE project_id=? ORDER BY created_at DESC LIMIT 500", (project_id,)).fetchall()]
             legacy = [dict(row) for row in _execute(connection,
                 "SELECT * FROM project_knowledge_entries WHERE project_id=? ORDER BY updated_at DESC", (project_id,)).fetchall()]
         for event in events:
-            try: event["payload"] = json.loads(event.pop("payload_json") or "{}")
+            try: event["payload"] = _json_value(event.pop("payload_json"), {})
             except (TypeError, ValueError): event["payload"] = {}
         decisions_by_submission = {}
         for event in events:
@@ -2992,6 +3492,25 @@ class Database:
         for submission in submissions:
             submission["reviewed_proposal_ids"] = sorted(decisions_by_submission.get(str(submission["id"]), set()))
         return {"scopes": scopes, "facts": facts, "submissions": submissions, "questions": questions, "events": events, "legacy_entries": legacy}
+
+    # Hub draft events hold every drafted page (hundreds of KB each). The list
+    # only shows page names and counts, so this projection is all it reads.
+    _KNOWLEDGE_ACTIVITY_SUMMARY_SQL = (
+        "(SELECT jsonb_build_object("
+        "'status', p->'status', 'error', p->'error', "
+        "'source_thread_id', p->'source_thread_id', 'draft_event_id', p->'draft_event_id', "
+        "'scope_name', p->'scope_name', 'feature_name', p->'feature_name', 'scope_id', p->'scope_id', "
+        "'pages', COALESCE((SELECT jsonb_agg(jsonb_build_object("
+        "'scope_name', page->'scope_name', 'name', page->'name')) "
+        "FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p->'pages')='array' "
+        "THEN p->'pages' ELSE '[]'::jsonb END) AS page), '[]'::jsonb), "
+        "'microservice_count', CASE WHEN jsonb_typeof(p->'microservices')='array' "
+        "THEN jsonb_array_length(p->'microservices') ELSE 0 END, "
+        "'proposal_count', CASE WHEN jsonb_typeof(p->'proposals')='array' "
+        "THEN jsonb_array_length(p->'proposals') ELSE 0 END) "
+        "FROM (SELECT CASE WHEN jsonb_typeof(e.payload_json::jsonb)='object' "
+        "THEN e.payload_json::jsonb ELSE '{}'::jsonb END AS p) AS event_payload)"
+    )
 
     def list_knowledge_activity(self, project_id: str, limit: int = 25, offset: int = 0) -> dict | None:
         """Return a paged event summary without large prompt and response bodies."""
@@ -3013,7 +3532,8 @@ class Database:
                 (project_id, *activity_types),
             ).fetchone()["total"]
             rows = _execute(connection,
-                "SELECT e.id,e.submission_id,e.event_type,e.payload_json,e.created_at,"
+                "SELECT e.id,e.submission_id,e.event_type,e.created_at,"
+                f"{self._KNOWLEDGE_ACTIVITY_SUMMARY_SQL} AS payload_json,"
                 "s.source_name,s.source_type FROM project_knowledge_events e "
                 "LEFT JOIN project_knowledge_submissions s ON s.id=e.submission_id "
                 f"WHERE e.project_id=? AND e.event_type IN ({placeholders}) "
@@ -3022,9 +3542,8 @@ class Database:
             ).fetchall()
         events = []
         for row in rows:
-            try:
-                payload = json.loads(row["payload_json"] or "{}")
-            except (TypeError, ValueError):
+            payload = _json_value(row["payload_json"], {})
+            if not isinstance(payload, dict):
                 payload = {}
             pages = payload.get("pages") or []
             page_names = [str(item.get("scope_name") or item.get("name")) for item in pages
@@ -3033,7 +3552,7 @@ class Database:
                 page_names = [str(payload["scope_name"])]
             if not page_names and payload.get("feature_name"):
                 page_names = [str(payload["feature_name"])]
-            page_count = len(pages) or len(payload.get("microservices") or [])
+            page_count = len(pages) or int(payload.get("microservice_count") or 0)
             if not page_count and payload.get("scope_id"):
                 page_count = 1
             events.append({
@@ -3046,7 +3565,7 @@ class Database:
                     "draft_event_id": payload.get("draft_event_id"),
                     "page_names": page_names,
                     "page_count": page_count,
-                    "proposal_count": len(payload.get("proposals") or []),
+                    "proposal_count": int(payload.get("proposal_count") or 0),
                 },
             })
         return {"events": events, "total": int(total), "limit": limit, "offset": offset}
@@ -3068,7 +3587,7 @@ class Database:
                     (project_id, event["submission_id"]),
                 ).fetchone()
         try:
-            event["payload"] = json.loads(event.pop("payload_json") or "{}")
+            event["payload"] = _json_value(event.pop("payload_json"), {})
         except (TypeError, ValueError):
             event["payload"] = {}
         event["submission"] = (
@@ -3092,7 +3611,7 @@ class Database:
                 "SELECT payload_json FROM project_knowledge_events WHERE project_id=? AND submission_id=? AND event_type IN ('fact_approved','proposal_rejected')",
                 (project_id, submission_id),
             ).fetchall():
-                try: prior_decisions.add(str(json.loads(event["payload_json"]).get("proposal_id")))
+                try: prior_decisions.add(str(_json_value(event["payload_json"], {}).get("proposal_id")))
                 except (TypeError, ValueError): pass
             scopes = {str(item["id"]) for item in _execute(connection, "SELECT id FROM project_brief_scopes WHERE project_id=?", (project_id,)).fetchall()}
             submitted_ids = [str(item.get("proposal_id")) for item in decisions]
@@ -3222,6 +3741,78 @@ class Database:
             ).fetchall()
         return [self._decode(row["payload_json"]) for row in rows]
 
+    # Fields the Revision dialog needs to list source actions. Generation records
+    # carry prompts, model responses, and context snapshots that can reach
+    # megabytes each, so the summary is built in PostgreSQL and only these
+    # fields cross the network.
+    _ACTIVITY_SUMMARY_SQL = """
+        SELECT jsonb_build_object(
+            'id', p->'id',
+            'status', p->'status',
+            'mode', p->'mode',
+            'action', p->'action',
+            'activity_type', p->'activity_type',
+            'project_id', p->'project_id',
+            'project_name', p->'project_name',
+            'error', CASE WHEN jsonb_typeof(p->'error') = 'string'
+                THEN to_jsonb(left(p->>'error', 500)) ELSE p->'error' END,
+            'business_requirements', CASE
+                WHEN jsonb_typeof(p->'business_requirements') = 'string'
+                    THEN to_jsonb(left(p->>'business_requirements', 1000))
+                ELSE p->'business_requirements' END,
+            'generated_case_ids', p->'generated_case_ids',
+            'revision_id', p->'revision_id',
+            'revision_label', p->'revision_label',
+            'release_label', p->'release_label',
+            'superseded_by_activity_id', p->'superseded_by_activity_id',
+            'timestamp', p->'timestamp',
+            'created_at', p->'created_at',
+            'endpoints', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object('id', endpoint->'id'))
+                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p->'endpoints') = 'array'
+                                               THEN p->'endpoints' ELSE '[]'::jsonb END) AS endpoint
+            ), '[]'::jsonb)
+        )::text AS summary_json
+        FROM (
+            SELECT created_at, id, payload_json::jsonb AS p
+            FROM generation_activity
+            WHERE project_id=?
+            ORDER BY created_at DESC, id DESC
+            LIMIT ? OFFSET ?
+        ) AS page
+        ORDER BY page.created_at DESC, page.id DESC
+    """
+
+    def list_generation_activity_summaries(self, project_id: str, limit: int = 100, offset: int = 0) -> list[dict] | None:
+        """Return the newest generation records with only their listing fields.
+
+        Keeps id, status, mode, action, business requirements (first 1,000
+        characters), generated case IDs, revision labels, timestamps, and
+        endpoint IDs; drops prompts, responses, and context snapshots.
+
+        Args:
+            project_id: The project ID.
+            limit: Maximum number of records to return (1 to 500).
+            offset: Number of records to skip.
+
+        Returns:
+            List of summary records, or None if the project does not exist.
+        """
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(
+                connection, self._ACTIVITY_SUMMARY_SQL,
+                (project_id, max(1, min(int(limit), 500)), max(0, int(offset))),
+            ).fetchall()
+        summaries = []
+        for row in rows:
+            item = self._decode(row["summary_json"])
+            # Keep the key absent rather than null when the record never had it.
+            summaries.append({key: value for key, value in item.items()
+                              if value is not None or key == "business_requirements"})
+        return summaries
+
     def count_generation_activity(self, project_id: str) -> int | None:
         """Return how many generation records a project holds.
 
@@ -3282,7 +3873,7 @@ class Database:
     def _decode_list(value: str | None) -> list:
         """Decode a JSON array column safely."""
         try:
-            parsed = json.loads(value or "[]")
+            parsed = _json_value(value, [])
             return parsed if isinstance(parsed, list) else []
         except (TypeError, json.JSONDecodeError):
             return []
@@ -3757,7 +4348,7 @@ class Database:
             result = []
             for row in rows:
                 try:
-                    headers = json.loads(row["headers_json"] or "{}")
+                    headers = _json_value(row["headers_json"], {})
                 except (TypeError, json.JSONDecodeError):
                     headers = {}
                 result.append({
@@ -3828,31 +4419,54 @@ class Database:
         effective_context: str = "",
     ) -> str:
         """Store or reuse a deduplicated business requirement snapshot and return its ID."""
+        with self.session() as connection:
+            return self._upsert_business_requirement(
+                connection, project_id, content, run_requirements, effective_context,
+            )
+
+    @staticmethod
+    def _upsert_business_requirement(
+        connection, project_id: str, content: str, run_requirements: str, effective_context: str,
+    ) -> str:
+        """Find or insert one requirement snapshot inside the caller's transaction.
+
+        Args:
+            connection: Open connection whose transaction the write joins.
+            project_id: Owning project.
+            content: Business requirements text.
+            run_requirements: Run-specific requirements or release notes.
+            effective_context: Full context the model generated from.
+
+        Returns:
+            str: ID of the existing or new snapshot.
+        """
+        content, run_requirements, effective_context = (
+            content or "", run_requirements or "", effective_context or "",
+        )
         raw = json.dumps(
             {
-                "content": content or "",
-                "run_requirements": run_requirements or "",
-                "effective_context": effective_context or "",
+                "content": content,
+                "run_requirements": run_requirements,
+                "effective_context": effective_context,
             },
             sort_keys=True,
         )
         content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        with self.session() as connection:
-            existing = _execute(
-                connection,
-                "SELECT id FROM business_requirements WHERE project_id=? AND content_hash=?",
-                (project_id, content_hash),
-            ).fetchone()
-            if existing:
-                return str(existing["id"])
-            req_id = str(uuid.uuid4())
-            _execute(
-                connection,
-                "INSERT INTO business_requirements(id,project_id,content,run_requirements,effective_context,content_hash,created_at) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (req_id, project_id, content or "", run_requirements or "", effective_context or "", content_hash, _now()),
-            )
-            return req_id
+        existing = _execute(
+            connection,
+            "SELECT id FROM business_requirements WHERE project_id=? AND content_hash=?",
+            (project_id, content_hash),
+        ).fetchone()
+        if existing:
+            return str(existing["id"])
+        req_id = str(uuid.uuid4())
+        _execute(
+            connection,
+            "INSERT INTO business_requirements(id,project_id,content,run_requirements,effective_context,content_hash,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (req_id, project_id, content, run_requirements, effective_context, content_hash, _now()),
+        )
+        return req_id
 
     def get_business_requirements_map(self, project_id: str) -> dict[str, dict]:
         """Return all business requirement snapshots for a project keyed by ID."""
@@ -3865,11 +4479,20 @@ class Database:
             return {str(row["id"]): dict(row) for row in rows}
 
     def migrate_inline_business_requirements(self) -> None:
-        """Move inline business_requirements from test_cases.payload_json into business_requirements table."""
+        """Move inline business_requirements from test_cases.payload_json into business_requirements table.
+
+        Runs on every start, so the "needs work" test is done in SQL: a migrated
+        database returns no rows instead of every case's full payload.
+        """
         with self.session() as connection:
             rows = _execute(
                 connection,
-                "SELECT id,project_id,payload_json FROM test_cases",
+                "SELECT id,project_id,payload_json FROM test_cases "
+                "WHERE jsonb_typeof(payload_json::jsonb)='object' "
+                "AND COALESCE(payload_json::jsonb->>'business_requirement_id','')='' "
+                "AND (COALESCE(payload_json::jsonb->>'business_requirements','')<>'' "
+                "OR COALESCE(payload_json::jsonb->>'run_business_requirements','')<>'' "
+                "OR COALESCE(payload_json::jsonb->>'effective_generation_context','')<>'')",
             ).fetchall()
             for row in rows:
                 payload = self._decode(row["payload_json"])
@@ -3882,30 +4505,9 @@ class Database:
                 eff_ctx = str(payload.get("effective_generation_context") or "")
                 if not (content or run_req or eff_ctx):
                     continue
-                raw = json.dumps(
-                    {
-                        "content": content,
-                        "run_requirements": run_req,
-                        "effective_context": eff_ctx,
-                    },
-                    sort_keys=True,
+                req_id = self._upsert_business_requirement(
+                    connection, row["project_id"], content, run_req, eff_ctx,
                 )
-                content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-                existing = _execute(
-                    connection,
-                    "SELECT id FROM business_requirements WHERE project_id=? AND content_hash=?",
-                    (row["project_id"], content_hash),
-                ).fetchone()
-                if existing:
-                    req_id = str(existing["id"])
-                else:
-                    req_id = str(uuid.uuid4())
-                    _execute(
-                        connection,
-                        "INSERT INTO business_requirements(id,project_id,content,run_requirements,effective_context,content_hash,created_at) "
-                        "VALUES(?,?,?,?,?,?,?)",
-                        (req_id, row["project_id"], content, run_req, eff_ctx, content_hash, _now()),
-                    )
                 payload["business_requirement_id"] = req_id
                 payload.pop("business_requirements", None)
                 payload.pop("run_business_requirements", None)
@@ -3915,6 +4517,63 @@ class Database:
                     "UPDATE test_cases SET payload_json=? WHERE id=?",
                     (self._encode(payload), row["id"]),
                 )
+
+    def migrate_inline_generation_requirements(self) -> int:
+        """Replace the per-case copy of the generation context with a stored snapshot.
+
+        Revision and refine runs used to write the full effective generation
+        context into every case they produced. The copy is moved into
+        ``business_requirements`` (deduplicated) and the case keeps only its
+        ``business_requirement_id``. Grouping happens in SQL, so only one copy
+        of each distinct text crosses the network. A database with no inline
+        copies left returns no rows, so this is cheap on every start.
+
+        Returns:
+            int: Number of cases relinked.
+        """
+        moved = 0
+        with self.session() as connection:
+            groups = _execute(
+                connection,
+                "SELECT t.project_id, "
+                "COALESCE(t.payload_json::jsonb->>'business_requirements', br.content, '') AS content, "
+                "COALESCE(t.payload_json::jsonb->>'run_business_requirements', br.run_requirements, '') AS run_requirements, "
+                "COALESCE(t.payload_json::jsonb->>'generation_requirements', '') AS effective_context, "
+                "array_agg(t.id ORDER BY t.id) AS ids "
+                "FROM test_cases t LEFT JOIN business_requirements br "
+                "ON br.project_id=t.project_id AND br.id=t.payload_json::jsonb->>'business_requirement_id' "
+                "WHERE jsonb_typeof(t.payload_json::jsonb)='object' "
+                "AND jsonb_exists(t.payload_json::jsonb,'generation_requirements') "
+                "GROUP BY 1,2,3,4",
+            ).fetchall()
+            for group in groups:
+                req_id = None
+                if group["content"] or group["run_requirements"] or group["effective_context"]:
+                    req_id = self._upsert_business_requirement(
+                        connection, group["project_id"], group["content"],
+                        group["run_requirements"], group["effective_context"],
+                    )
+                if req_id:
+                    _execute(
+                        connection,
+                        "UPDATE test_cases SET payload_json=("
+                        "(payload_json::jsonb - 'generation_requirements' - 'business_requirements' "
+                        "- 'run_business_requirements') || jsonb_build_object('business_requirement_id', ?::text)"
+                        ") WHERE project_id=? AND id=ANY(?)",
+                        (req_id, group["project_id"], list(group["ids"])),
+                    )
+                else:
+                    # Nothing to keep: the inline value is an empty string.
+                    _execute(
+                        connection,
+                        "UPDATE test_cases SET payload_json=(payload_json::jsonb - 'generation_requirements') "
+                        "WHERE project_id=? AND id=ANY(?)",
+                        (group["project_id"], list(group["ids"])),
+                    )
+                moved += len(group["ids"])
+        if moved:
+            logger.info("Moved the inline generation context of %s test cases into stored snapshots.", moved)
+        return moved
 
     # --- DB-Backed Static HTML Sidebar Pages ---
 

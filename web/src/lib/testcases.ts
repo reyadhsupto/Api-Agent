@@ -5,6 +5,38 @@ import type {
   ExecutionResult, GenerationResponse, SavedRequest, TestCase,
 } from '@/types/api';
 
+/** Badge tone names shared by status chips across the workspace. */
+export type OutcomeTone = 'ok' | 'bad' | 'warn' | 'info' | 'neutral';
+
+/**
+ * Map an execution, run, or activity status to one badge tone.
+ *
+ * Passed is green, failed is red, an execution error (the case could not run)
+ * and any state waiting on a person are amber, in-flight work is blue, and
+ * everything else stays neutral. Keep every status chip on this mapping so the
+ * same word never changes colour between pages.
+ *
+ * @param status - Backend status string, in any case; underscores and spaces are accepted.
+ * @returns Badge tone for the status.
+ */
+export function outcomeTone(status: string | null | undefined): OutcomeTone {
+  const value = String(status || '').toLowerCase().replace(/\s+/g, '_');
+  if (['passed', 'pass', 'succeeded', 'success', 'completed', 'ok'].includes(value)) return 'ok';
+  if (['failed', 'fail', 'failure'].includes(value)) return 'bad';
+  if (['error', 'errored', 'waiting_manual', 'superseded', 'flaky', 'blocked'].includes(value)) return 'warn';
+  if (['running', 'queued', 'in_progress', 'processing'].includes(value)) return 'info';
+  return 'neutral';
+}
+
+/** Solid fill classes for status stripes and progress bars, keyed by tone. */
+export const OUTCOME_FILL: Record<OutcomeTone, string> = {
+  ok: 'bg-ok',
+  bad: 'bg-bad',
+  warn: 'bg-warn',
+  info: 'bg-info',
+  neutral: 'bg-transparent',
+};
+
 /** Inputs collected by the generation panel. */
 export interface GenerationInput {
   mode: 'Single' | 'General' | 'Flow';
@@ -38,6 +70,10 @@ export async function submitProjectJob(
       error?: string | null;
     }>(jobRoute);
     if (status.status === 'succeeded' && status.result) return status.result;
+    if (status.status === 'succeeded') {
+      // Results are cleared after the retention period; the saved cases remain.
+      throw new Error('This job finished, but its result is no longer stored. Open Test Cases to see what it saved.');
+    }
     if (status.status === 'failed') {
       throw new Error(status.error || 'Background job failed. See Generation Activity for details.');
     }

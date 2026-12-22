@@ -16,6 +16,7 @@ import io
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 import zipfile
@@ -46,6 +47,11 @@ from app.schemas import (
     TestCaseBulkDeleteRequest,
     GenerationFollowUpRequest,
     ManualTestResultRequest,
+    BugCommentRequest,
+    BugCreateRequest,
+    BugUpdateRequest,
+    RunLifecycleRequest,
+    RunResultRequest,
     ProjectChatThreadRequest,
     ProjectChatMessageRequest,
     ProjectBriefScopeRequest,
@@ -927,6 +933,61 @@ def _resolve_project_variables(project_id: str | None, collection_id: str | None
     return merged
 
 
+def _project_exists(project_id: str) -> bool:
+    """Return whether a project exists without loading its cases and endpoints.
+
+    ``get_project`` reads every endpoint, case and execution, which is far too
+    much for a 404 check. Test doubles without ``project_exists`` fall back to it.
+    """
+    check = getattr(database, "project_exists", None)
+    if callable(check):
+        return bool(check(project_id))
+    return database.get_project(project_id) is not None
+
+
+def _link_case_requirements(
+    test_cases: list[dict], project_id: str | None, *,
+    business_requirements: str, run_requirements: str, effective_context: str,
+) -> None:
+    """Point cases at one stored requirements snapshot instead of copying it into each.
+
+    The effective generation context can be tens of kilobytes, and copying it
+    into every case made each project load move megabytes of duplicate text.
+    The snapshot is stored once (deduplicated by content hash) and each case
+    keeps only its ``business_requirement_id``. When the database has no
+    requirements store, as in some tests, the text stays inline as before.
+
+    Args:
+        test_cases: Cases to link; changed in place.
+        project_id: Owning project, or None to keep the text inline.
+        business_requirements: Requirements the user gave for this run.
+        run_requirements: Run-specific requirements or release notes.
+        effective_context: Full context the model generated from.
+    """
+    requirements = business_requirements or ""
+    run_text = run_requirements or ""
+    effective = effective_context or ""
+    req_id: str | None = None
+    if project_id and (requirements or run_text or effective):
+        upsert = getattr(database, "upsert_business_requirement", None)
+        if callable(upsert):
+            req_id = upsert(
+                project_id,
+                content=requirements,
+                run_requirements=run_text,
+                effective_context=effective,
+            )
+    for test_case in test_cases:
+        if req_id:
+            test_case["business_requirement_id"] = req_id
+            for key in ("business_requirements", "run_business_requirements", "generation_requirements"):
+                test_case.pop(key, None)
+        else:
+            test_case["business_requirements"] = requirements
+            test_case["run_business_requirements"] = run_text
+            test_case["generation_requirements"] = effective
+
+
 def _attach_generation_requirements(
     test_cases: list[dict], business_requirements: str | None,
     project_brief_context: dict | None = None,
@@ -940,26 +1001,13 @@ def _attach_generation_requirements(
     brief_versions = [{key: item.get(key) for key in (
         "scope_id", "scope_type", "scope_name", "version_id", "version_number",
     )} for item in (project_brief_context or {}).get("versions", [])]
-    req_id: str | None = None
-    if project_id and (requirements or effective):
-        upsert = getattr(database, "upsert_business_requirement", None)
-        if callable(upsert):
-            req_id = upsert(
-                project_id,
-                content=requirements,
-                run_requirements=requirements,
-                effective_context=effective,
-            )
+    _link_case_requirements(
+        test_cases, project_id,
+        business_requirements=requirements,
+        run_requirements=requirements,
+        effective_context=effective,
+    )
     for test_case in test_cases:
-        if req_id:
-            test_case["business_requirement_id"] = req_id
-            test_case.pop("business_requirements", None)
-            test_case.pop("run_business_requirements", None)
-            test_case.pop("generation_requirements", None)
-        else:
-            test_case["business_requirements"] = requirements
-            test_case["run_business_requirements"] = requirements
-            test_case["generation_requirements"] = effective
         test_case["project_brief_versions"] = copy.deepcopy(brief_versions)
         test_case["knowledge_hub_versions"] = copy.deepcopy(brief_versions)
         fact_context = knowledge_context or (project_brief_context or {}).get("knowledge_context") or {}
@@ -1614,18 +1662,29 @@ def api_health() -> dict:
 
 
 @app.get("/api/v1/projects/{project_id}/generation-activity")
-def get_generation_activity(project_id: str, limit: int = 100, offset: int = 0) -> dict:
+def get_generation_activity(project_id: str, limit: int = 100, offset: int = 0, view: str = "full") -> dict:
     """List recent generation actions for a project with pagination.
 
     Args:
         project_id (str): The project ID.
         limit (int): Maximum number of records to return (default 100).
         offset (int): Number of records to skip (default 0).
+        view (str): ``full`` (default) returns complete records with prompts,
+            responses, and context snapshots. ``summary`` returns only the
+            fields needed to list and choose actions, which is far smaller.
 
     Returns:
         dict: {"activities": list, "total": int, "limit": int, "offset": int}
+
+    Raises:
+        HTTPException: 404 for an unknown project; 422 for an unknown view.
     """
-    all_records = database.list_generation_activity(project_id, limit, offset)
+    if view not in {"full", "summary"}:
+        raise HTTPException(status_code=422, detail="view must be full or summary")
+    if view == "summary":
+        all_records = database.list_generation_activity_summaries(project_id, limit, offset)
+    else:
+        all_records = database.list_generation_activity(project_id, limit, offset)
     if all_records is None:
         raise HTTPException(status_code=404, detail="Project not found")
     # The list route is paged; its length describes the page, not the history.
@@ -1640,12 +1699,34 @@ def get_generation_activity(project_id: str, limit: int = 100, offset: int = 0) 
     }
 
 
+@app.get("/api/v1/projects/{project_id}/generation-activity/{activity_id}")
+def get_generation_activity_record(project_id: str, activity_id: str) -> dict:
+    """Return one complete generation record, for the detail view of a summary list.
+
+    Args:
+        project_id (str): The project ID.
+        activity_id (str): The generation activity ID.
+
+    Returns:
+        dict: The stored record with prompts, responses and context snapshots.
+
+    Raises:
+        HTTPException: 404 when the project or the record is not found.
+    """
+    activity = database.get_generation_activity(project_id, activity_id)
+    if activity is None:
+        if not _project_exists(project_id):
+            raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail="Generation activity not found in this project")
+    return activity
+
+
 @app.post("/api/v1/projects/{project_id}/generation-activity/{activity_id}/dismiss-clarifications")
 def dismiss_generation_clarifications(project_id: str, activity_id: str) -> dict:
     """Hide pending clarification prompts while retaining the generation activity."""
     activity = database.dismiss_generation_clarifications(project_id, activity_id)
     if activity is None:
-        if database.get_project(project_id) is None:
+        if not _project_exists(project_id):
             raise HTTPException(status_code=404, detail="Project not found")
         raise HTTPException(status_code=404, detail="Generation activity not found in this project")
     return activity
@@ -1694,7 +1775,7 @@ def update_project_chat_thread(project_id: str, thread_id: str, request: Project
 def delete_project_chat_thread(project_id: str, thread_id: str) -> dict:
     """Permanently delete a project-owned chat thread and its transcript."""
     if not database.delete_chat_thread(project_id, thread_id):
-        if database.get_project(project_id) is None:
+        if not _project_exists(project_id):
             raise HTTPException(status_code=404, detail="Project not found")
         raise HTTPException(status_code=404, detail="Chat thread not found in this project")
     return {"deleted": True, "thread_id": thread_id}
@@ -1717,7 +1798,7 @@ def send_project_chat_message(project_id: str, thread_id: str, request: ProjectC
     knowledge, endpoints = _retrieved_project_context(project_id, user_text)
     all_messages = thread.get("messages", [])
     recent_count = max(4, min(int(os.getenv("PROJECT_CHAT_RECENT_MESSAGES", "12")), 40))
-    budget_chars = max(6000, min(int(os.getenv("PROJECT_CHAT_CONTEXT_CHAR_BUDGET", "24000")), 100000))
+    budget_chars = _env_char_budget("PROJECT_CHAT_CONTEXT_CHAR_BUDGET", 24000, 6000, 100000)
     summary = str(thread.get("context_summary") or "")
     recent = all_messages[-recent_count:]
     old_messages = [
@@ -1984,7 +2065,7 @@ def draft_knowledge_hub_update(
         f"{str(item.get('role', 'assistant')).upper()}: {item.get('content', '')}"
         for item in messages
     )
-    budget = max(12000, min(int(os.getenv("PROJECT_BRIEF_DRAFT_CHAR_BUDGET", "48000")), 120000))
+    budget = _env_char_budget("PROJECT_BRIEF_DRAFT_CHAR_BUDGET", 48000, 12000, 120000)
     summary = str(thread.get("context_summary") or "")[-min(10000, budget // 4):]
     transcript = transcript[-max(4000, budget - len(summary) - 24000):]
     drafts, page_runs = [], []
@@ -2096,6 +2177,53 @@ def draft_knowledge_hub_update(
     return {"source_thread_id": thread_id, "draft_event_id": event["id"], "pages": drafts}
 
 
+# Character budgets bound how much text a prompt may carry. Each reads one
+# environment variable and falls back to a default when it is unset, blank, or
+# not a whole number; values outside the allowed range are clamped with a warning.
+PROJECT_ROLLUP_CHAR_BUDGET_DEFAULT = 200_000
+PROJECT_ROLLUP_CHAR_BUDGET_RANGE = (12_000, 4_000_000)
+_WARNED_BUDGETS: set[tuple[str, str]] = set()
+
+
+def _env_char_budget(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Read a character budget from the environment with a default and bounds.
+
+    Args:
+        name (str): Environment variable to read.
+        default (int): Value used when the variable is unset, blank, or invalid.
+        minimum (int): Smallest allowed value.
+        maximum (int): Largest allowed value.
+
+    Returns:
+        int: The configured value clamped to ``[minimum, maximum]``, or the default.
+    """
+    raw = str(os.getenv(name) or "").strip().replace("_", "").replace(",", "")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        if (name, raw) not in _WARNED_BUDGETS:
+            _WARNED_BUDGETS.add((name, raw))
+            logger.warning("%s=%r is not a whole number; using the default %d.", name, raw, default)
+        return default
+    clamped = max(minimum, min(value, maximum))
+    if clamped != value and (name, raw) not in _WARNED_BUDGETS:
+        _WARNED_BUDGETS.add((name, raw))
+        logger.warning("%s=%d is outside %d to %d; using %d.", name, value, minimum, maximum, clamped)
+    return clamped
+
+
+def project_rollup_char_budget() -> int:
+    """Return the prompt size limit for refreshing the project-wide Knowledge Hub page.
+
+    Set ``PROJECT_ROLLUP_CHAR_BUDGET`` (characters); the default is 200,000 and
+    the allowed range is 12,000 to 4,000,000.
+    """
+    low, high = PROJECT_ROLLUP_CHAR_BUDGET_RANGE
+    return _env_char_budget("PROJECT_ROLLUP_CHAR_BUDGET", PROJECT_ROLLUP_CHAR_BUDGET_DEFAULT, low, high)
+
+
 def prepare_project_knowledge_rollup(project_id: str) -> dict:
     """Draft a reviewed project-wide page from current Hub pages and API inventory."""
     sources = database.get_project_knowledge_rollup_sources(project_id)
@@ -2118,7 +2246,7 @@ def prepare_project_knowledge_rollup(project_id: str) -> dict:
         "Feature-to-microservice relationships:\n" + relationships_text,
         "Saved API collection inventory:\n" + inventory_text,
     ) if part)
-    budget = max(12000, min(int(os.getenv("PROJECT_BRIEF_DRAFT_CHAR_BUDGET", "48000")), 120000))
+    budget = project_rollup_char_budget()
     prompt_text = (
         "Prepare a complete, consolidated project-wide Knowledge Hub page in Markdown. Combine the current "
         "project page with all current feature and microservice pages, preserving every confirmed rule, flow, "
@@ -2134,8 +2262,10 @@ def prepare_project_knowledge_rollup(project_id: str) -> dict:
     if len(prompt_text) > budget:
         raise HTTPException(
             status_code=413,
-            detail=("Project knowledge exceeds the current roll-up context limit. Reduce or split source pages, "
-                    "then refresh the project-wide page again."),
+            detail=(f"Project knowledge is {len(prompt_text):,} characters, over the roll-up limit of "
+                    f"{budget:,}. Raise PROJECT_ROLLUP_CHAR_BUDGET (up to "
+                    f"{PROJECT_ROLLUP_CHAR_BUDGET_RANGE[1]:,}) and restart the backend, or reduce or split "
+                    "source pages, then refresh the project-wide page again."),
         )
     messages = [
         {"role": "system", "content": "You maintain complete, user-reviewed project knowledge. Draft only; never save."},
@@ -2398,7 +2528,7 @@ def draft_project_brief(
         f"{item.get('role', 'assistant').upper()}: {item.get('content', '')}"
         for item in messages
     )
-    draft_budget = max(12000, min(int(os.getenv("PROJECT_BRIEF_DRAFT_CHAR_BUDGET", "48000")), 120000))
+    draft_budget = _env_char_budget("PROJECT_BRIEF_DRAFT_CHAR_BUDGET", 48000, 12000, 120000)
     summary = summary[-min(10000, draft_budget // 4):]
     current = str(scope.get("current_content") or "")
     current = current[-min(18000, draft_budget // 3):]
@@ -2499,8 +2629,7 @@ def submit_project_knowledge(project_id: str, request: ProjectKnowledgeSubmissio
         raise HTTPException(status_code=404, detail="Project, scope, or open question not found.")
     reference = ""
     if request.question_id:
-        ledger = database.list_knowledge_ledger(project_id) or {}
-        question = next((item for item in ledger.get("questions", []) if item.get("id") == request.question_id), None)
+        question = database.get_knowledge_question(project_id, request.question_id)
         reference = str((question or {}).get("question") or "")
     try:
         return _extract_knowledge_submission(project_id, submission, reference=reference)
@@ -2517,10 +2646,9 @@ def submit_project_knowledge(project_id: str, request: ProjectKnowledgeSubmissio
 @app.post("/api/v1/projects/{project_id}/knowledge/submissions/{submission_id}/retry")
 def retry_project_knowledge_extraction(project_id: str, submission_id: str) -> dict:
     """Retry extraction from the retained original source text."""
-    ledger = database.list_knowledge_ledger(project_id)
-    if ledger is None:
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
-    submission = next((item for item in ledger["submissions"] if item.get("id") == submission_id), None)
+    submission = database.get_knowledge_submission(project_id, submission_id)
     if not submission:
         raise HTTPException(status_code=404, detail="Knowledge submission not found")
     if submission.get("status") != "failed":
@@ -2573,13 +2701,12 @@ def answer_project_knowledge_question(project_id: str, question_id: str, request
     text = request.answer.strip()
     if not text:
         raise HTTPException(status_code=422, detail="An answer is required.")
-    ledger = database.list_knowledge_ledger(project_id)
-    if ledger is None:
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
-    question = next((item for item in ledger["questions"] if item.get("id") == question_id and item.get("status") == "open"), None)
-    if not question:
+    question = database.get_knowledge_question(project_id, question_id)
+    if not question or question.get("status") != "open":
         raise HTTPException(status_code=404, detail="Open project question not found")
-    overview = next((item for item in ledger["scopes"] if item.get("scope_type") == "project"), None)
+    overview = database.get_project_overview_scope(project_id)
     submission = database.create_knowledge_submission(
         project_id, question.get("scope_id") or overview["id"], "question_answer", "Answer to project knowledge question",
         text, question_id=question_id,
@@ -2792,15 +2919,19 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
             "scope_id", "scope_type", "scope_name", "version_id", "version_number",
         )} for item in brief_context.get("versions", [])]
         for case in generated:
-            case["run_business_requirements"] = request.release_notes
             case["project_brief_versions"] = copy.deepcopy(brief_refs)
             case["knowledge_hub_versions"] = copy.deepcopy(brief_refs)
             if str(case.get("source_case_id") or "") not in keep_unchanged_set:
                 case["knowledge_fact_ids"] = list(brief_context.get("knowledge_context", {}).get("fact_ids") or [])
                 case["knowledge_fact_snapshot"] = copy.deepcopy(brief_context.get("knowledge_context", {}).get("facts") or [])
-            case["generation_requirements"] = "\n\n".join(
+        _link_case_requirements(
+            generated, project_id,
+            business_requirements=cumulative_requirements,
+            run_requirements=request.release_notes,
+            effective_context="\n\n".join(
                 part for part in [cumulative_requirements, project_brief_text] if part
-            )
+            ),
+        )
 
         revision = database.save_test_case_revision(project_id, {
             "id": revision_id, "label": request.release_label.strip() or "Release revision",
@@ -2955,18 +3086,10 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
                 case.setdefault(metadata_field, [])
             case["id"] = str(uuid.uuid4())
             case["follow_up_of"] = request.source_activity_id
-            case["run_business_requirements"] = source.get(
-                "run_business_requirements", source.get("business_requirements", ""),
-            )
-            case["generation_requirements"] = source.get(
-                "effective_generation_context", source.get("business_requirements", ""),
-            )
             case["project_brief_versions"] = copy.deepcopy(source_brief_refs)
             case["knowledge_hub_versions"] = copy.deepcopy(source_brief_refs)
             case["knowledge_fact_ids"] = list(source_knowledge_context.get("fact_ids") or [])
             case["knowledge_fact_snapshot"] = copy.deepcopy(source_knowledge_context.get("facts") or [])
-            if source.get("business_requirements"):
-                case.setdefault("business_requirements", source["business_requirements"])
             if (
                 (original and original.get("case_kind") == "general")
                 or case.get("case_kind") == "general"
@@ -3002,6 +3125,13 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             or set(represented_sources) != set(source_cases_by_id)
         ):
             raise ValueError("The refined output must retain each unlocked source case once and may add new cases.")
+        source_requirements = str(source.get("business_requirements") or "")
+        _link_case_requirements(
+            [*refined_by_source.values(), *new_cases], project_id,
+            business_requirements=source_requirements,
+            run_requirements=str(source.get("run_business_requirements", source_requirements) or ""),
+            effective_context=str(source.get("effective_generation_context", source_requirements) or ""),
+        )
         refined = []
         revision_id = str(uuid.uuid4()) if is_revision_follow_up else None
         for original in source_cases:
@@ -3119,7 +3249,7 @@ def get_test_case_history(project_id: str, test_case_id: str, limit: int = 100) 
     """Return project-scoped execution history for one saved test case."""
     found = database.find_test_case(test_case_id, project_id)
     if not found:
-        if database.get_project(project_id) is None:
+        if not _project_exists(project_id):
             raise HTTPException(status_code=404, detail="Project not found")
         raise HTTPException(status_code=404, detail="Test case not found")
     return {
@@ -3349,16 +3479,41 @@ def delete_project_test_run(project_id: str, run_id: str) -> dict:
     Returns:
         dict: Deletion confirmation.
     """
-    if database.get_project(project_id) is None:
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     if not database.delete_test_run(project_id, run_id):
         raise HTTPException(status_code=404, detail="Test run not found")
     return {"message": "Test run deleted"}
 
 
-# Upload bytes live only in this API process while a run is active, including
-# while a General case waits for a manual decision. They are never persisted.
+# Upload bytes live only in this API process while a run is active. They are
+# never persisted, so a restarted API cannot re-run cases that need them.
 _EXECUTION_RUN_FILES: dict[str, dict] = {}
+
+# Run records are read-modify-write JSON documents. The background automation
+# job and tester verdicts both write them, so each run has an in-process lock
+# and every writer re-reads the latest record inside it.
+_RUN_LOCKS: dict[str, threading.Lock] = {}
+_RUN_LOCKS_GUARD = threading.Lock()
+
+RUN_VERDICTS = ("passed", "failed", "blocked", "skipped")
+_VERDICTS_NEEDING_REASON = {"failed", "blocked", "skipped"}
+_ACTIVE_RUN_STATUSES = {"queued", "running"}
+# A tester-set hold freezes a run: ``paused`` until resumed, ``completed`` until reopened.
+_RUN_HOLD_STATES = {"paused", "completed"}
+
+
+def _run_lock(run_id: str) -> threading.Lock:
+    """Return the lock that serialises writes to one execution run.
+
+    Args:
+        run_id (str): Execution run ID.
+
+    Returns:
+        threading.Lock: The run's lock, created on first use.
+    """
+    with _RUN_LOCKS_GUARD:
+        return _RUN_LOCKS.setdefault(run_id, threading.Lock())
 
 
 def _persist_execution_job(project_id: str, run: dict) -> dict:
@@ -3374,62 +3529,351 @@ def _execution_timestamp() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _continue_execution_job(project_id: str, run_id: str, execution_files: dict | None = None) -> None:
-    """Execute a persisted run until completion or a General-case checkpoint.
+def _load_execution_run(project_id: str, run_id: str) -> dict:
+    """Return the stored run record without derived fields.
 
-    Case membership and case definitions are copied when a run starts. This
-    keeps edits made during a long run from changing what that run executes.
+    Raises:
+        HTTPException: 404 for an unknown project or run.
     """
-    rows = database.list_workspace_records(project_id, "test-execution-runs") or []
+    rows = database.list_workspace_records(project_id, "test-execution-runs")
+    if rows is None:
+        raise HTTPException(status_code=404, detail="Project not found")
     run = next((item for item in rows if item.get("id") == run_id), None)
-    if run is None or run.get("status") not in {"queued", "running"}:
+    if run is None:
+        raise HTTPException(status_code=404, detail="Test run not found")
+    return run
+
+
+def _case_kind(test_case: dict | None, fallback: str | None = None) -> str:
+    """Classify a case as ``manual``, ``flow``, or ``api`` for run views."""
+    if isinstance(test_case, dict):
+        if test_case.get("case_kind") == "general":
+            return "manual"
+        return "flow" if test_case.get("is_flow") else "api"
+    return fallback if fallback in {"manual", "flow", "api"} else "api"
+
+
+def _case_needs_upload(test_case: dict | None) -> bool:
+    """Return whether a case sends a multipart file field that must be chosen per run."""
+    if not isinstance(test_case, dict):
+        return False
+    requests_ = [step.get("endpoint") for step in test_case.get("steps") or [] if isinstance(step, dict)] \
+        if test_case.get("is_flow") else [test_case.get("request")]
+    for request_ in requests_:
+        if not isinstance(request_, dict) or request_.get("body_type") != "multipart":
+            continue
+        for field in request_.get("body_fields") or []:
+            if isinstance(field, dict) and field.get("enabled", True) and field.get("kind") == "file" \
+                    and str(field.get("key") or "").strip():
+                return True
+    return False
+
+
+def _run_case_rows(run: dict, bugs: list[dict] | None = None, lookup=None) -> list[dict]:
+    """Build one row per case in a run from automated outcomes and tester verdicts.
+
+    The final status is the tester verdict when there is one, otherwise the
+    latest automated outcome, otherwise ``not_executed``. Outcomes recorded by
+    the old pausing flow with ``manual_result`` count as tester verdicts.
+
+    Args:
+        run (dict): Stored run record.
+        bugs (list[dict] | None): Bug reports logged against this run.
+        lookup (callable | None): Optional ``case_id -> test case`` lookup for
+            runs saved without case snapshots.
+
+    Returns:
+        list[dict]: Rows in run order with ``case_id``, ``name``,
+        ``case_kind``, ``status``, ``source``, ``automated``, ``verdict``,
+        ``overridden``, ``needs_upload``, and ``bug_ids``.
+    """
+    snapshots = run.get("case_snapshots") if isinstance(run.get("case_snapshots"), dict) else {}
+    kinds = run.get("case_kinds") if isinstance(run.get("case_kinds"), dict) else {}
+    names = run.get("case_names") if isinstance(run.get("case_names"), dict) else {}
+    results = run.get("results") if isinstance(run.get("results"), dict) else {}
+    automated: dict[str, dict] = {}
+    legacy_manual: dict[str, dict] = {}
+    for outcome in run.get("outcomes") or []:
+        if not isinstance(outcome, dict):
+            continue
+        case_id = str(outcome.get("test_case_id") or "")
+        if outcome.get("manual_result"):
+            legacy_manual[case_id] = outcome
+        else:
+            automated[case_id] = outcome
+    bug_index: dict[str, list[str]] = {}
+    for bug in bugs or []:
+        for case_id in bug.get("case_ids") or []:
+            bug_index.setdefault(str(case_id), []).append(str(bug.get("id") or ""))
+    rows = []
+    for index, raw_id in enumerate(run.get("case_ids") or []):
+        case_id = str(raw_id)
+        snapshot = snapshots.get(case_id)
+        if not isinstance(snapshot, dict) and lookup is not None and case_id not in kinds:
+            snapshot = lookup(case_id)
+        verdict = results.get(case_id) if isinstance(results.get(case_id), dict) else None
+        if verdict is not None and verdict.get("status") not in RUN_VERDICTS:
+            verdict = None
+        if verdict is None and case_id in legacy_manual:
+            old = legacy_manual[case_id]
+            verdict = {"status": old.get("status"), "failure_reason": old.get("failure_reason") or "",
+                       "remarks": "", "by": "", "at": "", "history": []}
+        auto = automated.get(case_id)
+        if verdict is not None:
+            status, source = str(verdict.get("status")), "tester"
+        elif auto is not None:
+            status, source = str(auto.get("status") or "error"), "automated"
+            if status not in {"passed", "failed", "error"}:
+                status = "error"
+        else:
+            status, source = "not_executed", None
+        rows.append({
+            "case_id": case_id, "index": index,
+            "name": str((snapshot or {}).get("name") or names.get(case_id) or case_id),
+            "case_kind": _case_kind(snapshot, kinds.get(case_id)),
+            "status": status, "source": source, "automated": auto, "verdict": verdict,
+            "overridden": verdict is not None and auto is not None,
+            "needs_upload": _case_needs_upload(snapshot),
+            "bug_ids": bug_index.get(case_id, []),
+        })
+    return rows
+
+
+def _percent(part: int, whole: int) -> float | None:
+    """Return ``part / whole`` as a percentage rounded to one decimal, or None when whole is 0."""
+    return round(part * 100 / whole, 1) if whole else None
+
+
+def _run_summary(rows: list[dict], bugs: list[dict] | None = None) -> dict:
+    """Compute run metrics from case rows and the bugs logged against the run.
+
+    Executed means passed or failed (an automated ``error`` counts as failed).
+    Not executed means not yet run, blocked, or skipped. Pass and fail rates
+    are shares of executed cases; the execution rate is a share of all cases.
+
+    Args:
+        rows (list[dict]): Output of ``_run_case_rows``.
+        bugs (list[dict] | None): Bug reports whose ``run_id`` is this run.
+
+    Returns:
+        dict: Counts, rates, automation progress, and bug counts.
+    """
+    counts = {key: 0 for key in ("passed", "failed", "error", "blocked", "skipped", "not_executed")}
+    for row in rows:
+        counts[row["status"] if row["status"] in counts else "error"] += 1
+    total = len(rows)
+    failed = counts["failed"] + counts["error"]
+    executed = counts["passed"] + failed
+    bugs = bugs or []
+    automated_rows = [row for row in rows if row["case_kind"] != "manual"]
+    return {
+        "total": total,
+        "executed": executed,
+        "passed": counts["passed"],
+        "failed": failed,
+        "errors": counts["error"],
+        "blocked": counts["blocked"],
+        "skipped": counts["skipped"],
+        "pending": counts["not_executed"],
+        "not_executed": counts["not_executed"] + counts["blocked"] + counts["skipped"],
+        "execution_rate": _percent(executed, total),
+        "pass_rate": _percent(counts["passed"], executed),
+        "fail_rate": _percent(failed, executed),
+        "manual_total": total - len(automated_rows),
+        "automation_total": len(automated_rows),
+        "automation_done": sum(1 for row in automated_rows if row["automated"] is not None),
+        "tester_verdicts": sum(1 for row in rows if row["source"] == "tester"),
+        "overridden": sum(1 for row in rows if row["overridden"]),
+        "bugs_recorded": len(bugs),
+        "open_bugs": sum(1 for bug in bugs if str(bug.get("status") or "Open").lower() not in _CLOSED_BUG_STATUSES),
+    }
+
+
+def _final_run_status(run: dict) -> str:
+    """Return the status a run has once automation is not active.
+
+    ``in_progress`` while any case is still not executed; otherwise
+    ``failed`` when a case failed or errored, else ``passed``. Blocked and
+    skipped cases do not fail a run.
+    """
+    rows = _run_case_rows(run)
+    if any(row["status"] == "not_executed" for row in rows):
+        return "in_progress"
+    return "failed" if any(row["status"] in {"failed", "error"} for row in rows) else "passed"
+
+
+def _run_hold_state(run: dict) -> str | None:
+    """Return ``paused`` or ``completed`` when a tester has put the run on hold, else None."""
+    hold = run.get("hold")
+    state = hold.get("state") if isinstance(hold, dict) else None
+    return state if state in _RUN_HOLD_STATES else None
+
+
+def _ensure_run_editable(run: dict) -> None:
+    """Refuse result changes on a paused or completed run.
+
+    Raises:
+        HTTPException: 409 naming the action that unlocks the run.
+    """
+    state = _run_hold_state(run)
+    if state == "paused":
+        raise HTTPException(status_code=409, detail="This run is paused. Resume it to change results.")
+    if state == "completed":
+        raise HTTPException(status_code=409, detail="This run is completed. Reopen it to change results.")
+
+
+def _automation_unfinished(run: dict) -> bool:
+    """Return whether the run's automation stopped before reaching its last case."""
+    return not run.get("automation_finished_at") and int(run.get("next_index") or 0) < len(run.get("case_ids") or [])
+
+
+def _refresh_run_status(run: dict) -> dict:
+    """Update ``status`` and ``completed`` in place unless automation is active or the run is on hold."""
+    state = _run_hold_state(run)
+    if state:
+        run["status"] = state
+    elif run.get("status") not in _ACTIVE_RUN_STATUSES and run.get("status") != "waiting_manual":
+        run["status"] = _final_run_status(run)
+        if run["status"] in {"passed", "failed"} and not run.get("finished_at"):
+            run["finished_at"] = _execution_timestamp()
+        if run["status"] == "in_progress":
+            run["finished_at"] = None
+    run["completed"] = sum(1 for row in _run_case_rows(run) if row["status"] != "not_executed")
+    return run
+
+
+def _run_bugs(project_id: str, run_id: str) -> list[dict]:
+    """Return bug reports logged against one run, filtered in the database when it can."""
+    matching = getattr(database, "list_workspace_records_matching", None)
+    if callable(matching):
+        return matching(project_id, "bug-reports", "run_id", run_id) or []
+    return [bug for bug in database.list_workspace_records(project_id, "bug-reports") or []
+            if bug.get("run_id") == run_id]
+
+
+def _save_automation_progress(
+    project_id: str, run_id: str, fields: dict, finish: bool = False, token: str | None = None,
+) -> bool:
+    """Merge automation fields into the latest run record under the run lock.
+
+    Tester verdicts saved while automation runs are kept because only the
+    given fields are replaced. A run put on hold keeps its status; the
+    progress is saved and the caller is told to stop. When the run's
+    ``automation_token`` no longer matches ``token``, a newer automation task
+    owns the run (it was resumed), so nothing is saved.
+
+    Returns:
+        bool: True while automation should continue.
+    """
+    with _run_lock(run_id):
+        latest = _load_execution_run(project_id, run_id)
+        if latest.get("automation_token") != token:
+            return False
+        held = _run_hold_state(latest)
+        if held:
+            fields = {key: value for key, value in fields.items() if key != "status"}
+        latest.update(fields)
+        if finish and not held:
+            latest["status"] = "automation_done"
+            _refresh_run_status(latest)
+        else:
+            latest["completed"] = sum(1 for row in _run_case_rows(latest) if row["status"] != "not_executed")
+        _persist_execution_job(project_id, latest)
+        return not held
+
+
+def _continue_execution_job(project_id: str, run_id: str, execution_files: dict | None = None) -> None:
+    """Run every automated case in a persisted run; manual cases wait for testers.
+
+    Case membership and definitions are copied when a run starts, so edits
+    made during a long run do not change what it executes. General (manual)
+    cases are skipped here and stay ``not_executed`` until a tester records a
+    verdict, in any order.
+    """
+    try:
+        run = _load_execution_run(project_id, run_id)
+    except HTTPException:
         return
+    if run.get("status") not in _ACTIVE_RUN_STATUSES:
+        return
+    finished = True
+    try:
+        finished = _run_automation(project_id, run_id, run, execution_files)
+        if not finished:
+            logger.info("Stopped automation for run %s because the run was paused, completed, or resumed.", run_id)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        # The run was deleted while automation was working on it.
+        logger.info("Stopped automation for run %s because the run was deleted.", run_id)
+    finally:
+        # Keep upload files for a paused run so resuming can still send them.
+        if finished:
+            _EXECUTION_RUN_FILES.pop(run_id, None)
+
+
+def _run_automation(project_id: str, run_id: str, run: dict, execution_files: dict | None) -> bool:
+    """Execute the run's automated cases in order, saving progress after each one.
+
+    Stops after the current case when the run is paused or completed, or when
+    a resumed run has handed automation to a newer task.
+
+    Returns:
+        bool: True when every case was reached, False when automation stopped early.
+
+    Raises:
+        HTTPException: 404 from a progress save when the run has been deleted.
+    """
     run_files = execution_files if execution_files is not None else _EXECUTION_RUN_FILES.get(run_id, {})
-    run["status"] = "running"
-    _persist_execution_job(project_id, run)
     snapshots = run.get("case_snapshots") if isinstance(run.get("case_snapshots"), dict) else {}
     outcomes = list(run.get("outcomes") or [])
     case_ids = list(run.get("case_ids") or [])
     index = int(run.get("next_index") or 0)
+    token = run.get("automation_token")
+    if not _save_automation_progress(project_id, run_id, {
+        "status": "running", "waiting_case_id": None,
+        "automation_started_at": run.get("automation_started_at") or _execution_timestamp(),
+    }, token=token):
+        return False
     while index < len(case_ids):
         case_id = str(case_ids[index])
         test_case = snapshots.get(case_id)
+        index += 1
+        if isinstance(test_case, dict) and test_case.get("case_kind") == "general":
+            continue
         if not isinstance(test_case, dict):
-            outcomes.append({"test_case_id": case_id, "status": "error", "error": "Saved case snapshot is missing."})
-            index += 1
-        elif test_case.get("case_kind") == "general":
-            run.update({"status": "waiting_manual", "next_index": index,
-                        "waiting_case_id": case_id, "outcomes": outcomes,
-                        "completed": len(outcomes), "updated_at": _execution_timestamp()})
-            _persist_execution_job(project_id, run)
-            return
+            outcomes.append({"test_case_id": case_id, "status": "error", "error": "Saved case snapshot is missing.",
+                             "at": _execution_timestamp()})
         else:
-            try:
-                result = _execute_test_case_data({
-                    "project_id": project_id, "test_case_id": case_id,
-                    "test_case": test_case,
-                    "allow_superseded_snapshot": True,
-                }, run_files)
-                outcomes.append({
-                    "test_case_id": case_id, "status": result.get("status", "error"),
-                    "http_status": result.get("response_status"),
-                    "elapsed_ms": result.get("latency_ms"),
-                    "assertions_passed": result.get("assertions_passed"),
-                    "steps": result.get("step_results", []),
-                })
-            except Exception as exc:
-                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-                outcomes.append({"test_case_id": case_id, "status": "error", "error": str(detail)})
-            index += 1
-        run.update({"status": "running", "next_index": index, "outcomes": outcomes,
-                    "completed": len(outcomes), "updated_at": _execution_timestamp()})
-        _persist_execution_job(project_id, run)
-    failed = any(item.get("status") in {"failed", "error"} for item in outcomes)
-    run.update({"status": "failed" if failed else "passed", "next_index": index,
-                "outcomes": outcomes, "completed": len(outcomes),
-                "waiting_case_id": None, "finished_at": _execution_timestamp()})
-    _persist_execution_job(project_id, run)
-    _EXECUTION_RUN_FILES.pop(run_id, None)
+            outcomes.append(_execute_run_case(project_id, case_id, test_case, run_files))
+        if not _save_automation_progress(project_id, run_id, {
+            "status": "running", "next_index": index, "outcomes": outcomes, "updated_at": _execution_timestamp(),
+        }, token=token):
+            return False
+    return _save_automation_progress(project_id, run_id, {
+        "next_index": index, "outcomes": outcomes, "waiting_case_id": None,
+        "automation_finished_at": _execution_timestamp(),
+    }, finish=True, token=token)
+
+
+def _execute_run_case(project_id: str, case_id: str, test_case: dict, run_files: dict) -> dict:
+    """Execute one automated case snapshot and return its run outcome."""
+    try:
+        result = _execute_test_case_data({
+            "project_id": project_id, "test_case_id": case_id,
+            "test_case": test_case, "allow_superseded_snapshot": True,
+        }, run_files)
+        return {
+            "test_case_id": case_id, "status": result.get("status", "error"),
+            "http_status": result.get("response_status"),
+            "elapsed_ms": result.get("latency_ms"),
+            "assertions_passed": result.get("assertions_passed"),
+            "steps": result.get("step_results", []),
+            "at": _execution_timestamp(),
+        }
+    except Exception as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        return {"test_case_id": case_id, "status": "error", "error": str(detail), "at": _execution_timestamp()}
 
 
 @app.post("/api/v1/projects/{project_id}/test-execution-runs")
@@ -3438,7 +3882,7 @@ async def start_project_execution_run(
 ) -> dict:
     """Start a backend-owned run from one or more suites and an optional plan."""
     request, execution_files = await _read_http_payload(http_request)
-    if database.get_project(project_id) is None:
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     suite_ids = request.get("suite_ids", [])
     plan_id = request.get("plan_id")
@@ -3468,12 +3912,16 @@ async def start_project_execution_run(
         _, test_case = found
         snapshots[case_id] = copy.deepcopy(test_case)
     run_id = str(uuid.uuid4())
+    user = getattr(http_request.state, "auth_user", None) or {}
     run = {
         "id": run_id, "name": str(request.get("name") or "Test run").strip() or "Test run",
         "status": "queued", "total": len(ordered_ids), "completed": 0,
         "case_ids": ordered_ids, "case_snapshots": snapshots, "next_index": 0,
-        "outcomes": [], "suite_ids": suite_ids, "suite_names": [suites[item]["name"] for item in suite_ids],
+        "outcomes": [], "results": {}, "suite_ids": suite_ids,
+        "suite_names": [suites[item]["name"] for item in suite_ids],
         "plan_id": plan_id, "plan_name": plan.get("name") if plan else None,
+        "started_by": user.get("username") or getattr(http_request.state, "auth_username", None) or "",
+        "automation_token": str(uuid.uuid4()), "hold": None, "lifecycle": [],
     }
     saved = _persist_execution_job(project_id, run)
     if execution_files:
@@ -3482,36 +3930,327 @@ async def start_project_execution_run(
     return saved
 
 
+def _run_view(project_id: str, run: dict, detailed: bool) -> dict:
+    """Return a run with derived ``summary`` (and ``rows`` and ``bugs`` when detailed)."""
+    bugs = [_normalize_bug(item) for item in _run_bugs(project_id, str(run.get("id")))]
+    lookup = None
+    if detailed:
+        def lookup(case_id: str) -> dict | None:
+            """Find a live case for runs saved without snapshots."""
+            found = database.find_test_case(case_id, project_id)
+            return found[1] if found else None
+    rows = _run_case_rows(run, bugs, lookup)
+    view = {**run, "summary": _run_summary(rows, bugs)}
+    if run.get("status") == "waiting_manual":
+        view["legacy_paused"] = True
+    if detailed:
+        view.update({"rows": rows, "bugs": bugs})
+    else:
+        view.pop("case_snapshots", None)
+    return view
+
+
+@app.get("/api/v1/projects/{project_id}/test-execution-runs")
+def list_project_execution_runs(project_id: str) -> list[dict]:
+    """List execution runs with summary metrics, without case snapshots."""
+    rows = database.list_workspace_records(project_id, "test-execution-runs")
+    if rows is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return [_run_view(project_id, run, detailed=False) for run in rows]
+
+
 @app.get("/api/v1/projects/{project_id}/test-execution-runs/{run_id}")
 def get_project_execution_run(project_id: str, run_id: str) -> dict:
-    """Return the latest durable state of one project execution run."""
-    if database.get_project(project_id) is None:
+    """Return one run with case rows, summary metrics, and the bugs logged against it."""
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
-    rows = database.list_workspace_records(project_id, "test-execution-runs") or []
-    run = next((item for item in rows if item.get("id") == run_id), None)
-    if run is None:
-        raise HTTPException(status_code=404, detail="Test run not found")
-    return run
+    return _run_view(project_id, _load_execution_run(project_id, run_id), detailed=True)
+
+
+def _delete_execution_run(project_id: str, run_id: str) -> dict:
+    """Delete one execution run and everything held for it in this process.
+
+    Runs under the run's lock, so it never interleaves with an automation or
+    tester write. Bugs logged from the run are kept and marked with
+    ``run_deleted_at``; their ``run_id`` and ``run_name`` stay for traceability.
+    A running automation task stops at its next progress save.
+
+    Raises:
+        HTTPException: 404 for an unknown project or run.
+    """
+    if not _project_exists(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    with _run_lock(run_id):
+        if not database.delete_workspace_record(project_id, "test-execution-runs", run_id):
+            raise HTTPException(status_code=404, detail="Test run not found")
+        _EXECUTION_RUN_FILES.pop(run_id, None)
+        deleted_at = _execution_timestamp()
+        bugs_updated = 0
+        for bug in _run_bugs(project_id, run_id):
+            if bug.get("run_deleted_at"):
+                continue
+            database.save_workspace_record(project_id, "bug-reports", {**bug, "run_deleted_at": deleted_at})
+            bugs_updated += 1
+    with _RUN_LOCKS_GUARD:
+        _RUN_LOCKS.pop(run_id, None)
+    return {"deleted": True, "id": run_id, "bugs_updated": bugs_updated}
+
+
+@app.delete("/api/v1/projects/{project_id}/test-execution-runs/{run_id}")
+def delete_project_execution_run(project_id: str, run_id: str) -> dict:
+    """Delete a test run; its bugs stay in Bug Reports, marked as from a deleted run."""
+    return _delete_execution_run(project_id, run_id)
+
+
+def _request_username(http_request: Request | None) -> str:
+    """Return the signed-in username for audit fields, or an empty string."""
+    if http_request is None:
+        return ""
+    user = getattr(http_request.state, "auth_user", None) or {}
+    return str(user.get("username") or getattr(http_request.state, "auth_username", None) or "")
+
+
+def _resume_if_legacy_paused(project_id: str, run: dict, background_tasks: BackgroundTasks | None) -> None:
+    """Restart automation for a run paused by the old manual-checkpoint flow."""
+    if run.get("status") != "waiting_manual":
+        return
+    run.update({"status": "queued", "waiting_case_id": None})
+    if background_tasks is not None:
+        background_tasks.add_task(_continue_execution_job, project_id, str(run["id"]))
+
+
+@app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/results")
+def record_run_results(
+    project_id: str, run_id: str, request: RunResultRequest,
+    http_request: Request = None, background_tasks: BackgroundTasks = None,
+) -> dict:
+    """Record a tester verdict for one or more cases in a run.
+
+    Failed, blocked, and skipped need a reason. Earlier verdicts stay in the
+    case's history, and an automated result stays beside the tester verdict.
+    General cases marked passed or failed also update the case's own manual
+    status and execution history.
+
+    Raises:
+        HTTPException: 404 for an unknown run; 422 for a missing reason or a
+        case that is not in the run.
+    """
+    reason = request.failure_reason.strip()
+    if request.status in _VERDICTS_NEEDING_REASON and not reason:
+        raise HTTPException(status_code=422, detail=f"Give a reason for marking cases {request.status}.")
+    case_ids = list(dict.fromkeys(str(item) for item in request.case_ids))
+    actor = _request_username(http_request)
+    now = _execution_timestamp()
+    with _run_lock(run_id):
+        run = _load_execution_run(project_id, run_id)
+        _ensure_run_editable(run)
+        members = {str(item) for item in run.get("case_ids") or []}
+        unknown = [item for item in case_ids if item not in members]
+        if unknown:
+            raise HTTPException(status_code=422, detail="One or more cases are not part of this run.")
+        snapshots = run.get("case_snapshots") if isinstance(run.get("case_snapshots"), dict) else {}
+        results = dict(run.get("results") or {})
+        for case_id in case_ids:
+            previous = results.get(case_id) if isinstance(results.get(case_id), dict) else {}
+            entry = {"status": request.status, "failure_reason": reason if request.status != "passed" else "",
+                     "remarks": request.remarks.strip(), "by": actor, "at": now}
+            results[case_id] = {**entry, "history": [*(previous.get("history") or []), entry]}
+            snapshot = snapshots.get(case_id)
+            if snapshot is None:
+                found = database.find_test_case(case_id, project_id)
+                snapshot = found[1] if found else None
+            if request.status in {"passed", "failed"} and _case_kind(snapshot, (run.get("case_kinds") or {}).get(case_id)) == "manual":
+                try:
+                    mark_manual_test_result(project_id, case_id, ManualTestResultRequest(
+                        status=request.status, failure_reason=reason[:2000]), allow_superseded_snapshot=True)
+                except HTTPException:
+                    pass  # The case may have been deleted since the run started.
+        run["results"] = results
+        _resume_if_legacy_paused(project_id, run, background_tasks)
+        _refresh_run_status(run)
+        _persist_execution_job(project_id, run)
+    return get_project_execution_run(project_id, run_id)
+
+
+@app.delete("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/results/{case_id}")
+def clear_run_result(project_id: str, run_id: str, case_id: str, http_request: Request = None) -> dict:
+    """Remove a tester verdict so the case shows its automated result or not executed again."""
+    with _run_lock(run_id):
+        run = _load_execution_run(project_id, run_id)
+        _ensure_run_editable(run)
+        results = dict(run.get("results") or {})
+        current = results.get(case_id)
+        if not isinstance(current, dict) or current.get("status") not in RUN_VERDICTS:
+            raise HTTPException(status_code=404, detail="This case has no verdict to clear.")
+        cleared = {"status": "cleared", "failure_reason": "", "remarks": "",
+                   "by": _request_username(http_request), "at": _execution_timestamp()}
+        results[case_id] = {"status": None, "history": [*(current.get("history") or []), cleared]}
+        run["results"] = results
+        # Legacy pausing-flow verdicts live in outcomes; drop them so clearing works there too.
+        run["outcomes"] = [item for item in run.get("outcomes") or []
+                           if not (isinstance(item, dict) and item.get("manual_result")
+                                   and str(item.get("test_case_id")) == case_id)]
+        _refresh_run_status(run)
+        _persist_execution_job(project_id, run)
+    return get_project_execution_run(project_id, run_id)
+
+
+@app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/cases/{case_id}/rerun")
+def rerun_run_case(project_id: str, run_id: str, case_id: str) -> dict:
+    """Execute one automated case of a run again and record the new automated outcome.
+
+    Raises:
+        HTTPException: 404 for an unknown run; 422 for a case outside the run
+        or a manual case; 409 while automation is active or when the case
+        needs upload files the API no longer holds.
+    """
+    run = _load_execution_run(project_id, run_id)
+    _ensure_run_editable(run)
+    if run.get("status") in _ACTIVE_RUN_STATUSES:
+        raise HTTPException(status_code=409, detail="Wait for automation to finish before running a case again.")
+    if case_id not in {str(item) for item in run.get("case_ids") or []}:
+        raise HTTPException(status_code=422, detail="This case is not part of the run.")
+    snapshots = run.get("case_snapshots") if isinstance(run.get("case_snapshots"), dict) else {}
+    test_case = snapshots.get(case_id)
+    if test_case is None:
+        found = database.find_test_case(case_id, project_id)
+        test_case = found[1] if found else None
+    if not isinstance(test_case, dict):
+        raise HTTPException(status_code=404, detail="The case snapshot for this run is missing.")
+    if test_case.get("case_kind") == "general":
+        raise HTTPException(status_code=422, detail="Manual cases are marked by a tester, not run again.")
+    run_files = _EXECUTION_RUN_FILES.get(run_id, {})
+    if _case_needs_upload(test_case) and not run_files:
+        raise HTTPException(status_code=409, detail="This case uploads files. Start a new run to choose them again.")
+    outcome = {**_execute_run_case(project_id, case_id, test_case, run_files), "rerun": True}
+    with _run_lock(run_id):
+        latest = _load_execution_run(project_id, run_id)
+        _ensure_run_editable(latest)
+        latest["outcomes"] = [*(latest.get("outcomes") or []), outcome]
+        _refresh_run_status(latest)
+        _persist_execution_job(project_id, latest)
+    return get_project_execution_run(project_id, run_id)
+
+
+@app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/resume")
+def resume_execution_run(project_id: str, run_id: str, background_tasks: BackgroundTasks) -> dict:
+    """Resume automation for a run paused by the old manual-checkpoint flow."""
+    with _run_lock(run_id):
+        run = _load_execution_run(project_id, run_id)
+        if run.get("status") != "waiting_manual":
+            raise HTTPException(status_code=409, detail="This run is not paused.")
+        _resume_if_legacy_paused(project_id, run, background_tasks)
+        _persist_execution_job(project_id, run)
+    return get_project_execution_run(project_id, run_id)
+
+
+def _change_run_lifecycle(
+    project_id: str, run_id: str, request: RunLifecycleRequest, actor: str,
+    background_tasks: BackgroundTasks | None,
+) -> None:
+    """Apply one pause, resume, complete, or reopen action to a run under its lock.
+
+    Pausing or completing stops automation after the current case. Resuming
+    or reopening restarts automation from the next case when it had not
+    finished, under a new ``automation_token`` so an older task still
+    finishing its case cannot write over the new one.
+
+    Raises:
+        HTTPException: 404 for an unknown run; 409 when the action does not
+        fit the run's state; 422 for a missing reason.
+    """
+    reason = request.reason.strip()
+    category = request.category.strip()
+    with _run_lock(run_id):
+        run = _load_execution_run(project_id, run_id)
+        state = _run_hold_state(run)
+        pending = sum(1 for row in _run_case_rows(run) if row["status"] == "not_executed")
+        if request.action == "pause":
+            if state == "paused":
+                raise HTTPException(status_code=409, detail="This run is already paused.")
+            if state == "completed":
+                raise HTTPException(status_code=409, detail="This run is completed. Reopen it before pausing.")
+            if not reason:
+                raise HTTPException(status_code=422, detail="Give a reason for pausing the run.")
+        elif request.action == "complete":
+            if state == "completed":
+                raise HTTPException(status_code=409, detail="This run is already completed.")
+            if pending and not reason:
+                raise HTTPException(status_code=422, detail=(
+                    f"{pending} {'case has' if pending == 1 else 'cases have'} no result yet. "
+                    "Give a reason for completing the run now."))
+        elif request.action == "resume" and state != "paused":
+            raise HTTPException(status_code=409, detail="This run is not paused.")
+        elif request.action == "reopen" and state != "completed":
+            raise HTTPException(status_code=409, detail="This run is not completed.")
+
+        now = _execution_timestamp()
+        event = {"action": request.action, "category": category, "reason": reason, "by": actor, "at": now,
+                 "not_executed": pending}
+        previous_hold = run.get("hold") if isinstance(run.get("hold"), dict) else {}
+        # Remembered across pause then complete, so reopening restarts automation that a pause stopped.
+        automation_was_active = run.get("status") in _ACTIVE_RUN_STATUSES or bool(previous_hold.get("automation_was_active"))
+        if request.action in {"pause", "complete"}:
+            hold_state = "paused" if request.action == "pause" else "completed"
+            hold = {"state": hold_state, "category": category, "reason": reason, "by": actor, "at": now,
+                    "automation_was_active": automation_was_active}
+            if hold_state == "completed":
+                outcome = _final_run_status({**run, "hold": None})
+                hold["result"] = "incomplete" if outcome == "in_progress" else outcome
+                run["finished_at"] = now
+                _EXECUTION_RUN_FILES.pop(run_id, None)
+            run["hold"] = hold
+            run["status"] = hold_state
+        else:
+            run["hold"] = None
+            if automation_was_active and _automation_unfinished(run):
+                run["status"] = "queued"
+                run["automation_token"] = str(uuid.uuid4())
+                if background_tasks is not None:
+                    background_tasks.add_task(_continue_execution_job, project_id, run_id)
+            else:
+                run["status"] = "automation_done"
+                run["finished_at"] = None
+                _refresh_run_status(run)
+        run["lifecycle"] = [*(run.get("lifecycle") or []), event]
+        run["updated_at"] = now
+        run["completed"] = sum(1 for row in _run_case_rows(run) if row["status"] != "not_executed")
+        _persist_execution_job(project_id, run)
+
+
+@app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/lifecycle")
+def change_run_lifecycle(
+    project_id: str, run_id: str, request: RunLifecycleRequest,
+    background_tasks: BackgroundTasks, http_request: Request = None,
+) -> dict:
+    """Pause, resume, complete, or reopen a test run, with the reason kept in its activity.
+
+    A paused or completed run keeps its results but refuses new verdicts and
+    re-runs until it is resumed or reopened. Completing a run early leaves its
+    remaining cases not executed.
+    """
+    if not _project_exists(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    _change_run_lifecycle(project_id, run_id, request, _request_username(http_request), background_tasks)
+    return get_project_execution_run(project_id, run_id)
 
 
 @app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/manual-result")
 def record_run_manual_checkpoint(
     project_id: str, run_id: str, request: ManualTestResultRequest, background_tasks: BackgroundTasks,
+    http_request: Request = None,
 ) -> dict:
-    """Record a General-case checkpoint and resume its remaining run cases."""
-    run = get_project_execution_run(project_id, run_id)
+    """Older clients: record a verdict for the case a legacy paused run waits on."""
+    run = _load_execution_run(project_id, run_id)
     case_id = str(run.get("waiting_case_id") or "")
     if run.get("status") != "waiting_manual" or not case_id:
         raise HTTPException(status_code=409, detail="This run is not waiting for that General case.")
-    result = mark_manual_test_result(project_id, case_id, request, allow_superseded_snapshot=True)
-    outcomes = list(run.get("outcomes") or [])
-    outcomes.append({"test_case_id": case_id, "status": result["status"],
-                     "failure_reason": result.get("failure_reason"), "manual_result": True})
-    run.update({"status": "queued", "next_index": int(run.get("next_index") or 0) + 1,
-                "outcomes": outcomes, "completed": len(outcomes), "waiting_case_id": None})
-    _persist_execution_job(project_id, run)
-    background_tasks.add_task(_continue_execution_job, project_id, run_id)
-    return run
+    reason = (request.failure_reason or request.note).strip()
+    if request.status == "failed" and not reason:
+        reason = "Marked failed without a reason."
+    return record_run_results(project_id, run_id, RunResultRequest(
+        case_ids=[case_id], status=request.status, failure_reason=reason,
+    ), http_request, background_tasks)
 
 
 # Project QA records use a shared JSON-backed repository table. Keep the record
@@ -3530,11 +4269,14 @@ def list_workspace_records(project_id: str, record_type: str) -> list[dict]:
     rows = database.list_workspace_records(project_id, record_type)
     if rows is None:
         raise HTTPException(status_code=404, detail="Project not found")
+    if record_type == "qa-release-mails":
+        # Drafts saved before Release Sign-off had no kind; they are release mails.
+        rows = [row if row.get("kind") else {**row, "kind": "release_mail"} for row in rows]
     return rows
 
 
 @app.post("/api/v1/projects/{project_id}/workspace-records/{record_type}")
-def save_workspace_record(project_id: str, record_type: str, request: dict) -> dict:
+def save_workspace_record(project_id: str, record_type: str, request: dict, http_request: Request = None) -> dict:
     """Create or update a project-scoped QA record after basic shape validation."""
     if record_type not in _WORKSPACE_RECORD_TYPES:
         raise HTTPException(status_code=404, detail="Workspace record type not found")
@@ -3550,16 +4292,40 @@ def save_workspace_record(project_id: str, record_type: str, request: dict) -> d
     if record_type == "requirements":
         request = {**request, "status": request.get("status") or "active"}
     elif record_type == "bug-reports":
-        request = {
-            **request,
-            "status": request.get("status") or "Open",
-            "priority": request.get("priority") or "Medium",
-            "severity": request.get("severity") or "Major",
-        }
+        # Whole-record saves from older clients keep the bug's number and history.
+        existing = next((item for item in database.list_workspace_records(project_id, record_type) or []
+                         if request.get("id") and item.get("id") == request.get("id")), None)
+        if existing:
+            request = {**{key: existing[key] for key in _BUG_KEPT_FIELDS if key in existing}, **request}
+            for key in ("number", "history", "reporter"):
+                if key in existing:
+                    request[key] = existing[key]
+            request = _normalize_bug(request)
+            request.pop("key", None)
+        else:
+            with _BUGS_LOCK:
+                return _create_bug_record(project_id, request, _request_username(http_request))
+    elif record_type == "qa-release-mails":
+        kind = request.get("kind") or "release_mail"
+        if kind not in RELEASE_DOC_KINDS:
+            raise HTTPException(status_code=422, detail="kind must be uat_report, signoff_mail, or release_mail")
+        request = {**request, "kind": kind, "approvers": _clean_approvers(request.get("approvers"))}
     elif record_type == "test-execution-runs":
-        allowed = {"queued", "running", "waiting_manual", "passed", "failed", "error", "cancelled"}
+        allowed = {"queued", "running", "waiting_manual", "in_progress", "passed", "failed", "error", "cancelled",
+                   "paused", "completed"}
         if request.get("status") not in allowed:
             raise HTTPException(status_code=422, detail="Invalid execution run status")
+        # Clients that save whole run records (Test Cases "Run selected") do not
+        # send tester verdicts or snapshots; keep the stored ones.
+        existing = next((item for item in database.list_workspace_records(project_id, record_type) or []
+                         if request.get("id") and item.get("id") == request.get("id")), None)
+        if existing:
+            for key in ("results", "case_snapshots", "started_by", "automation_started_at", "hold", "lifecycle",
+                        "automation_token"):
+                if key not in request and key in existing:
+                    request = {**request, key: existing[key]}
+        if request.get("status") in {"passed", "failed", "in_progress"}:
+            request = _refresh_run_status({**request, "status": "automation_done"})
     saved = database.save_workspace_record(project_id, record_type, request)
     if saved is None:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -3571,7 +4337,13 @@ def delete_workspace_record(project_id: str, record_type: str, record_id: str) -
     """Delete one project-owned draft or record without touching related cases."""
     if record_type not in _WORKSPACE_RECORD_TYPES:
         raise HTTPException(status_code=404, detail="Workspace record type not found")
-    if database.get_project(project_id) is None:
+    if record_type == "test-execution-runs":
+        # Same path as the run route, so automation and linked bugs are handled.
+        return _delete_execution_run(project_id, record_id)
+    if record_type == "test-case-collections":
+        # A collection goes with its cases, as on the collection route.
+        return _cascade_delete(project_id, "test", record_id)
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     if not database.delete_workspace_record(project_id, record_type, record_id):
         raise HTTPException(status_code=404, detail="Workspace record not found")
@@ -3621,57 +4393,530 @@ def append_manual_case_to_revision(project_id: str, revision_id: str, request: d
     return {"revision": saved, "test_cases": copied}
 
 
-@app.post("/api/v1/projects/{project_id}/qa-release-mails/generate")
-def generate_qa_release_mail(project_id: str, request: dict) -> dict:
-    """Draft release QA communication from the user's structured release inputs."""
+# --- Bug tracking ---
+# Bugs are ``bug-reports`` workspace records. Each gets a project-wide number
+# (BUG-12) when created, and every change of status, assignee, severity,
+# priority, or linked cases is appended to its ``history`` together with
+# comments. Closing, Won't fix, Duplicate, and Reopened need a note.
+
+BUG_STATUSES = ("Open", "In Progress", "Fixed", "Ready for retest", "Closed", "Reopened", "Won't fix", "Duplicate")
+_BUG_STATUS_BY_KEY = {**{item.lower(): item for item in BUG_STATUSES}, "resolved": "Fixed"}
+_BUG_STATUSES_NEEDING_NOTE = {"Closed", "Won't fix", "Duplicate", "Reopened"}
+_BUG_TEXT_FIELDS = ("title", "description", "steps_to_reproduce", "expected_result", "actual_result", "environment")
+_BUG_KEPT_FIELDS = ("number", "history", "reporter", "resolution", "closed_at", "closed_by", "fixed_at",
+                    "duplicate_of", "reopen_count", "deleted_cases", "run_id", "run_name", "run_deleted_at")
+_BUGS_LOCK = threading.Lock()
+
+
+def _bug_status(value: object) -> str:
+    """Return a known bug status; older ``Resolved`` becomes ``Fixed`` and anything unknown is ``Open``."""
+    return _BUG_STATUS_BY_KEY.get(str(value or "").strip().lower(), "Open")
+
+
+def _normalize_bug(bug: dict) -> dict:
+    """Fill the fields every bug view relies on, without changing what is stored elsewhere."""
+    item = dict(bug)
+    item["status"] = _bug_status(item.get("status"))
+    item["severity"] = item.get("severity") if item.get("severity") in _SEVERITY_ORDER else "Major"
+    item["priority"] = item.get("priority") if item.get("priority") in {"Critical", "High", "Medium", "Low"} else "Medium"
+    item["assignee"] = str(item.get("assignee") or "")
+    item["case_ids"] = list(dict.fromkeys(str(value) for value in item.get("case_ids") or []))
+    item["history"] = [entry for entry in item.get("history") or [] if isinstance(entry, dict)]
+    number = item.get("number")
+    item["number"] = int(number) if isinstance(number, int) or str(number or "").isdigit() else None
+    item["key"] = f"BUG-{item['number']}" if item["number"] else ""
+    return item
+
+
+def _next_bug_number(bugs: list[dict]) -> int:
+    """Return one more than the highest bug number in the project."""
+    numbers = [int(item["number"]) for item in bugs if str(item.get("number") or "").isdigit()]
+    return max(numbers, default=0) + 1
+
+
+def _history_entry(kind: str, actor: str, **fields) -> dict:
+    """Return one history entry stamped with who and when."""
+    return {"id": str(uuid.uuid4()), "type": kind, "by": actor, "at": _execution_timestamp(), **fields}
+
+
+def _save_bug(project_id: str, bug: dict) -> dict:
+    """Persist a bug and return it normalized.
+
+    Raises:
+        HTTPException: 404 for an unknown project.
+    """
+    stored = {key: value for key, value in bug.items() if key != "key"}
+    saved = database.save_workspace_record(project_id, "bug-reports", stored)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return _normalize_bug(saved)
+
+
+def _create_bug_record(project_id: str, payload: dict, actor: str) -> dict:
+    """Number, stamp, and save a new bug. Call with ``_BUGS_LOCK`` held so numbers stay unique."""
+    bugs = database.list_workspace_records(project_id, "bug-reports")
+    if bugs is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    bug = _normalize_bug({**payload, "number": _next_bug_number(bugs)})
+    bug.update({"status": "Open", "reporter": actor or str(payload.get("reporter") or "")})
+    bug["history"] = [_history_entry("created", actor, to="Open",
+                                     note=f"Found in run \"{payload.get('run_name')}\"" if payload.get("run_id") else "")]
+    return _save_bug(project_id, bug)
+
+
+def _list_bugs(project_id: str) -> list[dict]:
+    """Return the project's bugs newest first, numbering any saved before numbers existed.
+
+    Older bugs get numbers once, in the order they were created, and keep them.
+
+    Raises:
+        HTTPException: 404 for an unknown project.
+    """
+    with _BUGS_LOCK:
+        bugs = database.list_workspace_records(project_id, "bug-reports")
+        if bugs is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        unnumbered = sorted((item for item in bugs if not str(item.get("number") or "").isdigit()),
+                            key=lambda item: (str(item.get("created_at") or ""), str(item.get("id"))))
+        if unnumbered:
+            next_number = _next_bug_number(bugs)
+            numbered = {}
+            for offset, bug in enumerate(unnumbered):
+                saved = database.save_workspace_record(project_id, "bug-reports", {**bug, "number": next_number + offset})
+                numbered[str(bug.get("id"))] = saved or bug
+            bugs = [numbered.get(str(item.get("id")), item) for item in bugs]
+    return sorted((_normalize_bug(item) for item in bugs), key=lambda item: item["number"] or 0, reverse=True)
+
+
+def _load_bug(project_id: str, bug_id: str) -> dict:
+    """Return one stored bug.
+
+    Raises:
+        HTTPException: 404 for an unknown project or bug.
+    """
+    bugs = database.list_workspace_records(project_id, "bug-reports")
+    if bugs is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    bug = next((item for item in bugs if str(item.get("id")) == bug_id), None)
+    if bug is None:
+        raise HTTPException(status_code=404, detail="Bug not found")
+    return bug
+
+
+@app.get("/api/v1/projects/{project_id}/members")
+def list_project_members_for_assignment(project_id: str) -> list[dict]:
+    """List the project's members by username and role, for assigning bugs."""
+    members = database.list_project_members(project_id)
+    if members is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return [{"username": str(item.get("username") or ""), "role": str(item.get("role") or "")}
+            for item in members if item.get("username")]
+
+
+@app.get("/api/v1/projects/{project_id}/bugs")
+def list_project_bugs(project_id: str) -> list[dict]:
+    """List bugs newest first, with number, status, assignee, linked cases, and history."""
+    return _list_bugs(project_id)
+
+
+@app.post("/api/v1/projects/{project_id}/bugs")
+def create_project_bug(project_id: str, request: BugCreateRequest, http_request: Request = None) -> dict:
+    """Report a bug. It starts Open with the next project-wide number."""
+    payload = request.model_dump()
+    payload.update({key: payload[key].strip() for key in _BUG_TEXT_FIELDS})
+    payload["case_ids"] = list(dict.fromkeys(str(item) for item in request.case_ids))
+    if not request.run_id:
+        payload.pop("run_id", None)
+        payload.pop("run_name", None)
+    with _BUGS_LOCK:
+        return _create_bug_record(project_id, payload, _request_username(http_request))
+
+
+@app.patch("/api/v1/projects/{project_id}/bugs/{bug_id}")
+def update_project_bug(project_id: str, bug_id: str, request: BugUpdateRequest, http_request: Request = None) -> dict:
+    """Change a bug's details, links, assignee, severity, priority, or status, keeping each change in its history.
+
+    Raises:
+        HTTPException: 404 for an unknown project or bug; 422 when a status
+        that needs a note has none, or ``duplicate_of`` is not another bug.
+    """
+    actor = _request_username(http_request)
+    note = request.note.strip()
+    with _BUGS_LOCK:
+        bug = _normalize_bug(_load_bug(project_id, bug_id))
+        entries: list[dict] = []
+        edited = [field for field in _BUG_TEXT_FIELDS
+                  if getattr(request, field) is not None and getattr(request, field).strip() != str(bug.get(field) or "")]
+        for field in edited:
+            bug[field] = getattr(request, field).strip()
+        if edited:
+            entries.append(_history_entry("edit", actor, fields=edited))
+        for field in ("severity", "priority", "assignee"):
+            value = getattr(request, field)
+            if value is not None and value.strip() != bug[field]:
+                entries.append(_history_entry("change", actor, field=field, **{"from": bug[field], "to": value.strip()}))
+                bug[field] = value.strip()
+        if request.case_ids is not None:
+            wanted = list(dict.fromkeys(str(item) for item in request.case_ids))
+            added = [item for item in wanted if item not in bug["case_ids"]]
+            removed = [item for item in bug["case_ids"] if item not in wanted]
+            if added or removed:
+                entries.append(_history_entry("links", actor, added=len(added), removed=len(removed)))
+                bug["case_ids"] = wanted
+        if request.status is not None and request.status != bug["status"]:
+            target = request.status
+            if target in _BUG_STATUSES_NEEDING_NOTE and not note:
+                raise HTTPException(status_code=422, detail=(
+                    "Say why the bug is reopened." if target == "Reopened" else f"Add a resolution note for {target}."))
+            if target == "Duplicate":
+                if not request.duplicate_of or request.duplicate_of == bug_id:
+                    raise HTTPException(status_code=422, detail="Choose the bug this one duplicates.")
+                original = _normalize_bug(_load_bug(project_id, request.duplicate_of))
+                bug["duplicate_of"] = {"id": original["id"], "key": original["key"], "title": original.get("title", "")}
+            now = _execution_timestamp()
+            if target.lower() in _CLOSED_BUG_STATUSES:
+                bug.update({"resolution": note, "closed_at": now, "closed_by": actor})
+            elif target == "Reopened":
+                bug.update({"resolution": "", "closed_at": None, "closed_by": "", "duplicate_of": None,
+                            "reopen_count": int(bug.get("reopen_count") or 0) + 1})
+            if target == "Fixed":
+                bug["fixed_at"] = now
+            entries.append(_history_entry("status", actor, note=note, **{"from": bug["status"], "to": target}))
+            bug["status"] = target
+        elif note:
+            entries.append(_history_entry("comment", actor, text=note))
+        if not entries:
+            return bug
+        bug["history"] = [*bug["history"], *entries]
+        return _save_bug(project_id, bug)
+
+
+@app.post("/api/v1/projects/{project_id}/bugs/{bug_id}/comments")
+def comment_on_project_bug(project_id: str, bug_id: str, request: BugCommentRequest, http_request: Request = None) -> dict:
+    """Add a comment to a bug's history."""
+    with _BUGS_LOCK:
+        bug = _normalize_bug(_load_bug(project_id, bug_id))
+        bug["history"] = [*bug["history"], _history_entry("comment", _request_username(http_request), text=request.text.strip())]
+        return _save_bug(project_id, bug)
+
+
+# --- Release Sign-off documents ---
+# One set of release details drives three plain-text documents: the UAT report
+# (with a hand-filled sign-off block), the sign-off mail, and the release mail.
+# Drafts of all three are stored as ``qa-release-mails`` records with a ``kind``;
+# records saved before kinds existed are release mails.
+
+RELEASE_DOC_KINDS = ("uat_report", "signoff_mail", "release_mail")
+SIGNOFF_PURPOSES = ("request", "confirm")
+SIGNOFF_DECISIONS = ("Pending", "Approved", "Approved with conditions", "Rejected")
+
+_RELEASE_TEXT_FIELDS = (
+    "project_name", "release_name", "uat_start", "uat_end", "environment",
+    "in_scope", "out_of_scope", "test_strategy", "automated_coverage",
+    "known_issues", "open_defects", "overall_summary", "platforms_covered", "validated_areas",
+    "clarifications", "scenarios_executed", "passed", "failed", "manual", "not_run", "pass_rate",
+    "requirements_coverage", "test_scenarios", "release_recommendation", "signoff_due",
+    "test_case_documentation_link", "regression_cases_link", "work_ticket_link",
+)
+
+_RELEASE_SHARED_RULES = (
+    "Use ordinary text, numbering, and hyphen bullets only; do not use Markdown bold, headings, tables, HTML, "
+    "or code fences so the result pastes cleanly into Gmail. Preserve the user's supplied ordering and wording "
+    "where practical. Include every supplied known issue, open defect, and clarification without softening or "
+    "omitting it. Use only facts from the input; never invent a passed result, zero blockers, percentage, count, "
+    "approval, sign-off decision, deployment readiness, date, name, or platform. For missing values, leave a clear "
+    "editable placeholder such as [Add test count] or [Add release recommendation]. Do not invent endpoint details."
+)
+
+_RELEASE_STRUCTURES = {
+    "release_mail": (
+        "Write a professional QA release email that follows this exact plain-text structure and order:\n"
+        "Hi Team,\n\n"
+        "Testing of [project] has been completed across [platforms], aligning with the defined requirements.\n\n"
+        "[overall result summary]\n\n"
+        "In Scope:\n[numbered scope and endpoint list]\n"
+        "Out of Scope:\n[numbered exclusions]\n"
+        "The following areas have been validated:\n[grouped platform headings and nested hyphen bullets]\n"
+        "Known issues and limitations:\n[hyphen bullets]\n"
+        "The following items require further confirmation/clarification:\n[hyphen bullets]\n"
+        "Total Test Scenarios Executed: [value]\n"
+        "Requirements Coverage: [value]\n"
+        "Platforms Covered: [value]\n"
+        "Test Scenarios: [value]\n"
+        "Test Cases: [label and exact documentation URL]\n"
+        "Regression Suite: [label and exact URL]\n"
+        "Work Ticket: [label and exact URL]\n\n"
+        "[release recommendation]\n\n"
+        "Keep the greeting, section headings, hierarchy, and metrics as shown. Group validation details by the "
+        "supplied platform/service names."
+    ),
+    "uat_report": (
+        "Write a User Acceptance Testing (UAT) report in this exact plain-text structure and order:\n"
+        "UAT Report: [project] [release name]\n\n"
+        "1. Release details\n- Project, release, UAT window (start to end), environment\n"
+        "2. Summary\n[overall result summary in two to four sentences]\n"
+        "3. Scope\nIn scope: [numbered list]\nOut of scope: [numbered list]\nTest strategy: [text]\n"
+        "4. Execution summary\n- Scenarios executed, passed, failed, manual checks, not run, pass rate\n"
+        "- Automated coverage, platforms covered, validated areas grouped by platform\n"
+        "5. Defects\n[open defects as hyphen bullets, grouped by severity as supplied]\n"
+        "6. Requirements coverage\n[value]\n"
+        "7. Known issues and risks\n[hyphen bullets]\n"
+        "8. Open clarifications\n[hyphen bullets]\n"
+        "9. Recommendation\n[release recommendation]\n"
+        "10. Sign-off\nOne block per approver, in the supplied order:\n"
+        "Name: [name]\nRole: [role]\nDecision: [decision exactly as supplied]\nDate: [date, or ____ when empty]\n"
+        "Comments: [comments, or None]\n"
+        "Write Decision: Pending and Date: ____ for any approver without a decision. If no approvers are supplied, "
+        "write one block with [Add approver] placeholders.\n"
+        "11. References\nTest cases, regression suite, and work ticket with their exact URLs.\n\n"
+        "Keep the numbered section headings exactly as shown."
+    ),
+    "signoff_mail:request": (
+        "Write an email asking the listed approvers to sign off the UAT for this release, in this plain-text order:\n"
+        "Hi [approver first names],\n\n"
+        "One sentence stating that UAT of [project] [release name] is complete in [environment] and is ready for "
+        "sign-off.\n\n"
+        "Results: scenarios executed, passed, failed, not run, pass rate, requirements coverage.\n"
+        "Open defects and known issues: hyphen bullets, or 'None reported' only if the input says so.\n"
+        "Items needing clarification: hyphen bullets.\n"
+        "Approvers: one line per approver with name and role.\n\n"
+        "Ask each approver to reply with Approved, Approved with conditions (stating the conditions), or Rejected "
+        "(stating the reason) by the sign-off due date. Link the test case documentation and work ticket.\n\n"
+        "Thanks,\n[Add sender name]"
+    ),
+    "signoff_mail:confirm": (
+        "Write an email recording the UAT sign-off outcome for this release, in this plain-text order:\n"
+        "Hi Team,\n\n"
+        "One sentence giving the overall sign-off state, derived strictly from the approvers' recorded decisions: "
+        "signed off only when every approver is Approved or Approved with conditions; otherwise state which approvers "
+        "rejected or are still pending.\n\n"
+        "Sign-off record: one line per approver with name, role, decision exactly as supplied, date, and comments.\n"
+        "Conditions to meet before release: every condition from Approved with conditions decisions, as hyphen "
+        "bullets.\n"
+        "Known issues accepted for this release: hyphen bullets.\n"
+        "Next steps: the release recommendation as supplied.\n\n"
+        "Never describe a Rejected or Pending approver as having signed off.\n\n"
+        "Thanks,\n[Add sender name]"
+    ),
+}
+
+
+def _clean_approvers(raw: object) -> list[dict]:
+    """Normalise approver rows from a request body.
+
+    Args:
+        raw (object): The ``approvers`` value sent by the client.
+
+    Returns:
+        list[dict]: Rows with string name, role, decision, date, and comments.
+        Rows without a name are dropped; unknown decisions become Pending.
+    """
+    if not isinstance(raw, list):
+        return []
+    rows = []
+    for item in raw:
+        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+            continue
+        decision = str(item.get("decision") or "Pending").strip()
+        rows.append({
+            "name": str(item.get("name") or "").strip(),
+            "role": str(item.get("role") or "").strip(),
+            "decision": decision if decision in SIGNOFF_DECISIONS else "Pending",
+            "date": str(item.get("date") or "").strip(),
+            "comments": str(item.get("comments") or "").strip(),
+        })
+    return rows
+
+
+def _release_doc_messages(kind: str, purpose: str, context: dict) -> list[dict]:
+    """Build the chat messages that draft one release document.
+
+    Args:
+        kind (str): One of ``RELEASE_DOC_KINDS``.
+        purpose (str): ``request`` or ``confirm``; used for sign-off mails only.
+        context (dict): Cleaned release details, including ``approvers``.
+
+    Returns:
+        list[dict]: A system message with the document structure and shared
+        rules, and a user message carrying the details as JSON.
+    """
+    key = kind + ":" + purpose if kind == "signoff_mail" else kind
+    return [
+        {"role": "system", "content": _RELEASE_STRUCTURES[key] + "\n\n" + _RELEASE_SHARED_RULES},
+        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+    ]
+
+
+@app.post("/api/v1/projects/{project_id}/release-documents/generate")
+def generate_release_document(project_id: str, request: dict) -> dict:
+    """Draft a UAT report, sign-off mail, or release mail from shared release details.
+
+    Args:
+        project_id (str): Project that owns the release.
+        request (dict): ``kind``, optional ``signoff_purpose``, the release
+            detail fields, and ``approvers``.
+
+    Returns:
+        dict: The cleaned details, ``kind``, ``signoff_purpose``, drafted
+        ``content``, ``prompt_messages``, and ``provider_metadata``.
+
+    Raises:
+        HTTPException: 404 for an unknown project, 422 for an unknown kind or
+        purpose or missing required inputs, 502 when no provider can draft it.
+    """
     project = database.get_project(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    fields = [
-        "project_name", "in_scope", "out_of_scope", "test_strategy", "automated_coverage",
-        "known_issues", "overall_summary", "platforms_covered", "validated_areas", "clarifications",
-        "scenarios_executed", "requirements_coverage", "test_scenarios", "release_recommendation",
-        "test_case_documentation_link", "regression_cases_link", "work_ticket_link",
-    ]
-    context = {key: str(request.get(key) or "").strip() for key in fields}
+    kind = str(request.get("kind") or "release_mail")
+    if kind not in RELEASE_DOC_KINDS:
+        raise HTTPException(status_code=422, detail="kind must be uat_report, signoff_mail, or release_mail")
+    purpose = str(request.get("signoff_purpose") or "request") if kind == "signoff_mail" else ""
+    if kind == "signoff_mail" and purpose not in SIGNOFF_PURPOSES:
+        raise HTTPException(status_code=422, detail="signoff_purpose must be request or confirm")
+    context: dict = {key: str(request.get(key) or "").strip() for key in _RELEASE_TEXT_FIELDS}
+    context["approvers"] = _clean_approvers(request.get("approvers"))
     if not context["project_name"]:
         context["project_name"] = project.get("name", "")
-    if not context["in_scope"] and not context["test_strategy"]:
+    if kind == "signoff_mail":
+        if not context["approvers"]:
+            raise HTTPException(status_code=422, detail="Add at least one approver before drafting a sign-off mail")
+    elif not context["in_scope"] and not context["test_strategy"]:
         raise HTTPException(status_code=422, detail="Add in-scope details or a test strategy before drafting")
-    messages = [
-        {"role": "system", "content": (
-            "Write a professional QA release email that follows this exact plain-text structure and order:\n"
-            "Hi Team,\n\n"
-            "Testing of [project] has been completed across [platforms], aligning with the defined requirements.\n\n"
-            "[overall result summary]\n\n"
-            "In Scope:\n[numbered scope and endpoint list]\n"
-            "Out of Scope:\n[numbered exclusions]\n"
-            "The following areas have been validated:\n[grouped platform headings and nested hyphen bullets]\n"
-            "Known issues and limitations:\n[hyphen bullets]\n"
-            "The following items require further confirmation/clarification:\n[hyphen bullets]\n"
-            "Total Test Scenarios Executed: [value]\n"
-            "Requirements Coverage: [value]\n"
-            "Platforms Covered: [value]\n"
-            "Test Scenarios: [value]\n"
-            "Test Cases: [label and exact documentation URL]\n"
-            "Regression Suite: [label and exact URL]\n"
-            "Work Ticket: [label and exact URL]\n\n"
-            "[release recommendation]\n\n"
-            "Keep the greeting, section headings, hierarchy, and metrics as shown. Use ordinary text, numbering, and hyphen bullets only; do not use Markdown bold, headings, tables, HTML, or code fences so the result pastes cleanly into Gmail. Preserve the user's supplied ordering and wording where practical. Group validation details by the supplied platform/service names. Include every supplied known issue and clarification without softening or omitting it. Use only facts from the input; never invent a passed result, zero blockers, percentage, count, approval, deployment readiness, date, or platform. For missing values, leave a clear editable placeholder such as [Add test count] or [Add release recommendation]. Do not invent endpoint details."
-        )},
-        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
-    ]
+    messages = _release_doc_messages(kind, purpose, context)
     try:
         result = openrouter_chat(messages, return_details=True)
     except Exception as exc:
-        logger.exception("QA release mail draft failed for project=%s", project_id)
-        raise HTTPException(status_code=502, detail="Could not draft the QA release email") from exc
+        logger.exception("Release document draft failed for project=%s kind=%s", project_id, kind)
+        raise HTTPException(status_code=502, detail="Could not draft the document") from exc
     return {
         **context,
+        "kind": kind,
+        "signoff_purpose": purpose,
         "content": result.get("content", "") if isinstance(result, dict) else str(result or ""),
         "prompt_messages": messages,
         "provider_metadata": result.get("provider_metadata", {}) if isinstance(result, dict) else {},
     }
+
+
+@app.post("/api/v1/projects/{project_id}/qa-release-mails/generate")
+def generate_qa_release_mail(project_id: str, request: dict) -> dict:
+    """Draft a QA release email; kept so existing clients keep working.
+
+    Args:
+        project_id (str): Project that owns the release.
+        request (dict): Release detail fields.
+
+    Returns:
+        dict: Same shape as ``generate_release_document`` with ``kind`` set to
+        ``release_mail``.
+    """
+    return generate_release_document(project_id, {**request, "kind": "release_mail", "signoff_purpose": ""})
+
+
+# Bugs that no longer need work. Fixed and Ready for retest stay open until a tester closes them.
+_CLOSED_BUG_STATUSES = {"closed", "won't fix", "duplicate"}
+_SEVERITY_ORDER = ("Blocker", "Critical", "Major", "Minor")
+
+
+@app.get("/api/v1/projects/{project_id}/release-documents/prefill")
+def prefill_release_details(
+    project_id: str,
+    run_id: str | None = Query(default=None),
+    plan_id: str | None = Query(default=None),
+) -> dict:
+    """Compute release detail values from saved project data, without an LLM.
+
+    Args:
+        project_id (str): Project to read.
+        run_id (str | None): Test run whose outcomes give execution counts.
+        plan_id (str | None): Test Plan that scopes requirements coverage and
+            supplies scope text.
+
+    Returns:
+        dict: ``fields`` (release detail values as strings; empty when there is
+        no data) and ``source`` (the run and plan names used).
+
+    Raises:
+        HTTPException: 404 for an unknown project, run, or plan; 422 when
+        neither a run nor a plan is given.
+    """
+    if not _project_exists(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    if not run_id and not plan_id:
+        raise HTTPException(status_code=422, detail="Choose a test run or a Test Plan")
+    fields: dict[str, str] = {}
+    source: dict[str, str] = {}
+
+    plan = None
+    if plan_id:
+        plans = database.list_workspace_records(project_id, "test-plans") or []
+        plan = next((item for item in plans if item.get("id") == plan_id), None)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Test Plan not found.")
+        source["plan"] = str(plan.get("name") or "")
+        scope = str(plan.get("name") or "").strip()
+        if str(plan.get("description") or "").strip():
+            scope += "\n" + str(plan.get("description")).strip()
+        fields["in_scope"] = scope
+
+    if run_id:
+        runs = database.list_workspace_records(project_id, "test-execution-runs") or []
+        run = next((item for item in runs if item.get("id") == run_id), None)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Test run not found")
+        source["run"] = str(run.get("name") or "")
+        # Same numbers as the run page, so the report and the run agree.
+        summary = _run_summary(_run_case_rows(run))
+        fields.update({
+            "scenarios_executed": f"{summary['executed']} of {summary['total']}",
+            "passed": str(summary["passed"]),
+            "failed": str(summary["failed"]),
+            "manual": str(summary["tester_verdicts"]),
+            "not_run": str(summary["not_executed"]),
+            "pass_rate": f"{summary['pass_rate']:g}%" if summary["pass_rate"] is not None else "",
+        })
+        hold = run.get("hold") if isinstance(run.get("hold"), dict) else {}
+        if hold.get("state") == "paused" or (hold.get("state") == "completed" and summary["not_executed"]):
+            what = "paused" if hold.get("state") == "paused" else "completed early"
+            why = ": ".join(part for part in (str(hold.get("category") or "").strip(),
+                                              str(hold.get("reason") or "").strip()) if part)
+            fields["known_issues"] = (
+                f"Test run \"{run.get('name') or 'Test run'}\" was {what} on {str(hold.get('at') or '')[:10]} "
+                f"with {summary['not_executed']} of {summary['total']} cases not run."
+                + (f" Reason: {why}." if why else "")
+            )
+
+    requirements = database.list_workspace_records(project_id, "requirements") or []
+    if plan is not None and plan.get("requirement_ids"):
+        wanted = set(plan.get("requirement_ids") or [])
+        requirements = [item for item in requirements if item.get("id") in wanted]
+    if requirements:
+        plan_cases = set(plan.get("case_ids") or []) if plan is not None else None
+        covered = 0
+        for item in requirements:
+            linked = set(item.get("case_ids") or [])
+            if plan_cases is not None:
+                linked &= plan_cases
+            covered += 1 if linked else 0
+        percent = round(covered * 100 / len(requirements))
+        fields["requirements_coverage"] = f"{covered} of {len(requirements)} requirements linked to cases ({percent}%)"
+
+    bugs = [
+        item for item in database.list_workspace_records(project_id, "bug-reports") or []
+        if str(item.get("status") or "Open").lower() not in _CLOSED_BUG_STATUSES
+    ]
+    if bugs:
+        def severity_rank(item: dict) -> int:
+            """Order bugs from most to least severe; unknown severities last."""
+            value = str(item.get("severity") or "Major")
+            return _SEVERITY_ORDER.index(value) if value in _SEVERITY_ORDER else len(_SEVERITY_ORDER)
+
+        fields["open_defects"] = "\n".join(
+            f"- [{item.get('severity') or 'Major'}] {item.get('title') or 'Untitled bug'} "
+            f"({item.get('status') or 'Open'}, {item.get('priority') or 'Medium'} priority)"
+            for item in sorted(bugs, key=severity_rank)
+        )
+    return {"fields": fields, "source": source}
 
 
 @app.delete("/api/v1/projects/{project_id}")
@@ -3730,7 +4975,7 @@ def parse_curl_endpoint(request: CurlParseRequest) -> dict:
 @app.get("/api/v1/projects/{project_id}/collections")
 def list_collections(project_id: str, include_requests: bool = True) -> list:
     """List collection metadata, optionally including saved request payloads."""
-    if not database.project_exists(project_id):
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     return database.list_collections(project_id, include_requests=include_requests)
 
@@ -4052,7 +5297,7 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
     Raises:
         HTTPException: If the project/collection is missing or data is invalid.
     """
-    if not database.get_project(project_id):
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     endpoints = []
     for raw_endpoint in request.endpoints:
@@ -4411,7 +5656,7 @@ def update_endpoint(project_id: str, endpoint_id: str, request: dict) -> dict:
     """
     endpoint = database.update_endpoint(project_id, endpoint_id, request)
     if endpoint is None:
-        if database.get_project(project_id) is None:
+        if not _project_exists(project_id):
             raise HTTPException(status_code=404, detail="Project not found")
         raise HTTPException(status_code=404, detail="Endpoint not found")
     return endpoint
@@ -4432,7 +5677,7 @@ def delete_endpoint(project_id: str, endpoint_id: str) -> dict:
     Raises:
         HTTPException: If project not found.
     """
-    if database.get_project(project_id) is None:
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     database.delete_endpoint(project_id, endpoint_id)
     return {"message": "Endpoint deleted"}
@@ -4848,7 +6093,7 @@ def start_test_case_generation_job(
     project_id: str, request: TestCaseGenerationJobRequest, background_tasks: BackgroundTasks,
 ) -> dict:
     """Queue project generation so browser/proxy request timeouts cannot lose its response."""
-    if database.get_project(project_id) is None:
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     body = dict(request.payload)
     if request.mode == "Flow":
@@ -4963,6 +6208,225 @@ def create_general_case_collection(project_id: str, request: dict) -> dict:
     if result is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return result
+
+
+# --- Cascade deletes of revisions and case collections ---
+# A revision or a case collection is deleted together with its cases. Before
+# deleting, the UI asks for the impact: what is deleted, which suites, plans,
+# requirements, revisions, and bugs lose links, and which revision becomes the
+# latest again. Test runs keep their own case snapshots and are not changed.
+
+_CASCADE_KINDS = {"revision", "general", "test"}
+_CASCADE_NAME_LIMIT = 200
+
+
+def _case_collection_names(project_id: str, project: dict) -> tuple[dict[str, str], dict[str, str]]:
+    """Return names of general collections and test-case collections by ID, including ones only cases mention."""
+    cases = project.get("test_cases") or []
+    general = {str(item.get("id")): str(item.get("name") or item.get("id"))
+               for item in project.get("general_case_collections") or []}
+    for case in cases:
+        if case.get("case_kind") == "general":
+            general.setdefault(str(case.get("case_collection_id") or GENERAL_CASE_COLLECTION_ID),
+                               str(case.get("case_collection_name") or GENERAL_CASE_COLLECTION_NAME))
+    test = {str(item.get("id")): str(item.get("name") or item.get("id"))
+            for item in database.list_workspace_records(project_id, "test-case-collections") or []}
+    for case in cases:
+        if case.get("test_collection_id"):
+            test.setdefault(str(case["test_collection_id"]), str(case.get("test_collection_name") or case["test_collection_id"]))
+    return general, test
+
+
+def _revision_group_label(group: str, general: dict[str, str], test: dict[str, str]) -> str:
+    """Name a revision scope the way the Test Cases collection filter does."""
+    kind, _, ident = group.partition(":")
+    if kind == "general":
+        return "General · " + general.get(ident, GENERAL_CASE_COLLECTION_NAME)
+    if kind == "test":
+        return "Test cases · " + test.get(ident, ident)
+    return "API test cases"
+
+
+def _latest_revision_by_group(revisions: list[dict], cases_by_id: dict[str, dict]) -> dict[str, dict]:
+    """Return the newest revision holding a case of each scope, as ``_is_historical_revision_case`` decides it."""
+    latest: dict[str, dict] = {}
+    for revision in sorted(revisions, key=lambda item: int(item.get("ordinal") or 0)):
+        for member in revision.get("case_ids") or []:
+            case = cases_by_id.get(str(member))
+            if case is not None:
+                latest[_test_case_revision_group_key(case)] = revision
+    return latest
+
+
+def _trimmed_lists(records: list[dict], deleted: set[str], label_key: str) -> list[dict]:
+    """Return records whose ``case_ids`` lose cases, with how many go and how many stay."""
+    changed = []
+    for record in records:
+        members = [str(value) for value in record.get("case_ids") or []]
+        removed = sum(1 for value in members if value in deleted)
+        if removed:
+            changed.append({"id": record.get("id"), "name": str(record.get(label_key) or record.get("id") or ""),
+                            "removed": removed, "remaining": len(members) - removed})
+    return changed
+
+
+def _plan_case_cascade(project_id: str, kind: str, target_id: str) -> dict:
+    """Work out everything a revision or collection delete removes or changes.
+
+    Args:
+        project_id: Owning project.
+        kind: ``revision``, ``general`` (General collection), or ``test`` (test-case collection).
+        target_id: Revision or collection ID.
+
+    Returns:
+        dict: The impact shown in the confirmation dialog, plus ``case_ids``
+        and ``case_names`` used by the delete itself.
+
+    Raises:
+        HTTPException: 404 for an unknown project, kind, revision, or collection.
+    """
+    if kind not in _CASCADE_KINDS:
+        raise HTTPException(status_code=404, detail="Unknown collection type")
+    project = database.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    cases = project.get("test_cases") or []
+    cases_by_id = {str(item.get("id")): item for item in cases}
+    revisions = project.get("test_case_revisions") or []
+    general_names, test_names = _case_collection_names(project_id, project)
+    target_revision = None
+    if kind == "revision":
+        target_revision = next((item for item in revisions if str(item.get("id")) == target_id), None)
+        if target_revision is None:
+            raise HTTPException(status_code=404, detail="Revision not found")
+        name = str(target_revision.get("label") or "Revision")
+        wanted = [str(value) for value in target_revision.get("case_ids") or []] + [
+            str(item.get("id")) for item in cases if str(item.get("revision_id") or "") == target_id]
+    elif kind == "general":
+        if target_id not in general_names:
+            raise HTTPException(status_code=404, detail="Collection not found")
+        name = general_names[target_id]
+        wanted = [str(item.get("id")) for item in cases if item.get("case_kind") == "general"
+                  and str(item.get("case_collection_id") or GENERAL_CASE_COLLECTION_ID) == target_id]
+    else:
+        if target_id not in test_names:
+            raise HTTPException(status_code=404, detail="Collection not found")
+        name = test_names[target_id]
+        wanted = [str(item.get("id")) for item in cases if str(item.get("test_collection_id") or "") == target_id]
+    case_ids = [case_id for case_id in dict.fromkeys(wanted) if case_id in cases_by_id]
+    deleted = set(case_ids)
+
+    revisions_deleted = [target_revision] if target_revision else []
+    revisions_trimmed = []
+    for revision in revisions:
+        if revision is target_revision:
+            continue
+        members = [str(value) for value in revision.get("case_ids") or []]
+        removed = sum(1 for value in members if value in deleted)
+        if not removed:
+            continue
+        if removed == len(members):
+            revisions_deleted.append(revision)
+        else:
+            revisions_trimmed.append({"id": revision.get("id"), "name": str(revision.get("label") or ""),
+                                      "removed": removed, "remaining": len(members) - removed})
+    dropped_revision_ids = {str(item.get("id")) for item in revisions_deleted}
+
+    before = _latest_revision_by_group(revisions, cases_by_id)
+    remaining = {key: value for key, value in cases_by_id.items() if key not in deleted}
+    after = _latest_revision_by_group(
+        [item for item in revisions if str(item.get("id")) not in dropped_revision_ids], remaining)
+    groups_left = {_test_case_revision_group_key(item) for item in remaining.values()}
+    latest_changes = []
+    for group, revision in before.items():
+        now_latest = after.get(group)
+        if group in groups_left and (now_latest or {}).get("id") != revision.get("id"):
+            latest_changes.append({
+                "group": _revision_group_label(group, general_names, test_names),
+                "was": str(revision.get("label") or ""),
+                "now": str(now_latest.get("label") or "") if now_latest else None,
+            })
+
+    older = sum(1 for case_id in case_ids if cases_by_id[case_id].get("superseded_by_activity_id") or (
+        cases_by_id[case_id].get("revision_id")
+        and str((before.get(_test_case_revision_group_key(cases_by_id[case_id])) or {}).get("id") or "")
+        != str(cases_by_id[case_id].get("revision_id"))))
+    count_executions = getattr(database, "count_case_executions", None)
+    runs = database.list_workspace_records(project_id, "test-execution-runs") or []
+    runs_with_cases = [run for run in runs if deleted.intersection(str(value) for value in run.get("case_ids") or [])]
+    case_names = {case_id: str(cases_by_id[case_id].get("name") or "Untitled case") for case_id in case_ids}
+    return {
+        "kind": kind, "id": target_id, "name": name,
+        "case_ids": case_ids, "case_names": case_names,
+        "cases": {
+            "total": len(case_ids), "older": older, "current": len(case_ids) - older,
+            "manual": sum(1 for case_id in case_ids if cases_by_id[case_id].get("case_kind") == "general"),
+            "executions": count_executions(project_id, case_ids) if callable(count_executions) else 0,
+            "names": [case_names[case_id] for case_id in case_ids[:_CASCADE_NAME_LIMIT]],
+        },
+        "revisions_deleted": [{"id": item.get("id"), "name": str(item.get("label") or "")}
+                              for item in revisions_deleted if item is not target_revision],
+        "revisions_trimmed": revisions_trimmed,
+        "latest_changes": latest_changes,
+        "suites": _trimmed_lists(database.list_test_runs(project_id) or [], deleted, "name"),
+        "plans": _trimmed_lists(database.list_workspace_records(project_id, "test-plans") or [], deleted, "name"),
+        "requirements": _trimmed_lists(database.list_workspace_records(project_id, "requirements") or [], deleted, "title"),
+        "bugs": _trimmed_lists(database.list_workspace_records(project_id, "bug-reports") or [], deleted, "title"),
+        "runs": {"total": len(runs_with_cases),
+                 "active": sum(1 for run in runs_with_cases if run.get("status") in _ACTIVE_RUN_STATUSES)},
+    }
+
+
+def _impact_view(plan: dict) -> dict:
+    """Return the plan without the internal ID lists used by the delete."""
+    return {key: value for key, value in plan.items() if key not in {"case_ids", "case_names"}}
+
+
+def _cascade_delete(project_id: str, kind: str, target_id: str) -> dict:
+    """Delete a revision or case collection with its cases and return what changed."""
+    plan = _plan_case_cascade(project_id, kind, target_id)
+    cascade = getattr(database, "cascade_delete_cases", None)
+    if not callable(cascade):
+        raise HTTPException(status_code=501, detail="This storage cannot delete revisions or collections.")
+    result = cascade(
+        project_id, plan["case_ids"],
+        revision_ids=[target_id] if kind == "revision" else [],
+        general_collection_id=target_id if kind == "general" else None,
+        test_collection_id=target_id if kind == "test" else None,
+        case_names=plan["case_names"],
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"deleted": True, "kind": kind, "id": target_id, "name": plan["name"], "counts": result,
+            "latest_changes": plan["latest_changes"]}
+
+
+@app.get("/api/v1/projects/{project_id}/test-case-revisions/{revision_id}/delete-impact")
+def get_revision_delete_impact(project_id: str, revision_id: str) -> dict:
+    """Describe what deleting a revision removes and changes, without deleting anything."""
+    return _impact_view(_plan_case_cascade(project_id, "revision", revision_id))
+
+
+@app.delete("/api/v1/projects/{project_id}/test-case-revisions/{revision_id}")
+def delete_test_case_revision(project_id: str, revision_id: str) -> dict:
+    """Delete a revision and its cases; the previous revision becomes the latest again."""
+    return _cascade_delete(project_id, "revision", revision_id)
+
+
+@app.get("/api/v1/projects/{project_id}/case-collections/{kind}/{collection_id}/delete-impact")
+def get_case_collection_delete_impact(project_id: str, kind: str, collection_id: str) -> dict:
+    """Describe what deleting a General (``general``) or test-case (``test``) collection removes and changes."""
+    if kind not in {"general", "test"}:
+        raise HTTPException(status_code=404, detail="Unknown collection type")
+    return _impact_view(_plan_case_cascade(project_id, kind, collection_id))
+
+
+@app.delete("/api/v1/projects/{project_id}/case-collections/{kind}/{collection_id}")
+def delete_case_collection(project_id: str, kind: str, collection_id: str) -> dict:
+    """Delete a General or test-case collection with every case in it, in every revision."""
+    if kind not in {"general", "test"}:
+        raise HTTPException(status_code=404, detail="Unknown collection type")
+    return _cascade_delete(project_id, kind, collection_id)
 
 
 @app.get("/api/v1/projects/{project_id}/test-cases")
@@ -5154,7 +6618,7 @@ def update_test_case(project_id: str, test_case_id: str, request: dict) -> dict:
     Raises:
         HTTPException: If project or test case not found.
     """
-    if database.get_project(project_id) is None:
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     if not isinstance(request, dict):
         raise HTTPException(status_code=422, detail="Test case payload must be a JSON object.")
@@ -5163,7 +6627,10 @@ def update_test_case(project_id: str, test_case_id: str, request: dict) -> dict:
     existing = database.find_test_case(test_case_id, project_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Test case not found")
-    if _is_historical_revision_case(project, existing[1]):
+    # Only revision cases can be historical, so the full project is loaded only for them.
+    if existing[1].get("revision_id") and _is_historical_revision_case(
+        database.get_project(project_id) or {}, existing[1],
+    ):
         raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
     if existing[1].get("superseded_by_activity_id"):
         raise HTTPException(status_code=409, detail="Superseded test cases are read-only.")

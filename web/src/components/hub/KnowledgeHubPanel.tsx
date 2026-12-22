@@ -409,8 +409,8 @@ export default function KnowledgeHubPanel({
     <div className="flex min-h-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-0">
-          <h2 className="text-[14px] font-bold tracking-[-0.01em] text-text">Knowledge Hub</h2>
-          <p className="text-[11px] text-text-mute">
+          <h2 className="text-body font-bold tracking-[-0.01em] text-text">Knowledge Hub</h2>
+          <p className="text-caption text-text-mute">
             {String(pages.length) + (pages.length === 1 ? ' versioned Knowledge Hub page.' : ' versioned Knowledge Hub pages.')}
           </p>
         </div>
@@ -461,7 +461,7 @@ export default function KnowledgeHubPanel({
         <div className="aa-scroll max-h-[30rem] overflow-auto rounded-md border border-line bg-panel">
           <table className="w-full min-w-[40rem] border-collapse text-left">
             <thead className="bg-panel-alt border-b border-line">
-              <tr className="sticky top-0 z-10 bg-panel-alt text-[10.5px] font-bold uppercase tracking-wider text-text-mute">
+              <tr className="sticky top-0 z-10 bg-panel-alt text-caption font-bold uppercase tracking-wider text-text-mute">
                 <th className="px-3 py-2">Name</th>
                 <th className="px-3 py-2">Type</th>
                 <th className="px-3 py-2 text-center">Versions</th>
@@ -474,23 +474,23 @@ export default function KnowledgeHubPanel({
                 <tr
                   key={item.id}
                   className={cx(
-                    'text-[12px] transition-colors hover:bg-hover',
+                    'text-body-sm transition-colors hover:bg-hover',
                     item.id === openScopeId ? 'bg-accent-wash' : 'bg-transparent'
                   )}
                 >
                   <td className="max-w-[18rem] px-3 py-2">
                     <button type="button" className="block max-w-full truncate text-left font-semibold text-text hover:text-accent" title={item.name} onClick={() => openPage(item)}>{item.name}</button>
-                    {item.scope_type === 'project' ? <span className="block text-[9.5px] text-text-mute">Consolidated roll-up · opt-in for generation</span> : null}
+                    {item.scope_type === 'project' ? <span className="block text-micro text-text-mute">Consolidated roll-up · opt-in for generation</span> : null}
                   </td>
                   <td className="px-3 py-2">
                     <Badge tone={item.scope_type === 'project' ? 'accent' : item.scope_type === 'feature' ? 'info' : 'neutral'} dot={false}>
                       {SCOPE_LABEL[String(item.scope_type)] || item.scope_type}
                     </Badge>
                   </td>
-                  <td className="px-3 py-2 text-center font-mono text-[11px] text-text-dim">
+                  <td className="px-3 py-2 text-center font-mono text-caption text-text-dim">
                     {String(item.version_count || 0)}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-[10.5px] text-text-dim">
+                  <td className="whitespace-nowrap px-3 py-2 text-caption text-text-dim">
                     {'v' + String(item.current_version_number || 1)}
                     {item.current_version_created_at ? ' · ' + formatTimestamp(item.current_version_created_at) : ''}
                   </td>
@@ -667,12 +667,12 @@ export default function KnowledgeHubPanel({
           )}
 
           {draftMode === 'chat' ? <div>
-            <p className="text-[10.5px] font-semibold uppercase tracking-[0.09em] text-text-mute">
+            <p className="text-caption font-semibold uppercase tracking-eyebrow text-text-mute">
               Pages to update
             </p>
             <div className="aa-scroll mt-1 max-h-[13rem] overflow-y-auto rounded-md border border-line bg-panel-alt p-1.5">
               {pages.length === 0 ? (
-                <p className="px-1 py-1 text-[11px] text-text-mute">No pages yet.</p>
+                <p className="px-1 py-1 text-caption text-text-mute">No pages yet.</p>
               ) : null}
               {pages.map((page) => (
                 <label
@@ -688,17 +688,17 @@ export default function KnowledgeHubPanel({
                         : [...previous, page.id]
                     ))}
                   />
-                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-text">{page.name}</span>
+                  <span className="min-w-0 flex-1 truncate text-body-sm text-text">{page.name}</span>
                   <Badge tone="neutral" dot={false}>
                     {SCOPE_LABEL[String(page.scope_type)] || String(page.scope_type)}
                   </Badge>
-                  <span className="font-mono text-[9px] text-text-mute">
+                  <span className="font-mono text-micro text-text-mute">
                     {'v' + String(page.current_version_number || 1)}
                   </span>
                 </label>
               ))}
             </div>
-            <p className="mt-1 text-[10px] text-text-mute">
+            <p className="mt-1 text-micro text-text-mute">
               {formatCount(draftScopeIds.length, 'page') + ' selected'}
             </p>
           </div> : null}
@@ -719,11 +719,11 @@ export default function KnowledgeHubPanel({
                         [page.scope_id]: event.target.checked,
                       }))}
                     />
-                    <span className="text-[12px] font-semibold text-text">
+                    <span className="text-body-sm font-semibold text-text">
                       {page.scope_name || page.scope_id}
                     </span>
                     <Badge tone="neutral" dot={false}>{String(page.scope_type || '')}</Badge>
-                    <span className="ml-auto text-[9.5px] text-text-mute">
+                    <span className="ml-auto text-micro text-text-mute">
                       {formatCount((page.section_diffs || []).length, 'section') + ' changed'}
                     </span>
                   </div>
@@ -742,13 +742,13 @@ export default function KnowledgeHubPanel({
                   </div>
                   {draftInclude[page.scope_id] ? (
                     <details className="border-t border-line-soft px-2.5 py-1.5">
-                      <summary className="cursor-pointer text-[10.5px] font-semibold text-text-dim">
+                      <summary className="cursor-pointer text-caption font-semibold text-text-dim">
                         Review proposed body
                       </summary>
                       <Textarea
                         rows={8}
                         aria-label={'Draft for ' + (page.scope_name || page.scope_id)}
-                        className="mt-1.5 font-mono text-[11px]"
+                        className="mt-1.5 font-mono text-caption"
                         value={draftBodies[page.scope_id] ?? page.draft}
                         onChange={(event) => setDraftBodies((previous) => ({
                           ...previous,
@@ -762,22 +762,22 @@ export default function KnowledgeHubPanel({
                   ) : null}
                   {(page.prompt_messages?.length || page.raw_response) ? (
                     <details className="border-t border-line-soft px-2.5 py-1.5">
-                      <summary className="cursor-pointer text-[10.5px] font-semibold text-text-dim">
+                      <summary className="cursor-pointer text-caption font-semibold text-text-dim">
                         Prompt &amp; LLM Response
                       </summary>
                       <div className="mt-2 flex flex-col gap-2">
                         {page.prompt_messages?.length ? (
                           <div>
-                            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Prompt</p>
-                            <pre className="aa-scroll mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-line-soft bg-panel-alt p-2 font-mono text-[10.5px] text-text-dim">
+                            <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">Prompt</p>
+                            <pre className="aa-scroll mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-line-soft bg-panel-alt p-2 font-mono text-caption text-text-dim">
                               {page.prompt_messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n')}
                             </pre>
                           </div>
                         ) : null}
                         {page.raw_response ? (
                           <div>
-                            <p className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">LLM Response</p>
-                            <pre className="aa-scroll mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-line-soft bg-panel-alt p-2 font-mono text-[10.5px] text-text-dim">
+                            <p className="text-micro font-semibold uppercase tracking-wide text-text-mute">LLM Response</p>
+                            <pre className="aa-scroll mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-line-soft bg-panel-alt p-2 font-mono text-caption text-text-dim">
                               {page.raw_response}
                             </pre>
                           </div>
@@ -833,7 +833,7 @@ export default function KnowledgeHubPanel({
                 {formatCount(Number(activePage.version_count || versions.length), 'version')}
               </Badge>
               {activePage.updated_at ? (
-                <span className="text-[9.5px] text-text-mute">
+                <span className="text-micro text-text-mute">
                   {'updated ' + relativeTime(activePage.updated_at)}
                 </span>
               ) : null}
@@ -913,10 +913,10 @@ export default function KnowledgeHubPanel({
                         rows={18}
                         value={editText ?? String(activePage.current_content || '')}
                         aria-label="Knowledge page Markdown editor"
-                        className="max-h-[54vh] min-h-[20rem] resize-y font-mono text-[11.5px]"
+                        className="max-h-[54vh] min-h-[20rem] resize-y font-mono text-body-sm"
                         onChange={(event) => setEditText(event.target.value)}
                       />
-                      <p className="mt-1 text-right text-[9.5px] text-text-mute">
+                      <p className="mt-1 text-right text-micro text-text-mute">
                         {String((editText ?? String(activePage.current_content || '')).length) + ' characters'}
                       </p>
                     </div>
@@ -925,14 +925,14 @@ export default function KnowledgeHubPanel({
 
                     {activePage.scope_type === 'feature' && services.length > 0 ? (
                       <div className="rounded-md border border-line bg-panel-alt p-2.5">
-                        <p className="text-[10.5px] font-bold uppercase tracking-[0.07em] text-text-mute">
+                        <p className="text-caption font-bold uppercase tracking-eyebrow text-text-mute">
                           Microservices used by this feature
                         </p>
                         <div className="mt-1.5 flex flex-col gap-1">
                           {services.map((service) => (
                             <label
                               key={service.id}
-                              className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-text-dim"
+                              className="flex cursor-pointer items-center gap-1.5 text-body-sm text-text-dim"
                             >
                               <Checkbox
                                 checked={linkIds.includes(service.id)}
@@ -1011,7 +1011,7 @@ export default function KnowledgeHubPanel({
                 {compareDiffs ? (
                   <div className="rounded-md border border-line bg-panel p-2">
                     <div className="mb-1 flex items-center justify-between gap-1.5">
-                      <p className="text-[10.5px] font-bold uppercase tracking-[0.07em] text-text-mute">
+                      <p className="text-caption font-bold uppercase tracking-eyebrow text-text-mute">
                         Comparison
                       </p>
                       <Button small onClick={() => setCompareDiffs(null)}>Clear</Button>
@@ -1021,7 +1021,7 @@ export default function KnowledgeHubPanel({
                 ) : null}
 
                 {versions.length === 0 && !versionsLoading ? (
-                  <p className="text-[11px] text-text-mute">No saved versions yet.</p>
+                  <p className="text-caption text-text-mute">No saved versions yet.</p>
                 ) : null}
 
                 {versions.map((version) => (
@@ -1029,11 +1029,11 @@ export default function KnowledgeHubPanel({
                     <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5">
                       <Badge tone="accent" dot={false}>{'v' + String(version.version_number)}</Badge>
                       {version.is_current ? <Badge tone="ok" dot={false}>current</Badge> : null}
-                      <span className="font-mono text-[9.5px] text-text-mute">
+                      <span className="font-mono text-micro text-text-mute">
                         {formatTimestamp(version.created_at)}
                       </span>
                       {version.source_thread_id ? (
-                        <span className="truncate text-[9.5px] text-text-mute">
+                        <span className="truncate text-micro text-text-mute">
                           {'from thread ' + shortId(version.source_thread_id)}
                         </span>
                       ) : null}
@@ -1048,7 +1048,7 @@ export default function KnowledgeHubPanel({
                       </span>
                     </div>
                     <details className="border-t border-line-soft px-2.5 py-1.5">
-                      <summary className="cursor-pointer text-[10.5px] font-semibold text-text-dim">
+                      <summary className="cursor-pointer text-caption font-semibold text-text-dim">
                         Preview
                       </summary>
                       <div className="aa-scroll mt-1.5 max-h-[30vh] overflow-y-auto rounded border border-line-soft bg-panel p-2">

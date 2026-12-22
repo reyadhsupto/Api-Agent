@@ -855,7 +855,7 @@
     "/api/v1/projects/{project_id}/generation-activity": {
       "get": {
         "summary": "Get Generation Activity",
-        "description": "List recent generation actions for a project with pagination.\n\nArgs:\n    project_id (str): The project ID.\n    limit (int): Maximum number of records to return (default 100).\n    offset (int): Number of records to skip (default 0).\n\nReturns:\n    dict: {\"activities\": list, \"total\": int, \"limit\": int, \"offset\": int}",
+        "description": "List recent generation actions for a project with pagination.\n\nArgs:\n    project_id (str): The project ID.\n    limit (int): Maximum number of records to return (default 100).\n    offset (int): Number of records to skip (default 0).\n    view (str): ``full`` (default) returns complete records with prompts,\n        responses, and context snapshots. ``summary`` returns only the\n        fields needed to list and choose actions, which is far smaller.\n\nReturns:\n    dict: {\"activities\": list, \"total\": int, \"limit\": int, \"offset\": int}\n\nRaises:\n    HTTPException: 404 for an unknown project; 422 for an unknown view.",
         "operationId": "get_generation_activity_api_v1_projects__project_id__generation_activity_get",
         "parameters": [
           {
@@ -886,6 +886,16 @@
               "default": 0,
               "title": "Offset"
             }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "full",
+              "title": "View"
+            }
           }
         ],
         "responses": {
@@ -897,6 +907,57 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Get Generation Activity Api V1 Projects  Project Id  Generation Activity Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/generation-activity/{activity_id}": {
+      "get": {
+        "summary": "Get Generation Activity Record",
+        "description": "Return one complete generation record, for the detail view of a summary list.\n\nArgs:\n    project_id (str): The project ID.\n    activity_id (str): The generation activity ID.\n\nReturns:\n    dict: The stored record with prompts, responses and context snapshots.\n\nRaises:\n    HTTPException: 404 when the project or the record is not found.",
+        "operationId": "get_generation_activity_record_api_v1_projects__project_id__generation_activity__activity_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "activity_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Activity Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Generation Activity Record Api V1 Projects  Project Id  Generation Activity  Activity Id  Get"
                 }
               }
             }
@@ -3615,12 +3676,55 @@
             }
           }
         }
+      },
+      "get": {
+        "summary": "List Project Execution Runs",
+        "description": "List execution runs with summary metrics, without case snapshots.",
+        "operationId": "list_project_execution_runs_api_v1_projects__project_id__test_execution_runs_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Project Execution Runs Api V1 Projects  Project Id  Test Execution Runs Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/projects/{project_id}/test-execution-runs/{run_id}": {
       "get": {
         "summary": "Get Project Execution Run",
-        "description": "Return the latest durable state of one project execution run.",
+        "description": "Return one run with case rows, summary metrics, and the bugs logged against it.",
         "operationId": "get_project_execution_run_api_v1_projects__project_id__test_execution_runs__run_id__get",
         "parameters": [
           {
@@ -3666,12 +3770,354 @@
             }
           }
         }
+      },
+      "delete": {
+        "summary": "Delete Project Execution Run",
+        "description": "Delete a test run; its bugs stay in Bug Reports, marked as from a deleted run.",
+        "operationId": "delete_project_execution_run_api_v1_projects__project_id__test_execution_runs__run_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Project Execution Run Api V1 Projects  Project Id  Test Execution Runs  Run Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/results": {
+      "post": {
+        "summary": "Record Run Results",
+        "description": "Record a tester verdict for one or more cases in a run.\n\nFailed, blocked, and skipped need a reason. Earlier verdicts stay in the\ncase's history, and an automated result stays beside the tester verdict.\nGeneral cases marked passed or failed also update the case's own manual\nstatus and execution history.\n\nRaises:\n    HTTPException: 404 for an unknown run; 422 for a missing reason or a\n    case that is not in the run.",
+        "operationId": "record_run_results_api_v1_projects__project_id__test_execution_runs__run_id__results_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunResultRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Record Run Results Api V1 Projects  Project Id  Test Execution Runs  Run Id  Results Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/results/{case_id}": {
+      "delete": {
+        "summary": "Clear Run Result",
+        "description": "Remove a tester verdict so the case shows its automated result or not executed again.",
+        "operationId": "clear_run_result_api_v1_projects__project_id__test_execution_runs__run_id__results__case_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Clear Run Result Api V1 Projects  Project Id  Test Execution Runs  Run Id  Results  Case Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/cases/{case_id}/rerun": {
+      "post": {
+        "summary": "Rerun Run Case",
+        "description": "Execute one automated case of a run again and record the new automated outcome.\n\nRaises:\n    HTTPException: 404 for an unknown run; 422 for a case outside the run\n    or a manual case; 409 while automation is active or when the case\n    needs upload files the API no longer holds.",
+        "operationId": "rerun_run_case_api_v1_projects__project_id__test_execution_runs__run_id__cases__case_id__rerun_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Rerun Run Case Api V1 Projects  Project Id  Test Execution Runs  Run Id  Cases  Case Id  Rerun Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/resume": {
+      "post": {
+        "summary": "Resume Execution Run",
+        "description": "Resume automation for a run paused by the old manual-checkpoint flow.",
+        "operationId": "resume_execution_run_api_v1_projects__project_id__test_execution_runs__run_id__resume_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Resume Execution Run Api V1 Projects  Project Id  Test Execution Runs  Run Id  Resume Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/lifecycle": {
+      "post": {
+        "summary": "Change Run Lifecycle",
+        "description": "Pause, resume, complete, or reopen a test run, with the reason kept in its activity.\n\nA paused or completed run keeps its results but refuses new verdicts and\nre-runs until it is resumed or reopened. Completing a run early leaves its\nremaining cases not executed.",
+        "operationId": "change_run_lifecycle_api_v1_projects__project_id__test_execution_runs__run_id__lifecycle_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunLifecycleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Change Run Lifecycle Api V1 Projects  Project Id  Test Execution Runs  Run Id  Lifecycle Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/manual-result": {
       "post": {
         "summary": "Record Run Manual Checkpoint",
-        "description": "Record a General-case checkpoint and resume its remaining run cases.",
+        "description": "Older clients: record a verdict for the case a legacy paused run waits on.",
         "operationId": "record_run_manual_checkpoint_api_v1_projects__project_id__test_execution_runs__run_id__manual_result_post",
         "parameters": [
           {
@@ -3967,10 +4413,326 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/members": {
+      "get": {
+        "summary": "List Project Members For Assignment",
+        "description": "List the project's members by username and role, for assigning bugs.",
+        "operationId": "list_project_members_for_assignment_api_v1_projects__project_id__members_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Project Members For Assignment Api V1 Projects  Project Id  Members Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/bugs": {
+      "get": {
+        "summary": "List Project Bugs",
+        "description": "List bugs newest first, with number, status, assignee, linked cases, and history.",
+        "operationId": "list_project_bugs_api_v1_projects__project_id__bugs_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Project Bugs Api V1 Projects  Project Id  Bugs Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Project Bug",
+        "description": "Report a bug. It starts Open with the next project-wide number.",
+        "operationId": "create_project_bug_api_v1_projects__project_id__bugs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BugCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Project Bug Api V1 Projects  Project Id  Bugs Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/bugs/{bug_id}": {
+      "patch": {
+        "summary": "Update Project Bug",
+        "description": "Change a bug's details, links, assignee, severity, priority, or status, keeping each change in its history.\n\nRaises:\n    HTTPException: 404 for an unknown project or bug; 422 when a status\n    that needs a note has none, or ``duplicate_of`` is not another bug.",
+        "operationId": "update_project_bug_api_v1_projects__project_id__bugs__bug_id__patch",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "bug_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Bug Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BugUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Project Bug Api V1 Projects  Project Id  Bugs  Bug Id  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/bugs/{bug_id}/comments": {
+      "post": {
+        "summary": "Comment On Project Bug",
+        "description": "Add a comment to a bug's history.",
+        "operationId": "comment_on_project_bug_api_v1_projects__project_id__bugs__bug_id__comments_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "bug_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Bug Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BugCommentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Comment On Project Bug Api V1 Projects  Project Id  Bugs  Bug Id  Comments Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/release-documents/generate": {
+      "post": {
+        "summary": "Generate Release Document",
+        "description": "Draft a UAT report, sign-off mail, or release mail from shared release details.\n\nArgs:\n    project_id (str): Project that owns the release.\n    request (dict): ``kind``, optional ``signoff_purpose``, the release\n        detail fields, and ``approvers``.\n\nReturns:\n    dict: The cleaned details, ``kind``, ``signoff_purpose``, drafted\n    ``content``, ``prompt_messages``, and ``provider_metadata``.\n\nRaises:\n    HTTPException: 404 for an unknown project, 422 for an unknown kind or\n    purpose or missing required inputs, 502 when no provider can draft it.",
+        "operationId": "generate_release_document_api_v1_projects__project_id__release_documents_generate_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Request"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Generate Release Document Api V1 Projects  Project Id  Release Documents Generate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/qa-release-mails/generate": {
       "post": {
         "summary": "Generate Qa Release Mail",
-        "description": "Draft release QA communication from the user's structured release inputs.",
+        "description": "Draft a QA release email; kept so existing clients keep working.\n\nArgs:\n    project_id (str): Project that owns the release.\n    request (dict): Release detail fields.\n\nReturns:\n    dict: Same shape as ``generate_release_document`` with ``kind`` set to\n    ``release_mail``.",
         "operationId": "generate_qa_release_mail_api_v1_projects__project_id__qa_release_mails_generate_post",
         "parameters": [
           {
@@ -4004,6 +4766,80 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Generate Qa Release Mail Api V1 Projects  Project Id  Qa Release Mails Generate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/release-documents/prefill": {
+      "get": {
+        "summary": "Prefill Release Details",
+        "description": "Compute release detail values from saved project data, without an LLM.\n\nArgs:\n    project_id (str): Project to read.\n    run_id (str | None): Test run whose outcomes give execution counts.\n    plan_id (str | None): Test Plan that scopes requirements coverage and\n        supplies scope text.\n\nReturns:\n    dict: ``fields`` (release detail values as strings; empty when there is\n    no data) and ``source`` (the run and plan names used).\n\nRaises:\n    HTTPException: 404 for an unknown project, run, or plan; 422 when\n    neither a run nor a plan is given.",
+        "operationId": "prefill_release_details_api_v1_projects__project_id__release_documents_prefill_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "plan_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Plan Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Prefill Release Details Api V1 Projects  Project Id  Release Documents Prefill Get"
                 }
               }
             }
@@ -6449,6 +7285,228 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/test-case-revisions/{revision_id}/delete-impact": {
+      "get": {
+        "summary": "Get Revision Delete Impact",
+        "description": "Describe what deleting a revision removes and changes, without deleting anything.",
+        "operationId": "get_revision_delete_impact_api_v1_projects__project_id__test_case_revisions__revision_id__delete_impact_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Revision Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Revision Delete Impact Api V1 Projects  Project Id  Test Case Revisions  Revision Id  Delete Impact Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/test-case-revisions/{revision_id}": {
+      "delete": {
+        "summary": "Delete Test Case Revision",
+        "description": "Delete a revision and its cases; the previous revision becomes the latest again.",
+        "operationId": "delete_test_case_revision_api_v1_projects__project_id__test_case_revisions__revision_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Revision Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Test Case Revision Api V1 Projects  Project Id  Test Case Revisions  Revision Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/case-collections/{kind}/{collection_id}/delete-impact": {
+      "get": {
+        "summary": "Get Case Collection Delete Impact",
+        "description": "Describe what deleting a General (``general``) or test-case (``test``) collection removes and changes.",
+        "operationId": "get_case_collection_delete_impact_api_v1_projects__project_id__case_collections__kind___collection_id__delete_impact_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Case Collection Delete Impact Api V1 Projects  Project Id  Case Collections  Kind   Collection Id  Delete Impact Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/case-collections/{kind}/{collection_id}": {
+      "delete": {
+        "summary": "Delete Case Collection",
+        "description": "Delete a General or test-case collection with every case in it, in every revision.",
+        "operationId": "delete_case_collection_api_v1_projects__project_id__case_collections__kind___collection_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Case Collection Api V1 Projects  Project Id  Case Collections  Kind   Collection Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/test-cases": {
       "get": {
         "summary": "Get Test Cases",
@@ -7117,6 +8175,308 @@
           "file"
         ],
         "title": "Body_preview_contract_upload_api_v1_contracts_upload_preview_post"
+      },
+      "BugCommentRequest": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "BugCommentRequest",
+        "description": "A comment on a bug."
+      },
+      "BugCreateRequest": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 8000,
+            "title": "Description",
+            "default": ""
+          },
+          "steps_to_reproduce": {
+            "type": "string",
+            "maxLength": 8000,
+            "title": "Steps To Reproduce",
+            "default": ""
+          },
+          "expected_result": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Expected Result",
+            "default": ""
+          },
+          "actual_result": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Actual Result",
+            "default": ""
+          },
+          "environment": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Environment",
+            "default": ""
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Blocker",
+              "Critical",
+              "Major",
+              "Minor"
+            ],
+            "title": "Severity",
+            "default": "Major"
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "High",
+              "Medium",
+              "Low"
+            ],
+            "title": "Priority",
+            "default": "Medium"
+          },
+          "assignee": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Assignee",
+            "default": ""
+          },
+          "case_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 5000,
+            "title": "Case Ids"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "run_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "title": "BugCreateRequest",
+        "description": "A new bug report, optionally linked to cases and to the run it was found in."
+      },
+      "BugUpdateRequest": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 8000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "steps_to_reproduce": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 8000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps To Reproduce"
+          },
+          "expected_result": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Result"
+          },
+          "actual_result": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actual Result"
+          },
+          "environment": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Environment"
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "Blocker",
+                  "Critical",
+                  "Major",
+                  "Minor"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Severity"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "Critical",
+                  "High",
+                  "Medium",
+                  "Low"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority"
+          },
+          "assignee": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee"
+          },
+          "case_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 5000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Case Ids"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "Open",
+                  "In Progress",
+                  "Fixed",
+                  "Ready for retest",
+                  "Closed",
+                  "Reopened",
+                  "Won't fix",
+                  "Duplicate"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Note",
+            "default": ""
+          },
+          "duplicate_of": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Of"
+          }
+        },
+        "type": "object",
+        "title": "BugUpdateRequest",
+        "description": "Changes to a bug. Only the fields sent are changed; each change is kept in its history.\n\nClosing, Won't fix, Duplicate, and Reopened need a ``note``."
       },
       "CollectionGenerationEligibilityRequest": {
         "properties": {
@@ -7918,6 +9278,80 @@
         ],
         "title": "ProjectKnowledgeSubmissionRequest",
         "description": "User-authored text submitted for fact extraction and review."
+      },
+      "RunLifecycleRequest": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "pause",
+              "resume",
+              "complete",
+              "reopen"
+            ],
+            "title": "Action"
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 80,
+            "title": "Category",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "title": "RunLifecycleRequest",
+        "description": "Pause, resume, complete, or reopen an execution run.\n\nPausing needs a reason. Completing needs one while cases are still not\nexecuted. Resuming and reopening take an optional note."
+      },
+      "RunResultRequest": {
+        "properties": {
+          "case_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 2000,
+            "minItems": 1,
+            "title": "Case Ids"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "blocked",
+              "skipped"
+            ],
+            "title": "Status"
+          },
+          "failure_reason": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Failure Reason",
+            "default": ""
+          },
+          "remarks": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Remarks",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "case_ids",
+          "status"
+        ],
+        "title": "RunResultRequest",
+        "description": "A tester verdict for one or more cases in an execution run."
       },
       "TestCaseBulkDeleteRequest": {
         "properties": {

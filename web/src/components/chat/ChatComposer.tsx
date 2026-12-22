@@ -58,10 +58,10 @@ export default function ChatComposer({
   return (
     <div className="shrink-0 border-t border-line bg-rail p-2.5">
       {archived ? (
-        <p className="mb-1.5 text-[10.5px] text-warn">This thread is archived and read only.</p>
+        <p className="mb-1.5 text-caption text-warn">This thread is archived and read only.</p>
       ) : null}
       {disabledReason ? (
-        <p className="mb-1.5 text-[10.5px] text-text-mute">{disabledReason}</p>
+        <p className="mb-1.5 text-caption text-text-mute">{disabledReason}</p>
       ) : null}
       <div className="flex items-end gap-2">
         <Textarea
@@ -89,7 +89,7 @@ export default function ChatComposer({
         </Button>
       </div>
       {busy ? (
-        <div className="mt-1.5 flex items-center gap-1.5 text-[10px] text-text-mute" role="status" aria-live="polite">
+        <div className="mt-1.5 flex items-center gap-1.5 text-micro text-text-mute" role="status" aria-live="polite">
           <span>Assistant is thinking</span>
           <span aria-hidden="true" className="inline-flex gap-0.5">
             {[0, 1, 2].map((dot) => (
@@ -98,7 +98,7 @@ export default function ChatComposer({
           </span>
         </div>
       ) : (
-        <p className="mt-1 text-[9.5px] text-text-mute">
+        <p className="mt-1 text-micro text-text-mute">
           Enter sends. Shift and Enter starts a new line.
         </p>
       )}
