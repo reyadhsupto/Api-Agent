@@ -367,6 +367,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_executions_project
                     ON executions(project_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_executions_case
+                    ON executions(project_id, test_case_id, created_at DESC);
                 CREATE TABLE IF NOT EXISTS generation_activity (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1509,21 +1511,23 @@ class Database:
             except (TypeError, json.JSONDecodeError):
                 summary["generation_order_ids"] = []
                 summary.pop("generation_order_json", None)
-            counts = {}
-            for key, table in (
+            tables = (
                 ("collections", "collections"),
                 ("endpoints", "endpoints"),
                 ("test_cases", "test_cases"),
                 ("revisions", "test_case_revisions"),
                 ("suites", "test_runs"),
                 ("executions", "executions"),
-            ):
-                counts[key] = _execute(
-                    connection,
-                    f"SELECT COUNT(*) AS count FROM {table} WHERE project_id=?",
-                    (project_id,),
-                ).fetchone()["count"]
-            summary["counts"] = counts
+            )
+            # One round trip for all six counts.
+            row = _execute(
+                connection,
+                "SELECT " + ",".join(
+                    f"(SELECT COUNT(*) FROM {table} WHERE project_id=?) AS {key}" for key, table in tables
+                ),
+                tuple(project_id for _ in tables),
+            ).fetchone()
+            summary["counts"] = {key: int(row[key] or 0) for key, _ in tables}
             return summary
 
     def list_collections(self, project_id: str, include_requests: bool = True) -> list[dict]:
@@ -1593,7 +1597,8 @@ class Database:
                 clauses.append("e.collection_id=?")
                 params.append(collection_id)
             if search:
-                clauses.append("LOWER(e.payload_json) LIKE ?")
+                # payload_json is jsonb; lower() needs text.
+                clauses.append("LOWER(e.payload_json::text) LIKE ?")
                 params.append("%" + search.casefold() + "%")
             where = " AND ".join(clauses)
             total = _execute(connection, f"SELECT COUNT(*) AS count FROM endpoints e WHERE {where}", params).fetchone()["count"]
@@ -1705,6 +1710,30 @@ class Database:
                 ],
                 "total": total, "limit": limit, "offset": offset,
             }
+
+    def latest_case_statuses(self, project_id: str) -> dict[str, str] | None:
+        """Return each test case's most recent execution status.
+
+        Uses idx_executions_case, so it reads one row per case instead of every
+        execution with its stored case and response body.
+
+        Args:
+            project_id (str): Project whose executions are read.
+
+        Returns:
+            dict[str, str] | None: ``{test_case_id: status}``, or None when the
+            project does not exist.
+        """
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(
+                connection,
+                "SELECT DISTINCT ON (test_case_id) test_case_id, payload_json->>'status' AS status "
+                "FROM executions WHERE project_id=? ORDER BY test_case_id, created_at DESC, id DESC",
+                (project_id,),
+            ).fetchall()
+            return {row["test_case_id"]: row["status"] for row in rows if row["status"]}
 
     def get_collection(self, project_id: str, collection_id: str) -> dict | None:
         """Return one collection and its saved requests, scoped to its project."""
@@ -2051,8 +2080,13 @@ class Database:
             )
             return collection_id
 
+    PROJECT_SECTIONS = frozenset({
+        "endpoints", "collections", "collection_names", "environments", "test_cases",
+        "general_case_collections", "test_runs", "test_case_revisions", "executions",
+    })
+
     def get_project(self, project_id: str) -> dict | None:
-        """Fetch the project and its ordered child data from PostgreSQL.
+        """Fetch the project and all of its ordered child data from PostgreSQL.
 
         Args:
             project_id (str): Project identifier to load.
@@ -2060,13 +2094,32 @@ class Database:
         Returns:
             dict | None: Project aggregate with canonical generation order, or None if absent.
         """
+        return self.get_project_parts(project_id, None)
+
+    def get_project_parts(self, project_id: str, sections: set[str] | None) -> dict | None:
+        """Fetch project metadata plus only the named child sections.
+
+        ``get_project`` reads every endpoint, case, revision and execution
+        (with full payloads); most routes need one or two of those. Sections
+        are the keys of the full aggregate, plus ``collection_names``, which
+        returns ``collections`` as ``{id, name}`` rows without their requests.
+
+        Args:
+            project_id (str): Project identifier to load.
+            sections (set[str] | None): Sections to include; None means all
+                (``collection_names`` is then ignored in favour of full collections).
+
+        Returns:
+            dict | None: The partial aggregate, or None if the project is absent.
+        """
+        wanted = set(self.PROJECT_SECTIONS - {"collection_names"}) if sections is None else set(sections)
         with self.session() as connection:
             project = _execute(connection, "SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
             if not project:
                 return None
             result = dict(project)
             result.pop("is_default", None)
-            result["endpoints"] = [
+            result["endpoints"] = [] if "endpoints" not in wanted else [
                 {
                     **self._decode(row["payload_json"]),
                     "folder_id": row["folder_id"],
@@ -2098,7 +2151,11 @@ class Database:
             )
             result["generation_order_ids"] = generation_order
             result["collections"] = []
-            for collection_row in _execute(
+            if "collection_names" in wanted and "collections" not in wanted:
+                result["collections"] = [dict(row) for row in _execute(
+                    connection, "SELECT id,name FROM collections WHERE project_id=? ORDER BY ordinal,id", (project_id,),
+                ).fetchall()]
+            for collection_row in [] if "collections" not in wanted else _execute(
                 connection,
                 "SELECT * FROM collections WHERE project_id=? ORDER BY ordinal,id",
                 (project_id,),
@@ -2134,7 +2191,7 @@ class Database:
                     )
                 ]
                 result["collections"].append(collection)
-            result["environments"] = [
+            result["environments"] = [] if "environments" not in wanted else [
                 {
                     "id": row["id"],
                     "project_id": row["project_id"],
@@ -2150,19 +2207,19 @@ class Database:
                     (project_id,),
                 )
             ]
-            result["test_cases"] = [
+            result["test_cases"] = [] if "test_cases" not in wanted else [
                 self._decode(row["payload_json"])
                 for row in _execute(connection,
                     "SELECT payload_json FROM test_cases WHERE project_id = ? ORDER BY ordinal, id",
                     (project_id,),
                 )
             ]
-            result["general_case_collections"] = [dict(row) for row in _execute(
+            result["general_case_collections"] = [] if "general_case_collections" not in wanted else [dict(row) for row in _execute(
                 connection,
                 "SELECT id,name,created_at FROM general_case_collections WHERE project_id=? ORDER BY LOWER(name),id",
                 (project_id,),
             ).fetchall()]
-            result["test_runs"] = [
+            result["test_runs"] = [] if "test_runs" not in wanted else [
                 self._decode_test_run(row)
                 for row in _execute(
                     connection,
@@ -2170,14 +2227,14 @@ class Database:
                     (project_id,),
                 )
             ]
-            result["test_case_revisions"] = [
+            result["test_case_revisions"] = [] if "test_case_revisions" not in wanted else [
                 self._decode_revision(row) for row in _execute(
                     connection,
                     "SELECT * FROM test_case_revisions WHERE project_id=? ORDER BY ordinal,id",
                     (project_id,),
                 )
             ]
-            result["executions"] = [
+            result["executions"] = [] if "executions" not in wanted else [
                 {**self._decode(row["payload_json"]), "execution_id": row["id"], "created_at": row["created_at"]}
                 for row in _execute(connection,
                     "SELECT id,created_at,payload_json FROM executions WHERE project_id = ? ORDER BY created_at, id",
@@ -2565,6 +2622,60 @@ class Database:
             ).fetchall()
         return [self._decode(row["payload_json"]) for row in rows]
 
+    def get_workspace_record(self, project_id: str, record_type: str, record_id: str) -> dict | None:
+        """Return one workflow record by primary key.
+
+        Args:
+            project_id (str): Owning project.
+            record_type (str): Workspace record type, such as ``test-execution-runs``.
+            record_id (str): Record ID.
+
+        Returns:
+            dict | None: The record, or None when it does not exist.
+        """
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT payload_json FROM project_workspace_records WHERE project_id=? AND record_type=? AND id=?",
+                (project_id, record_type, record_id),
+            ).fetchone()
+        return self._decode(row["payload_json"]) if row else None
+
+    def list_execution_run_summaries(self, project_id: str) -> list[dict] | None:
+        """List test runs without the heavy parts, newest first.
+
+        Case snapshots and automation outcomes (with step results and response
+        bodies) are reduced in PostgreSQL to the fields run summaries need:
+        each snapshot's name, kind and flow flag, and each outcome's case,
+        status and manual flag.
+
+        Args:
+            project_id (str): Owning project.
+
+        Returns:
+            list[dict] | None: Slim run records, or None for an unknown project.
+        """
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(connection,
+                "SELECT (payload_json::jsonb - 'case_snapshots' - 'outcomes') "
+                "|| jsonb_build_object("
+                "  'case_snapshots', COALESCE((SELECT jsonb_object_agg(key, jsonb_strip_nulls(jsonb_build_object("
+                "      'name', value->'name', 'case_kind', value->'case_kind', 'is_flow', value->'is_flow')))"
+                "    FROM jsonb_each(CASE WHEN jsonb_typeof(payload_json::jsonb->'case_snapshots')='object' "
+                "      THEN payload_json::jsonb->'case_snapshots' ELSE '{}'::jsonb END)), '{}'::jsonb),"
+                "  'outcomes', COALESCE((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object("
+                "      'test_case_id', value->'test_case_id', 'status', value->'status',"
+                "      'manual_result', value->'manual_result', 'failure_reason', value->'failure_reason')))"
+                "    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(payload_json::jsonb->'outcomes')='array' "
+                "      THEN payload_json::jsonb->'outcomes' ELSE '[]'::jsonb END)), '[]'::jsonb)"
+                ") AS payload_json "
+                "FROM project_workspace_records WHERE project_id=? AND record_type='test-execution-runs' "
+                "ORDER BY updated_at DESC,id",
+                (project_id,),
+            ).fetchall()
+        return [self._decode(row["payload_json"]) for row in rows]
+
     def list_workspace_records_matching(
         self, project_id: str, record_type: str, field: str, value: str,
     ) -> list[dict] | None:
@@ -2896,6 +3007,31 @@ class Database:
             return None
         testcase = self._decode(row["payload_json"])
         return (str(row["project_id"]), testcase) if isinstance(testcase, dict) else None
+
+    def find_test_cases(self, project_id: str, test_case_ids: list[str]) -> dict[str, dict]:
+        """Load many test cases of one project in a single query.
+
+        Args:
+            project_id (str): Owning project.
+            test_case_ids (list[str]): Case IDs to load.
+
+        Returns:
+            dict[str, dict]: ``{case_id: case}`` for the IDs that exist.
+        """
+        ids = [str(item) for item in dict.fromkeys(test_case_ids or [])]
+        if not ids:
+            return {}
+        with self.session() as connection:
+            rows = _execute(connection,
+                "SELECT id,payload_json FROM test_cases WHERE project_id=? AND id = ANY(?)",
+                (project_id, ids),
+            ).fetchall()
+        found = {}
+        for row in rows:
+            case = self._decode(row["payload_json"])
+            if isinstance(case, dict):
+                found[str(row["id"])] = case
+        return found
 
     def append_execution(self, project_id: str, test_case_id: str, result: dict) -> None:
         """Persist an execution result with a creation timestamp."""
@@ -4008,10 +4144,28 @@ class Database:
             }
 
     def delete_user(self, user_id: str) -> bool:
-        """Delete a user account by ID."""
+        """Delete a user account by ID and revoke its refresh tokens in the same transaction."""
         with self.session() as connection:
+            _execute(connection,
+                "UPDATE auth_refresh_tokens SET revoked=TRUE WHERE revoked=FALSE "
+                "AND username=(SELECT username FROM users WHERE id=?)",
+                (user_id,),
+            )
             cur = _execute(connection, "DELETE FROM users WHERE id=?", (user_id,))
             return cur.rowcount > 0
+
+    def revoke_user_refresh_tokens(self, username: str) -> int:
+        """Revoke every live refresh token of one account, ending its sessions at next refresh.
+
+        Returns:
+            int: Number of tokens revoked.
+        """
+        with self.session() as connection:
+            cur = _execute(connection,
+                "UPDATE auth_refresh_tokens SET revoked=TRUE WHERE username=? AND revoked=FALSE",
+                (username,),
+            )
+            return cur.rowcount or 0
 
     def get_user_project_role(self, project_id: str, user_id: str) -> str | None:
         """Return a user's ACL role ('owner', 'editor', 'viewer') on a project, or None."""

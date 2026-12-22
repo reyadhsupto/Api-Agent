@@ -410,5 +410,6 @@ class ExecutionResult(BaseModel):
     response_status: Optional[int]
     response_headers: dict
     response_body: Optional[str]
+    response_body_truncated: bool = False
     latency_ms: float
     assertion_detail: str

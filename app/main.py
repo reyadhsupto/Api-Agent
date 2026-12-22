@@ -13,6 +13,7 @@ import csv
 import copy
 import difflib
 import io
+import ipaddress
 import logging
 import os
 import re
@@ -29,6 +30,9 @@ from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exception_handlers import http_exception_handler
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.schemas import (
     AuthLoginRequest,
@@ -102,16 +106,59 @@ from app.executor import (
 # Load environment variables from .env file
 load_dotenv()
 from app.storage import Database
+from app.outbound import OutboundBlocked, guarded_request, read_body, validate_outbound_url
+from app.quota import LLMQuotaExceeded, reset_current_user as reset_llm_quota_user, set_current_user as set_llm_quota_user
 
 logger = logging.getLogger(__name__)
 
 
+def _max_upload_bytes() -> int:
+    """Return the largest multipart upload accepted, in bytes.
+
+    Reads MAX_UPLOAD_BYTES; the default is 25 MB for all files in one request.
+
+    Returns:
+        int: Byte limit for the files in one multipart request.
+    """
+    try:
+        value = int(os.getenv("MAX_UPLOAD_BYTES", "").strip())
+    except ValueError:
+        value = 0
+    return value if value > 0 else 25 * 1024 * 1024
+
+
+def _upload_too_large(limit: int) -> HTTPException:
+    """Build the 413 error returned when uploads exceed the limit.
+
+    Args:
+        limit (int): The configured limit in bytes.
+
+    Returns:
+        HTTPException: A 413 with a readable size.
+    """
+    return HTTPException(
+        status_code=413,
+        detail=f"Uploaded files are larger than this server accepts ({limit // (1024 * 1024)} MB).",
+    )
+
+
 async def _read_http_payload(http_request: Request) -> tuple[dict, dict]:
-    """Read JSON or transient multipart-envelope request data and file bytes."""
+    """Read JSON or transient multipart-envelope request data and file bytes.
+
+    Multipart uploads are held in memory while the request is sent, so their
+    combined size is capped by MAX_UPLOAD_BYTES (413 when exceeded).
+    """
     if "multipart/form-data" not in (http_request.headers.get("content-type") or "").lower():
         payload = await http_request.json()
         return (payload if isinstance(payload, dict) else {}), {}
-    form = await http_request.form()
+    limit = _max_upload_bytes()
+    try:
+        declared = int(http_request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > limit + 1024 * 1024:
+        raise _upload_too_large(limit)
+    form = await http_request.form(max_files=50, max_fields=200)
     raw = form.get("request")
     if not isinstance(raw, str):
         raise HTTPException(status_code=422, detail="Multipart request is missing its JSON request field.")
@@ -120,10 +167,20 @@ async def _read_http_payload(http_request: Request) -> tuple[dict, dict]:
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=422, detail="Multipart request metadata is invalid JSON.") from exc
     files = {}
+    total = 0
     for name, item in form.multi_items():
         if name.startswith("upload_") and hasattr(item, "read") and hasattr(item, "filename"):
+            chunks = []
+            while True:
+                chunk = await item.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise _upload_too_large(limit)
+                chunks.append(chunk)
             files[name.removeprefix("upload_")] = (
-                item.filename or "upload.bin", await item.read(), item.content_type or "application/octet-stream",
+                item.filename or "upload.bin", b"".join(chunks), item.content_type or "application/octet-stream",
             )
     return (payload if isinstance(payload, dict) else {}), files
 
@@ -282,7 +339,7 @@ def _retrieved_project_context(project_id: str, query: str) -> tuple[list[dict],
     """Return the project page and lexically relevant Hub pages and endpoints."""
     pages = database.list_knowledge_hub_scopes(project_id) or []
     pages = [item for item in pages if item.get("scope_type") != "legacy" and item.get("current_content")]
-    project = database.get_project(project_id) or {}
+    project = _load_project(project_id, "endpoints", "collection_names") or {}
     stop_words = {
         "about", "after", "also", "and", "are", "can", "could", "does", "for", "from",
         "have", "help", "how", "into", "message", "please", "request", "sent", "show",
@@ -539,7 +596,7 @@ def _record_generation_activity(
 ) -> dict | None:
     """Persist the generation input, outcome, and a comparable project snapshot."""
     coverage_summary = _finalize_coverage_summary(test_cases, trace)
-    endpoint_snapshot = _project_endpoint_snapshot(database.get_project(project_id))
+    endpoint_snapshot = _project_endpoint_snapshot(_load_project(project_id, "endpoints", "collection_names"))
     record = getattr(database, "record_generation_activity", None)
     if not callable(record):
         return None
@@ -667,7 +724,7 @@ def _load_generation_examples(
     """
     if not example_ids:
         return []
-    project = project or database.get_project(project_id)
+    project = project or _load_project(project_id, "test_cases")
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     cases_by_id = {str(case.get("id")): case for case in project.get("test_cases", [])}
@@ -685,14 +742,6 @@ def _load_generation_examples(
             detail=f"Superseded test case(s) cannot be used as examples: {', '.join(superseded)}",
         )
     return [cases_by_id[case_id] for case_id in dict.fromkeys(example_ids)]
-
-
-def _get_current_project() -> dict:
-    """Get the current project or raise 404."""
-    project = database.get_project(database.current_project_id())
-    if not project:
-        raise HTTPException(status_code=404, detail="No project selected. Create or select a project first.")
-    return project
 
 
 def _enabled_values(values) -> dict:
@@ -872,7 +921,7 @@ def _assign_case_numbers(project_id: str | None, test_cases: list[dict]) -> list
     """Prefix generated test case names with <ABBR>_TC_<NNN> if not already numbered."""
     if not project_id or not test_cases:
         return test_cases
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "test_cases")
     if not project:
         return test_cases
     abbr = _project_abbreviation(project.get("name", ""))
@@ -899,13 +948,15 @@ def _assign_case_numbers(project_id: str | None, test_cases: list[dict]) -> list
 
 
 def _validate_outbound_url(url: str) -> None:
-    """Reject non-HTTP(S) schemes and cloud metadata endpoints to prevent SSRF."""
-    parsed = urlsplit(str(url or "").strip())
-    if parsed.scheme.lower() not in {"http", "https"}:
-        raise HTTPException(status_code=422, detail="Only http:// and https:// URLs are allowed.")
-    host = (parsed.hostname or "").lower()
-    if host in {"169.254.169.254", "metadata.google.internal", "metadata.goog"}:
-        raise HTTPException(status_code=422, detail="Requests to cloud metadata endpoints are blocked.")
+    """Reject URLs this server must not request, as a 422.
+
+    See ``app.outbound`` for the rules: http(s) only, no link-local or cloud
+    metadata addresses, and any networks the operator blocks.
+    """
+    try:
+        validate_outbound_url(url)
+    except OutboundBlocked as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _resolve_project_variables(project_id: str | None, collection_id: str | None = None) -> dict[str, object]:
@@ -932,6 +983,19 @@ def _resolve_project_variables(project_id: str | None, collection_id: str | None
                     merged[str(row["key"]).strip()] = row.get("value")
             break
     return merged
+
+
+def _load_project(project_id: str | None, *sections: str) -> dict | None:
+    """Load a project with only the named sections (see ``Database.get_project_parts``).
+
+    Repositories without partial loads (test doubles) return the full project.
+    """
+    if not project_id:
+        return None
+    loader = getattr(database, "get_project_parts", None)
+    if callable(loader):
+        return loader(project_id, set(sections))
+    return database.get_project(project_id)
 
 
 def _project_exists(project_id: str) -> bool:
@@ -1035,9 +1099,24 @@ def _merge_revision_requirements(
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """Bootstrap the super_admin user on startup and close DB pool on shutdown."""
+    # Sync routes, background generation jobs and run automation share one
+    # thread pool. Its default of 40 threads fills up with slow LLM calls, after
+    # which even quick requests wait. THREADPOOL_SIZE raises it (default 100).
+    try:
+        import anyio.to_thread
+        anyio.to_thread.current_default_thread_limiter().total_tokens = max(
+            10, int(os.getenv("THREADPOOL_SIZE", "100") or 100))
+    except (ImportError, ValueError):
+        logger.warning("THREADPOOL_SIZE is not a whole number; keeping the default thread pool.")
     try:
         username, password, _ = configured_credentials()
-        database.ensure_bootstrap_super_admin(username, hash_password(password))
+        boot = database.ensure_bootstrap_super_admin(username, hash_password(password))
+        if os.getenv("AUTH_RESET_BOOTSTRAP_PASSWORD", "").strip().lower() in {"1", "true", "yes"}:
+            # Explicit recovery: reset the bootstrap admin to the configured password
+            # and end its sessions. Unset the variable again after one start.
+            database.update_user(boot["id"], password_hash=hash_password(password))
+            database.revoke_user_refresh_tokens(username)
+            logger.warning("Bootstrap super_admin password was reset from AUTH_PASSWORD.")
     except Exception as exc:  # pragma: no cover - startup resilience if DB not yet ready
         logger.warning("Bootstrap super_admin skipped during startup: %s", exc)
     yield
@@ -1048,13 +1127,19 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="Api-Agent", version="0.1.0", lifespan=_lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The browser reaches the API through the Next.js same-origin proxy, so no
+# cross-origin access is needed by default. List extra origins, comma
+# separated, in CORS_ALLOW_ORIGINS. Bearer tokens are not cookies, so
+# credentials are never allowed cross-origin.
+_CORS_ORIGINS = [item.strip() for item in os.getenv("CORS_ALLOW_ORIGINS", "").split(",") if item.strip()]
+if _CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
+    )
 
 _ACL_ROLE_LEVEL = {"viewer": 1, "editor": 2, "owner": 3}
 _PROJECT_PATH_RE = re.compile(r"^/api/v1/projects/([^/]+)(?:/|$)")
@@ -1066,6 +1151,56 @@ def _require_super_admin(request: Request) -> dict:
     if not user or user.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Super admin privileges required.")
     return user
+
+
+# --- Short-lived cache for the middleware's per-request account lookups (P2).
+# Every API call needs the user record and, for project paths, the caller's
+# project role. Holding them for a few seconds saves two database round trips
+# per request. Any write that can change an account or membership clears the
+# cache in this process (see _AUTH_CACHE_WRITE_PATHS); other workers see the
+# change within AUTH_CACHE_SECONDS. Set AUTH_CACHE_SECONDS=0 to turn it off.
+_AUTH_CACHE: dict[tuple, tuple[float, object]] = {}
+_AUTH_CACHE_GUARD = threading.Lock()
+_AUTH_CACHE_WRITE_PATHS = re.compile(
+    r"^/api/v1/(admin/|auth/change-password|projects/?$|projects/[^/]+/?$|projects/[^/]+/members)"
+)
+
+
+def _auth_cache_seconds() -> float:
+    """Return how long account lookups stay cached; 0 disables the cache."""
+    try:
+        return max(0.0, float(os.getenv("AUTH_CACHE_SECONDS", "5")))
+    except ValueError:
+        return 5.0
+
+
+def _cached_auth_lookup(key: tuple, load):
+    """Return a cached lookup result, calling ``load`` on a miss or expiry.
+
+    The repository object is part of the key, so swapping it (tests) never
+    serves another repository's answers.
+    """
+    ttl = _auth_cache_seconds()
+    if ttl <= 0:
+        return load()
+    full_key = (id(database), *key)
+    now = time.monotonic()
+    with _AUTH_CACHE_GUARD:
+        hit = _AUTH_CACHE.get(full_key)
+        if hit and hit[0] > now:
+            return hit[1]
+    value = load()
+    with _AUTH_CACHE_GUARD:
+        if len(_AUTH_CACHE) > 10000:
+            _AUTH_CACHE.clear()
+        _AUTH_CACHE[full_key] = (now + ttl, value)
+    return value
+
+
+def _invalidate_auth_cache() -> None:
+    """Forget every cached account and membership lookup in this process."""
+    with _AUTH_CACHE_GUARD:
+        _AUTH_CACHE.clear()
 
 
 @app.middleware("http")
@@ -1084,20 +1219,17 @@ async def require_project_api_auth(request: Request, call_next):
         claims = validate_access_token_claims(token) if scheme.lower() == "bearer" else None
         if not claims:
             return JSONResponse({"detail": "Authentication required or access token expired."}, status_code=401)
-        if not claims.get("role") or not claims.get("user_id"):
-            user_rec = database.get_user_by_username(claims["username"])
-            if user_rec:
-                claims["user_id"] = user_rec["id"]
-                claims["role"] = user_rec["role"]
-            else:
-                try:
-                    boot_user, _, _ = configured_credentials()
-                    if claims["username"] == boot_user:
-                        claims["role"] = "super_admin"
-                except RuntimeError:
-                    pass
-            if not claims.get("role"):
-                claims["role"] = "user"
+        # The token proves who the caller is; the account decides what they may do.
+        # Reading it on every request means a deleted, disabled, or demoted account
+        # loses access at once instead of when its token expires.
+        username = claims["username"]
+        user_rec = await run_in_threadpool(
+            _cached_auth_lookup, ("user", username), lambda: database.get_user_by_username(username),
+        )
+        if not user_rec or not user_rec.get("is_active", True):
+            return JSONResponse({"detail": "Your session has ended. Sign in again."}, status_code=401)
+        claims["user_id"] = str(user_rec["id"])
+        claims["role"] = str(user_rec.get("role") or "user")
         request.state.auth_username = claims["username"]
         request.state.auth_user = claims
         if path.startswith("/api/v1/admin/") and claims.get("role") != "super_admin":
@@ -1105,12 +1237,12 @@ async def require_project_api_auth(request: Request, call_next):
         match = _PROJECT_PATH_RE.match(path)
         if match:
             project_id = match.group(1)
-            if project_id not in {"current"} and claims.get("role") != "super_admin":
-                user_id = claims.get("user_id") or ""
-                if not user_id:
-                    user_rec = database.get_user_by_username(claims["username"])
-                    user_id = user_rec["id"] if user_rec else ""
-                member_role = database.get_user_project_role(project_id, user_id) if user_id else None
+            if claims.get("role") != "super_admin":
+                user_id = claims["user_id"]
+                member_role = await run_in_threadpool(
+                    _cached_auth_lookup, ("role", project_id, user_id),
+                    lambda: database.get_user_project_role(project_id, user_id),
+                )
                 if not member_role:
                     return JSONResponse({"detail": "You do not have access to this project."}, status_code=403)
                 required = "viewer" if request.method in {"GET", "HEAD"} else "editor"
@@ -1118,10 +1250,66 @@ async def require_project_api_auth(request: Request, call_next):
                     required = "owner"
                 if _ACL_ROLE_LEVEL.get(member_role, 0) < _ACL_ROLE_LEVEL[required]:
                     return JSONResponse({"detail": f"Project {required} access required."}, status_code=403)
+        # LLM calls made while serving this request (and its background tasks,
+        # which copy this context) count against this user's hourly limit.
+        quota_token = set_llm_quota_user(claims["username"])
+        try:
+            return await call_next(request)
+        finally:
+            reset_llm_quota_user(quota_token)
+            if request.method not in {"GET", "HEAD", "OPTIONS"} and _AUTH_CACHE_WRITE_PATHS.match(path):
+                _invalidate_auth_cache()
     return await call_next(request)
 
 
-def _issue_auth_tokens(username: str, user_id: str = "", role: str = "super_admin") -> dict:
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_with_quota(request: Request, exc: StarletteHTTPException):
+    """Return 429 when a route's error was caused by the LLM call limit.
+
+    Routes wrap LLM failures as 502s (``raise HTTPException(...) from exc``).
+    When the cause is the per-user limit, the caller should see 429 with
+    Retry-After instead, so it waits rather than treating the provider as down.
+    """
+    cause = exc.__cause__
+    if isinstance(cause, LLMQuotaExceeded):
+        return JSONResponse(
+            {"detail": str(cause)}, status_code=429, headers={"Retry-After": str(cause.retry_after)},
+        )
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(LLMQuotaExceeded)
+async def _llm_quota_exceeded(request: Request, exc: LLMQuotaExceeded):
+    """Return 429 when the LLM call limit error reaches FastAPI unwrapped."""
+    return JSONResponse({"detail": str(exc)}, status_code=429, headers={"Retry-After": str(exc.retry_after)})
+
+
+def _require_project_access(http_request: Request | None, project_id: str | None, required: str = "viewer") -> None:
+    """Check the caller's project role on routes that take ``project_id`` from the body.
+
+    The middleware only guards paths under ``/api/v1/projects/{id}``. Routes
+    that name a project in their payload call this instead. Super admins
+    pass. Direct calls without a request (unit tests) are not checked.
+
+    Args:
+        http_request: The current request, carrying the authenticated user.
+        project_id: Project the route will read or change.
+        required: ``viewer`` to read, ``editor`` to change.
+
+    Raises:
+        HTTPException: 403 when the caller lacks the role on that project.
+    """
+    if http_request is None or not project_id:
+        return
+    user = getattr(http_request.state, "auth_user", None) or {}
+    if user.get("role") == "super_admin":
+        return
+    member_role = database.get_user_project_role(project_id, user.get("user_id") or "") if user.get("user_id") else None
+    if _ACL_ROLE_LEVEL.get(member_role or "", 0) < _ACL_ROLE_LEVEL[required]:
+        raise HTTPException(status_code=403, detail="You do not have access to this project.")
+
+
+def _issue_auth_tokens(username: str, user_id: str = "", role: str = "user") -> dict:
     """Create access and refresh credentials and persist the refresh-token hash."""
     access_token, access_expires_at = create_access_token(username, user_id=user_id, role=role)
     refresh_token = new_refresh_token()
@@ -1140,25 +1328,99 @@ def _issue_auth_tokens(username: str, user_id: str = "", role: str = "super_admi
     }
 
 
+# --- Login throttling (S6). In-process, which matches the single-worker deployment.
+_LOGIN_WINDOW_SECONDS = 15 * 60
+_LOGIN_MAX_FAILURES = int(os.getenv("AUTH_MAX_LOGIN_FAILURES", "5") or 5)
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+_LOGIN_GUARD = threading.Lock()
+
+
+def _login_keys(username: str, client: str) -> list[str]:
+    """Return the throttle keys for one attempt: the account and the client address."""
+    return [f"user:{username.casefold()}", f"ip:{client}"]
+
+
+def _check_login_allowed(username: str, client: str) -> None:
+    """Refuse a login while the account or client has too many recent failures.
+
+    Raises:
+        HTTPException: 429 with a Retry-After header.
+    """
+    now = time.time()
+    with _LOGIN_GUARD:
+        for key in _login_keys(username, client):
+            recent = [stamp for stamp in _LOGIN_FAILURES.get(key, []) if now - stamp < _LOGIN_WINDOW_SECONDS]
+            _LOGIN_FAILURES[key] = recent
+            limit = _LOGIN_MAX_FAILURES * (4 if key.startswith("ip:") else 1)
+            if len(recent) >= limit:
+                wait = int(_LOGIN_WINDOW_SECONDS - (now - recent[0])) + 1
+                raise HTTPException(status_code=429, detail="Too many failed sign-in attempts. Try again later.",
+                                    headers={"Retry-After": str(wait)})
+
+
+def _note_login_failure(username: str, client: str) -> None:
+    """Record one failed login for the account and the client address."""
+    now = time.time()
+    with _LOGIN_GUARD:
+        for key in _login_keys(username, client):
+            _LOGIN_FAILURES.setdefault(key, []).append(now)
+
+
+def _clear_login_failures(username: str, client: str) -> None:
+    """Forget the account's failures after a successful login."""
+    with _LOGIN_GUARD:
+        _LOGIN_FAILURES.pop(_login_keys(username, client)[0], None)
+
+
+def _client_address(http_request: Request | None) -> str:
+    """Return the caller's address for login throttling.
+
+    X-Forwarded-For is trusted only when the socket peer is on loopback or a
+    private network, which is where the web proxy runs. A caller reaching the
+    backend directly cannot pick its own throttle key by sending that header.
+    """
+    if http_request is None:
+        return "unknown"
+    peer = http_request.client.host if http_request.client else ""
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+        trusted_proxy = peer_ip.is_loopback or peer_ip.is_private
+    except ValueError:
+        trusted_proxy = False
+    if trusted_proxy:
+        forwarded = (http_request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return peer or "unknown"
+
+
 @app.post("/api/v1/auth/login")
-def auth_login(request: AuthLoginRequest) -> dict:
-    """Authenticate a local or RBAC user and issue a token pair."""
+def auth_login(request: AuthLoginRequest, http_request: Request = None) -> dict:
+    """Authenticate a local or RBAC user and issue a token pair.
+
+    Five failures for one account (or twenty from one address) within 15
+    minutes block further attempts until the window passes.
+    """
     try:
         username = request.username.strip()
+        client = _client_address(http_request)
+        _check_login_allowed(username, client)
         user = database.get_user_by_username(username)
         if user:
             if not user.get("is_active", True):
                 raise HTTPException(status_code=403, detail="User account is disabled.")
             if not verify_password(request.password, user["password_hash"]):
-                # Also allow bootstrap env password update for super_admin if env changed
-                if user.get("role") == "super_admin" and verify_credentials(username, request.password):
-                    database.update_user(user["id"], password_hash=hash_password(request.password))
-                else:
-                    raise HTTPException(status_code=401, detail="Invalid username or password.")
+                _note_login_failure(username, client)
+                raise HTTPException(status_code=401, detail="Invalid username or password.")
+            _clear_login_failures(username, client)
             return _issue_auth_tokens(user["username"], user_id=user["id"], role=user["role"])
+        # AUTH_USERNAME/AUTH_PASSWORD only create the first admin account. Once it
+        # exists, its own password applies (see AUTH_RESET_BOOTSTRAP_PASSWORD).
         if not verify_credentials(username, request.password):
+            _note_login_failure(username, client)
             raise HTTPException(status_code=401, detail="Invalid username or password.")
         boot = database.ensure_bootstrap_super_admin(username, hash_password(request.password))
+        _clear_login_failures(username, client)
         return _issue_auth_tokens(boot["username"], user_id=boot["id"], role=boot["role"])
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1174,7 +1436,14 @@ async def preview_contract_upload(
     raw = await file.read(5_000_001)
     if len(raw) > 5_000_000:
         raise HTTPException(status_code=413, detail="Contract content exceeds the 5 MB import limit.")
-    filename = file.filename or "uploaded-document"
+    # PDF/DOCX parsing and LLM extraction are slow and blocking; keep them off the event loop.
+    return await run_in_threadpool(
+        _preview_contract_bytes, raw, file.filename or "uploaded-document", format_hint, base_url,
+    )
+
+
+def _preview_contract_bytes(raw: bytes, filename: str, format_hint: str, base_url: str) -> dict:
+    """Extract text from an uploaded documentation file and return endpoint previews."""
     suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     try:
         if suffix == "pdf":
@@ -1246,10 +1515,15 @@ def auth_refresh(request: AuthRefreshRequest) -> dict:
     if not username:
         raise HTTPException(status_code=401, detail="Refresh token is invalid, expired, or already used.")
     user = database.get_user_by_username(username)
-    if user and not user.get("is_active", True):
+    if not user:
+        # The account was deleted. Never fall back to a default role.
+        database.revoke_refresh_token(refresh_token_hash(new_refresh))
+        raise HTTPException(status_code=401, detail="Refresh token is invalid, expired, or already used.")
+    if not user.get("is_active", True):
+        database.revoke_refresh_token(refresh_token_hash(new_refresh))
         raise HTTPException(status_code=403, detail="User account is disabled.")
-    user_id = user["id"] if user else ""
-    role = user["role"] if user else "super_admin"
+    user_id = user["id"]
+    role = user["role"]
     access, access_expiry = create_access_token(username, user_id=user_id, role=role)
     return {
         "access_token": access,
@@ -1301,20 +1575,18 @@ def auth_change_password(request: Request, body: dict) -> dict:
         raise HTTPException(status_code=422, detail="Current password, new password, and confirmation are required.")
     if new_password != confirm_password:
         raise HTTPException(status_code=422, detail="New password and confirmation do not match.")
-    if len(new_password) < 6:
-        raise HTTPException(status_code=422, detail="New password must be at least 6 characters.")
+    if len(new_password) < 8:
+        raise HTTPException(status_code=422, detail="New password must be at least 8 characters.")
 
     user = database.get_user_by_username(username)
     if user:
         if not verify_password(current_password, user["password_hash"]):
             raise HTTPException(status_code=401, detail="Current password is incorrect.")
         database.update_user(user["id"], password_hash=hash_password(new_password))
-        return {"changed": True}
-
-    if not verify_credentials(username, current_password):
-        raise HTTPException(status_code=401, detail="Current password is incorrect.")
-    database.ensure_bootstrap_super_admin(username, hash_password(new_password))
-    return {"changed": True}
+        # End every session, including this one: sign in again with the new password.
+        database.revoke_user_refresh_tokens(user["username"])
+        return {"changed": True, "signed_out": True}
+    raise HTTPException(status_code=401, detail="Your session has ended. Sign in again.")
 
 
 @app.get("/api/v1/auth/profile")
@@ -1371,8 +1643,8 @@ def admin_create_user(request: Request, body: dict) -> dict:
     username = str(body.get("username") or "").strip()
     password = str(body.get("password") or "")
     role = str(body.get("role") or "user").strip()
-    if not username or len(password) < 6:
-        raise HTTPException(status_code=422, detail="Username and a password of at least 6 characters are required.")
+    if not username or len(password) < 8:
+        raise HTTPException(status_code=422, detail="Username and a password of at least 8 characters are required.")
     try:
         return database.create_user(username, hash_password(password), role=role)
     except ValueError as exc:
@@ -1384,7 +1656,11 @@ def admin_update_user(request: Request, user_id: str, body: dict) -> dict:
     """Update a user's role, active status, or password (super_admin only)."""
     _require_super_admin(request)
     password = body.get("password")
+    if isinstance(password, str) and password and len(password) < 8:
+        raise HTTPException(status_code=422, detail="Password must be at least 8 characters.")
     pw_hash = hash_password(str(password)) if isinstance(password, str) and password else None
+    before = next((item for item in database.list_users() or [] if str(item.get("id")) == user_id), None) \
+        if callable(getattr(database, "list_users", None)) else None
     updated = database.update_user(
         user_id,
         role=body.get("role"),
@@ -1393,6 +1669,11 @@ def admin_update_user(request: Request, user_id: str, body: dict) -> dict:
     )
     if not updated:
         raise HTTPException(status_code=404, detail="User not found.")
+    changed_access = pw_hash or not updated.get("is_active", True) or (before and before.get("role") != updated.get("role"))
+    if changed_access:
+        # The middleware already applies the new role or status per request;
+        # revoking refresh tokens ends sessions that should not continue.
+        database.revoke_user_refresh_tokens(updated.get("username") or (before or {}).get("username") or "")
     return updated
 
 
@@ -1595,6 +1876,14 @@ def admin_delete_static_page(request: Request, page_id: str) -> dict:
     return {"deleted": True}
 
 
+# Static pages are admin-written HTML. The sandbox gives them an opaque origin
+# even when opened directly, so their scripts cannot call the API as the viewer.
+_STATIC_PAGE_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups",
+}
+
+
 @app.get("/api/v1/static-pages/{slug}")
 def get_static_page(request: Request, slug: str) -> HTMLResponse:
     """Serve one static HTML page from DB (or filesystem fallback) with project ACL enforcement."""
@@ -1611,10 +1900,7 @@ def get_static_page(request: Request, slug: str) -> HTMLResponse:
             allowed = {p["id"] for p in database.list_projects_for_user(user_id, False)}
             if not any(pid in allowed for pid in pids):
                 raise HTTPException(status_code=403, detail="You do not have access to this page.")
-        return HTMLResponse(
-            content=db_page["html_content"],
-            headers={"X-Content-Type-Options": "nosniff"},
-        )
+        return HTMLResponse(content=db_page["html_content"], headers=_STATIC_PAGE_HEADERS)
 
     pages = _discover_static_pages()
     match = next((p for p in pages if p["slug"] == slug), None)
@@ -1631,10 +1917,7 @@ def get_static_page(request: Request, slug: str) -> HTMLResponse:
         raise HTTPException(status_code=403, detail="Invalid static page path.")
     with open(target, "r", encoding="utf-8") as handle:
         html = handle.read()
-    return HTMLResponse(
-        content=html,
-        headers={"X-Content-Type-Options": "nosniff"},
-    )
+    return HTMLResponse(content=html, headers=_STATIC_PAGE_HEADERS)
 
 
 @app.get("/health")
@@ -2736,7 +3019,7 @@ def dismiss_project_knowledge_question(project_id: str, question_id: str) -> dic
 @app.post("/api/v1/projects/{project_id}/test-case-revisions")
 def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest) -> dict:
     """Generate and persist a complete new release suite without changing its baseline."""
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "endpoints", "collection_names", "test_cases")
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     brief_context = _resolve_project_briefs(
@@ -3017,7 +3300,7 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
 @app.post("/api/v1/projects/{project_id}/generation-activity/follow-up")
 def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) -> dict:
     """Create linked refined cases and supersede prior output only after success."""
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "endpoints", "collection_names", "test_cases")
     source = database.get_generation_activity(project_id, request.source_activity_id)
     if not project or not source:
         raise HTTPException(status_code=404, detail="Project or source generation activity not found")
@@ -3309,7 +3592,6 @@ def get_project(project_id: str) -> dict:
     project = database.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    database.set_current_project(project_id)
     return project
 
 
@@ -3319,7 +3601,6 @@ def get_project_summary(project_id: str) -> dict:
     summary = database.get_project_summary(project_id)
     if not summary:
         raise HTTPException(status_code=404, detail="Project not found")
-    database.set_current_project(project_id)
     return summary
 
 
@@ -3339,6 +3620,19 @@ def list_project_executions(project_id: str, limit: int = 5000, offset: int = 0)
     if executions is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return executions
+
+
+@app.get("/api/v1/projects/{project_id}/case-status")
+def list_case_statuses(project_id: str) -> dict:
+    """Return each test case's latest execution status, for status badges.
+
+    Pages that only colour cases by their last outcome use this instead of
+    downloading full execution records.
+    """
+    statuses = database.latest_case_statuses(project_id)
+    if statuses is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"statuses": statuses}
 
 
 @app.put("/api/v1/projects/{project_id}")
@@ -3490,6 +3784,28 @@ def delete_project_test_run(project_id: str, run_id: str) -> dict:
 # Upload bytes live only in this API process while a run is active. They are
 # never persisted, so a restarted API cannot re-run cases that need them.
 _EXECUTION_RUN_FILES: dict[str, dict] = {}
+# When each run's uploads were stored, so a run paused and never resumed does
+# not hold its files forever (RUN_UPLOAD_RETENTION_HOURS, default 24).
+_EXECUTION_RUN_FILES_AT: dict[str, float] = {}
+
+
+def _hold_run_files(run_id: str, files: dict) -> None:
+    """Keep a run's upload bytes in memory and drop any that have expired."""
+    _prune_run_files()
+    _EXECUTION_RUN_FILES[run_id] = files
+    _EXECUTION_RUN_FILES_AT[run_id] = time.monotonic()
+
+
+def _prune_run_files() -> None:
+    """Forget upload bytes held longer than RUN_UPLOAD_RETENTION_HOURS."""
+    try:
+        hours = float(os.getenv("RUN_UPLOAD_RETENTION_HOURS", "24") or 24)
+    except ValueError:
+        hours = 24.0
+    cutoff = time.monotonic() - hours * 3600
+    for run_id in [key for key, stamp in list(_EXECUTION_RUN_FILES_AT.items()) if stamp < cutoff]:
+        _EXECUTION_RUN_FILES.pop(run_id, None)
+        _EXECUTION_RUN_FILES_AT.pop(run_id, None)
 
 # Run records are read-modify-write JSON documents. The background automation
 # job and tester verdicts both write them, so each run has an in-process lock
@@ -3530,12 +3846,35 @@ def _execution_timestamp() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _get_workspace_record(project_id: str, record_type: str, record_id: str | None) -> dict | None:
+    """Return one workspace record by ID with a primary-key read, or None.
+
+    Falls back to scanning the list for repositories without the keyed read
+    (test doubles).
+    """
+    if not record_id:
+        return None
+    get_one = getattr(database, "get_workspace_record", None)
+    if callable(get_one):
+        return get_one(project_id, record_type, str(record_id))
+    return next((item for item in database.list_workspace_records(project_id, record_type) or []
+                 if str(item.get("id")) == str(record_id)), None)
+
+
 def _load_execution_run(project_id: str, run_id: str) -> dict:
     """Return the stored run record without derived fields.
 
     Raises:
         HTTPException: 404 for an unknown project or run.
     """
+    get_one = getattr(database, "get_workspace_record", None)
+    if callable(get_one):
+        run = get_one(project_id, "test-execution-runs", run_id)
+        if run is not None:
+            return run
+        if not _project_exists(project_id):
+            raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(status_code=404, detail="Test run not found")
     rows = database.list_workspace_records(project_id, "test-execution-runs")
     if rows is None:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -3906,8 +4245,34 @@ def _execute_run_case(project_id: str, case_id: str, test_case: dict, run_files:
 async def start_project_execution_run(
     project_id: str, http_request: Request, background_tasks: BackgroundTasks,
 ) -> dict:
-    """Start a backend-owned run from one or more suites and an optional plan."""
+    """Start a backend-owned run from one or more suites and an optional plan.
+
+    Only reading the upload runs on the event loop; the database work runs in
+    the thread pool so a large run does not stall other requests.
+    """
     request, execution_files = await _read_http_payload(http_request)
+    return await run_in_threadpool(
+        _start_execution_run, project_id, request, execution_files, http_request, background_tasks,
+    )
+
+
+def _find_cases(project_id: str, case_ids: list[str]) -> dict[str, dict]:
+    """Load many cases of one project, in one query when the repository supports it."""
+    batch = getattr(database, "find_test_cases", None)
+    if callable(batch):
+        return batch(project_id, case_ids)
+    found = {}
+    for case_id in case_ids:
+        hit = database.find_test_case(case_id, project_id)
+        if hit is not None:
+            found[case_id] = copy.deepcopy(hit[1])
+    return found
+
+
+def _start_execution_run(
+    project_id: str, request: dict, execution_files: dict, http_request: Request, background_tasks: BackgroundTasks,
+) -> dict:
+    """Validate the selection, snapshot its cases and queue automation for a new run."""
     if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     suite_ids = request.get("suite_ids", [])
@@ -3920,8 +4285,7 @@ async def start_project_execution_run(
         raise HTTPException(status_code=404, detail="One or more selected suites were not found.")
     plan = None
     if plan_id:
-        plans = database.list_workspace_records(project_id, "test-plans") or []
-        plan = next((item for item in plans if item.get("id") == plan_id), None)
+        plan = _get_workspace_record(project_id, "test-plans", plan_id)
         if plan is None:
             raise HTTPException(status_code=404, detail="Test Plan not found.")
     ordered_ids = list(dict.fromkeys(
@@ -3930,13 +4294,12 @@ async def start_project_execution_run(
     ))
     if not ordered_ids:
         raise HTTPException(status_code=422, detail="Choose at least one non-empty suite or Test Plan.")
-    snapshots: dict[str, dict] = {}
-    for case_id in ordered_ids:
-        found = database.find_test_case(case_id, project_id)
-        if found is None:
-            raise HTTPException(status_code=409, detail=f"Case {case_id} is no longer available.")
-        _, test_case = found
-        snapshots[case_id] = copy.deepcopy(test_case)
+    found = _find_cases(project_id, ordered_ids)
+    gone = next((case_id for case_id in ordered_ids if case_id not in found), None)
+    if gone is not None:
+        raise HTTPException(status_code=409, detail=f"Case {gone} is no longer available.")
+    # The batch read returns fresh objects, so no deep copy is needed.
+    snapshots: dict[str, dict] = {case_id: found[case_id] for case_id in ordered_ids}
     run_id = str(uuid.uuid4())
     user = getattr(http_request.state, "auth_user", None) or {}
     run = {
@@ -3951,20 +4314,32 @@ async def start_project_execution_run(
     }
     saved = _persist_execution_job(project_id, run)
     if execution_files:
-        _EXECUTION_RUN_FILES[run_id] = execution_files
+        _hold_run_files(run_id, execution_files)
     background_tasks.add_task(_continue_execution_job, project_id, run_id, execution_files)
     return saved
 
 
-def _run_view(project_id: str, run: dict, detailed: bool) -> dict:
-    """Return a run with derived ``summary`` (and ``rows`` and ``bugs`` when detailed)."""
-    bugs = [_normalize_bug(item) for item in _run_bugs(project_id, str(run.get("id")))]
+def _run_view(project_id: str, run: dict, detailed: bool, bugs: list[dict] | None = None) -> dict:
+    """Return a run with derived ``summary`` (and ``rows`` and ``bugs`` when detailed).
+
+    ``bugs`` may be passed in when the caller already loaded them, so a run
+    list costs one bug query instead of one per run.
+    """
+    if bugs is None:
+        bugs = _run_bugs(project_id, str(run.get("id")))
+    bugs = [_normalize_bug(item) for item in bugs]
     lookup = None
     if detailed:
+        # Runs saved before snapshots existed name live cases; read them in one query.
+        snapshots = run.get("case_snapshots") if isinstance(run.get("case_snapshots"), dict) else {}
+        kinds = run.get("case_kinds") if isinstance(run.get("case_kinds"), dict) else {}
+        missing = [str(case_id) for case_id in run.get("case_ids") or []
+                   if str(case_id) not in snapshots and str(case_id) not in kinds]
+        live = _find_cases(project_id, missing) if missing else {}
+
         def lookup(case_id: str) -> dict | None:
-            """Find a live case for runs saved without snapshots."""
-            found = database.find_test_case(case_id, project_id)
-            return found[1] if found else None
+            """Return the live case prefetched for a run saved without snapshots."""
+            return live.get(case_id)
     rows = _run_case_rows(run, bugs, lookup)
     view = {**run, "summary": _run_summary(rows, bugs)}
     if run.get("status") == "waiting_manual":
@@ -3978,11 +4353,20 @@ def _run_view(project_id: str, run: dict, detailed: bool) -> dict:
 
 @app.get("/api/v1/projects/{project_id}/test-execution-runs")
 def list_project_execution_runs(project_id: str) -> list[dict]:
-    """List execution runs with summary metrics, without case snapshots."""
-    rows = database.list_workspace_records(project_id, "test-execution-runs")
+    """List execution runs with summary metrics, without case snapshots.
+
+    The runs page polls this every two seconds while automation runs, so the
+    database trims each record first and bugs are read once for all runs.
+    """
+    slim = getattr(database, "list_execution_run_summaries", None)
+    rows = slim(project_id) if callable(slim) else database.list_workspace_records(project_id, "test-execution-runs")
     if rows is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    return [_run_view(project_id, run, detailed=False) for run in rows]
+    bugs_by_run: dict[str, list[dict]] = {}
+    for bug in database.list_workspace_records(project_id, "bug-reports") or []:
+        if bug.get("run_id"):
+            bugs_by_run.setdefault(str(bug["run_id"]), []).append(bug)
+    return [_run_view(project_id, run, detailed=False, bugs=bugs_by_run.get(str(run.get("id")), [])) for run in rows]
 
 
 @app.get("/api/v1/projects/{project_id}/test-execution-runs/{run_id}")
@@ -4331,12 +4715,10 @@ def _add_cases_to_run(
         new_ids = [item for item in wanted if item not in present]
         if not new_ids:
             raise HTTPException(status_code=422, detail="Every chosen case is already in this run.")
-        snapshots: dict[str, dict] = {}
-        for case_id in new_ids:
-            found = database.find_test_case(case_id, project_id)
-            if found is None:
-                raise HTTPException(status_code=404, detail="One or more chosen cases no longer exist.")
-            snapshots[case_id] = copy.deepcopy(found[1])
+        found = _find_cases(project_id, new_ids)
+        if any(case_id not in found for case_id in new_ids):
+            raise HTTPException(status_code=404, detail="One or more chosen cases no longer exist.")
+        snapshots: dict[str, dict] = {case_id: found[case_id] for case_id in new_ids}
         uploads = [case["name"] for case in snapshots.values() if _case_needs_upload(case)]
         if uploads and not _EXECUTION_RUN_FILES.get(run_id):
             raise HTTPException(status_code=422, detail=(
@@ -4448,8 +4830,7 @@ def save_workspace_record(project_id: str, record_type: str, request: dict, http
         request = {**request, "status": request.get("status") or "active"}
     elif record_type == "bug-reports":
         # Whole-record saves from older clients keep the bug's number and history.
-        existing = next((item for item in database.list_workspace_records(project_id, record_type) or []
-                         if request.get("id") and item.get("id") == request.get("id")), None)
+        existing = _get_workspace_record(project_id, record_type, request.get("id"))
         if existing:
             request = {**{key: existing[key] for key in _BUG_KEPT_FIELDS if key in existing}, **request}
             for key in ("number", "history", "reporter"):
@@ -4472,8 +4853,7 @@ def save_workspace_record(project_id: str, record_type: str, request: dict, http
             raise HTTPException(status_code=422, detail="Invalid execution run status")
         # Clients that save whole run records (Test Cases "Run selected") do not
         # send tester verdicts or snapshots; keep the stored ones.
-        existing = next((item for item in database.list_workspace_records(project_id, record_type) or []
-                         if request.get("id") and item.get("id") == request.get("id")), None)
+        existing = _get_workspace_record(project_id, record_type, request.get("id"))
         if existing:
             request = _merge_client_run_save(existing, request)
         if request.get("status") in {"passed", "failed", "in_progress"}:
@@ -4505,7 +4885,7 @@ def delete_workspace_record(project_id: str, record_type: str, record_id: str) -
 @app.post("/api/v1/projects/{project_id}/test-case-revisions/{revision_id}/append-manual")
 def append_manual_case_to_revision(project_id: str, revision_id: str, request: dict) -> dict:
     """Create a new immutable revision containing a copied baseline plus a manual case."""
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "test_cases", "test_case_revisions")
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
     source = next((item for item in project.get("test_case_revisions", []) if item.get("id") == revision_id), None)
@@ -4646,13 +5026,12 @@ def _load_bug(project_id: str, bug_id: str) -> dict:
     Raises:
         HTTPException: 404 for an unknown project or bug.
     """
-    bugs = database.list_workspace_records(project_id, "bug-reports")
-    if bugs is None:
+    bug = _get_workspace_record(project_id, "bug-reports", bug_id)
+    if bug is not None:
+        return bug
+    if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
-    bug = next((item for item in bugs if str(item.get("id")) == bug_id), None)
-    if bug is None:
-        raise HTTPException(status_code=404, detail="Bug not found")
-    return bug
+    raise HTTPException(status_code=404, detail="Bug not found")
 
 
 @app.get("/api/v1/projects/{project_id}/members")
@@ -4916,7 +5295,7 @@ def generate_release_document(project_id: str, request: dict) -> dict:
         HTTPException: 404 for an unknown project, 422 for an unknown kind or
         purpose or missing required inputs, 502 when no provider can draft it.
     """
-    project = database.get_project(project_id)
+    project = _load_project(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
     kind = str(request.get("kind") or "release_mail")
@@ -5001,8 +5380,7 @@ def prefill_release_details(
 
     plan = None
     if plan_id:
-        plans = database.list_workspace_records(project_id, "test-plans") or []
-        plan = next((item for item in plans if item.get("id") == plan_id), None)
+        plan = _get_workspace_record(project_id, "test-plans", plan_id)
         if plan is None:
             raise HTTPException(status_code=404, detail="Test Plan not found.")
         source["plan"] = str(plan.get("name") or "")
@@ -5012,10 +5390,7 @@ def prefill_release_details(
         fields["in_scope"] = scope
 
     if run_id:
-        runs = database.list_workspace_records(project_id, "test-execution-runs") or []
-        run = next((item for item in runs if item.get("id") == run_id), None)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Test run not found")
+        run = _load_execution_run(project_id, run_id)
         source["run"] = str(run.get("name") or "")
         # Same numbers as the run page, so the report and the run agree.
         summary = _run_summary(_run_case_rows(run))
@@ -5088,20 +5463,6 @@ def delete_project(project_id: str) -> dict:
     if not database.delete_project(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     return {"message": "Project deleted"}
-
-
-@app.get("/api/v1/projects/current")
-def get_current_project() -> dict:
-    """
-    Get the currently selected project.
-
-    Returns:
-        dict: The current project.
-
-    Raises:
-        HTTPException: If no project selected.
-    """
-    return _get_current_project()
 
 
 # --- Endpoint Management ---
@@ -5480,7 +5841,7 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if saved is None:
         raise HTTPException(status_code=404, detail="Destination collection not found")
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "endpoints")
     source_ids = {item.get("contract", {}).get("source_id") for item in saved}
     source_id = next(iter(source_ids)) if len(source_ids) == 1 else None
     graph = build_dependency_graph(project.get("endpoints", []))
@@ -5524,7 +5885,7 @@ def discover_contract_flows(project_id: str, request: FlowDiscoveryRequest) -> d
     Raises:
         HTTPException: If the project or imported source is missing.
     """
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "endpoints")
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     endpoints = [
@@ -5551,7 +5912,7 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
     Raises:
         HTTPException: If candidates are invalid or LLM output cannot form valid flows.
     """
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "endpoints", "test_cases")
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     brief_context = _resolve_project_briefs(
@@ -5638,8 +5999,13 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
     return {"test_cases": test_cases, "clarification_questions": trace.get("clarification_questions", []), "coverage_summary": trace.get("coverage_summary"), "activity": activity}
 
 
-def _send_api_request_data(request: ApiRequest, files: dict) -> dict:
-    """Send one parsed API request, optionally including transient upload bytes."""
+def _send_api_request_data(request: ApiRequest, files: dict, http_request: Request | None = None) -> dict:
+    """Send one parsed API request, optionally including transient upload bytes.
+
+    Project and collection variables are filled in only for a caller who can
+    open that project; they often hold API tokens.
+    """
+    _require_project_access(http_request, request.project_id, "viewer")
     variables = _resolve_project_variables(request.project_id, request.collection_id)
     resolved = interpolate_request(request.model_dump(), variables)
     url = str(resolved.get("url") or "")
@@ -5654,7 +6020,7 @@ def _send_api_request_data(request: ApiRequest, files: dict) -> dict:
             outbound_headers = {key: value for key, value in outbound_headers.items() if str(key).lower() != "content-type"}
         if resolved.get("body_type") == "urlencoded":
             outbound_headers["Content-Type"] = "application/x-www-form-urlencoded"
-        response = requests.request(
+        response = guarded_request(
             method,
             url,
             headers=outbound_headers,
@@ -5662,6 +6028,7 @@ def _send_api_request_data(request: ApiRequest, files: dict) -> dict:
             **http_body_kwargs(resolved, files),
             timeout=request.timeout_seconds,
         )
+        body_text, body_truncated = read_body(response)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except requests.RequestException as exc:
@@ -5670,27 +6037,31 @@ def _send_api_request_data(request: ApiRequest, files: dict) -> dict:
         "status": response.status_code,
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
         "headers": dict(response.headers),
-        "body": response.text,
+        "body": body_text,
+        "body_truncated": body_truncated,
         "url": response.url,
     }
 
 
 @app.post("/api/v1/http/send")
-def send_api_request(request: ApiRequest) -> dict:
+def send_api_request(request: ApiRequest, http_request: Request = None) -> dict:
     """Send one JSON request through the backend proxy."""
-    return _send_api_request_data(request, {})
+    return _send_api_request_data(request, {}, http_request)
 
 
 @app.post("/api/v1/http/send/multipart")
 async def send_api_request_multipart(http_request: Request) -> dict:
     """Send request metadata and transient file uploads through the proxy."""
     payload, files = await _read_http_payload(http_request)
-    return _send_api_request_data(ApiRequest.model_validate(payload), files)
+    return await run_in_threadpool(_send_api_request_data, ApiRequest.model_validate(payload), files, http_request)
 
 
-def _execute_http_assertions_data(request: HttpAssertionExecutionRequest, files: dict) -> dict:
+def _execute_http_assertions_data(
+    request: HttpAssertionExecutionRequest, files: dict, http_request: Request | None = None,
+) -> dict:
     """Send a temporary request and evaluate assertions with optional uploads."""
     api_request = request.request
+    _require_project_access(http_request, api_request.project_id, "viewer")
     variables = _resolve_project_variables(api_request.project_id, api_request.collection_id)
     resolved = interpolate_request(api_request.model_dump(), variables)
     url = str(resolved.get("url") or "")
@@ -5706,7 +6077,7 @@ def _execute_http_assertions_data(request: HttpAssertionExecutionRequest, files:
             outbound_headers = {key: value for key, value in outbound_headers.items() if str(key).lower() != "content-type"}
         if resolved.get("body_type") == "urlencoded":
             outbound_headers["Content-Type"] = "application/x-www-form-urlencoded"
-        response = requests.request(
+        response = guarded_request(
             method,
             url,
             headers=outbound_headers,
@@ -5714,19 +6085,21 @@ def _execute_http_assertions_data(request: HttpAssertionExecutionRequest, files:
             **http_body_kwargs(resolved, files),
             timeout=api_request.timeout_seconds,
         )
+        body_text, body_truncated = read_body(response)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except requests.RequestException as exc:
         raise HTTPException(status_code=502, detail=f"Request failed: {exc}") from exc
 
     assertion_result = evaluate_request_assertions(
-        response.status_code, response.text, request.assertions
+        response.status_code, body_text, request.assertions
     )
     return {
         "status": response.status_code,
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
         "headers": dict(response.headers),
-        "body": response.text,
+        "body": body_text,
+        "body_truncated": body_truncated,
         "url": response.url,
         "assertion_results": assertion_result["results"],
         "assertions_passed": assertion_result["passed"],
@@ -5734,16 +6107,17 @@ def _execute_http_assertions_data(request: HttpAssertionExecutionRequest, files:
 
 
 @app.post("/api/v1/http/execute-assertions")
-def execute_http_assertions(request: HttpAssertionExecutionRequest) -> dict:
+def execute_http_assertions(request: HttpAssertionExecutionRequest, http_request: Request = None) -> dict:
     """Send one JSON request and evaluate supplied assertions."""
-    return _execute_http_assertions_data(request, {})
+    return _execute_http_assertions_data(request, {}, http_request)
 
 
 @app.post("/api/v1/http/execute-assertions/multipart")
 async def execute_http_assertions_multipart(http_request: Request) -> dict:
     """Send request metadata and transient file uploads, then evaluate assertions."""
     payload, files = await _read_http_payload(http_request)
-    return _execute_http_assertions_data(HttpAssertionExecutionRequest.model_validate(payload), files)
+    return await run_in_threadpool(
+        _execute_http_assertions_data, HttpAssertionExecutionRequest.model_validate(payload), files, http_request)
 
 
 @app.post("/api/v1/projects/{project_id}/endpoints")
@@ -5838,7 +6212,7 @@ def delete_endpoint(project_id: str, endpoint_id: str) -> dict:
 # --- Test Case Management ---
 
 @app.post("/api/v1/test-cases/generate")
-def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
+def generate_test_cases_endpoint(request: TestCaseGenerateRequest, http_request: Request = None) -> dict:
     """
     Generate test cases for one or more request definitions in one LLM action.
 
@@ -5848,7 +6222,8 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
     Returns:
         list: Generated test cases.
     """
-    project_id = request.project_id or database.current_project_id()
+    project_id = request.project_id
+    _require_project_access(http_request, project_id, "editor")
     if getattr(request, "project_chat_thread_id", None) and not project_id:
         raise HTTPException(status_code=422, detail="A project is required to use project chat context.")
     brief_context = _resolve_project_briefs(
@@ -5861,7 +6236,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
         requirements = (effective_context or "").strip()
         if not requirements:
             raise HTTPException(status_code=422, detail="Add run-specific business requirements or save a project brief.")
-        project = database.get_project(project_id) if project_id else None
+        project = _load_project(project_id) if project_id else None
         if project_id and project is None:
             raise HTTPException(status_code=404, detail="Project not found")
         trace = {}
@@ -5920,7 +6295,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
         request.project_id or request.source_endpoint_id or request.example_test_case_ids or request.endpoint_ids
         or any(item.get("id") for item in supplied_endpoints)
     )
-    project = database.get_project(project_id) if project_id and should_load_project else None
+    project = _load_project(project_id, "endpoints", "test_cases") if project_id and should_load_project else None
     if request.project_id and project is None:
         raise HTTPException(status_code=404, detail="Project not found")
 
@@ -6038,7 +6413,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest) -> dict:
 
 
 @app.post("/api/v1/test-cases/generate-flow")
-def generate_flow_test_cases_standalone(request: FlowGenerateRequest) -> dict:
+def generate_flow_test_cases_standalone(request: FlowGenerateRequest, http_request: Request = None) -> dict:
     """
     Generate flow test cases without a project (standalone mode).
 
@@ -6049,7 +6424,8 @@ def generate_flow_test_cases_standalone(request: FlowGenerateRequest) -> dict:
         list: Generated flow test cases.
     """
     endpoints = [_effective_request(item) for item in request.endpoints]
-    project_id = request.project_id or database.current_project_id()
+    project_id = request.project_id
+    _require_project_access(http_request, project_id, "editor")
     brief_context = _resolve_project_briefs(
         project_id, getattr(request, "project_brief_scope_ids", []), getattr(request, "project_chat_thread_id", None),
         getattr(request, "project_chat_brief", None),
@@ -6122,7 +6498,7 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
     Raises:
         HTTPException: If project not found.
     """
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "endpoints", "test_cases")
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     brief_context = _resolve_project_briefs(
@@ -6322,22 +6698,25 @@ def save_test_cases(project_id: str, request: dict) -> dict:
     Raises:
         HTTPException: If project not found.
     """
-    project = database.get_project(project_id)
+    # One read of the cases and revisions serves every check; the project is
+    # not reloaded after saving, the new total is counted from what changed.
+    project = _load_project(project_id, "test_cases", "test_case_revisions")
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+    stored = {str(item.get("id")): item for item in project.get("test_cases", [])}
     new_tcs = request.get("test_cases", [])
     for tc in new_tcs:
         if not tc.get("id"):
             tc["id"] = str(uuid.uuid4())
-        existing = database.find_test_case(str(tc["id"]), project_id)
-        if existing and existing[1].get("superseded_by_activity_id"):
+        existing = stored.get(str(tc["id"]))
+        if existing and existing.get("superseded_by_activity_id"):
             raise HTTPException(status_code=409, detail="Superseded test cases cannot be reactivated or edited.")
-        if existing and _is_historical_revision_case(project, existing[1]):
+        if existing and _is_historical_revision_case(project, existing):
             raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
     if not database.save_test_cases(project_id, new_tcs):
         raise HTTPException(status_code=404, detail="Project not found")
-    updated = database.get_project(project_id)
-    return {"message": f"Saved {len(new_tcs)} test case(s)", "count": len(updated["test_cases"])}
+    added = {str(tc["id"]) for tc in new_tcs} - set(stored)
+    return {"message": f"Saved {len(new_tcs)} test case(s)", "count": len(stored) + len(added)}
 
 
 @app.get("/api/v1/projects/{project_id}/general-case-collections")
@@ -6439,7 +6818,7 @@ def _plan_case_cascade(project_id: str, kind: str, target_id: str) -> dict:
     """
     if kind not in _CASCADE_KINDS:
         raise HTTPException(status_code=404, detail="Unknown collection type")
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "test_cases", "test_case_revisions", "general_case_collections")
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
     cases = project.get("test_cases") or []
@@ -6504,7 +6883,9 @@ def _plan_case_cascade(project_id: str, kind: str, target_id: str) -> dict:
         and str((before.get(_test_case_revision_group_key(cases_by_id[case_id])) or {}).get("id") or "")
         != str(cases_by_id[case_id].get("revision_id"))))
     count_executions = getattr(database, "count_case_executions", None)
-    runs = database.list_workspace_records(project_id, "test-execution-runs") or []
+    slim_runs = getattr(database, "list_execution_run_summaries", None)
+    runs = (slim_runs(project_id) if callable(slim_runs)
+            else database.list_workspace_records(project_id, "test-execution-runs")) or []
     runs_with_cases = [run for run in runs if deleted.intersection(str(value) for value in run.get("case_ids") or [])]
     case_names = {case_id: str(cases_by_id[case_id].get("name") or "Untitled case") for case_id in case_ids}
     return {
@@ -6626,7 +7007,7 @@ def export_test_cases(
     Raises:
         HTTPException: If project not found.
     """
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "test_cases")
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
@@ -6705,7 +7086,7 @@ def clear_test_cases(project_id: str) -> dict:
 @app.post("/api/v1/projects/{project_id}/test-cases/bulk-delete")
 def delete_selected_test_cases(project_id: str, request: TestCaseBulkDeleteRequest) -> dict:
     """Delete an explicitly selected set of current cases and their executions."""
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "test_cases", "test_case_revisions")
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found.")
     selected_ids = list(dict.fromkeys(request.test_case_ids))
@@ -6742,7 +7123,7 @@ def delete_test_case(project_id: str, test_case_id: str) -> dict:
     Raises:
         HTTPException: If project not found.
     """
-    project = database.get_project(project_id)
+    project = _load_project(project_id, "test_cases", "test_case_revisions")
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
     test_case = next((item for item in project.get("test_cases", []) if str(item.get("id")) == test_case_id), None)
@@ -6781,7 +7162,7 @@ def update_test_case(project_id: str, test_case_id: str, request: dict) -> dict:
         raise HTTPException(status_code=404, detail="Test case not found")
     # Only revision cases can be historical, so the full project is loaded only for them.
     if existing[1].get("revision_id") and _is_historical_revision_case(
-        database.get_project(project_id) or {}, existing[1],
+        _load_project(project_id, "test_cases", "test_case_revisions") or {}, existing[1],
     ):
         raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
     if existing[1].get("superseded_by_activity_id"):
@@ -6912,7 +7293,7 @@ def mark_manual_test_result(
         "failure_reason": failure_reason, "assertion_detail": assertion_detail,
     }
 
-def _execute_test_case_data(request: dict, execution_files: dict) -> dict:
+def _execute_test_case_data(request: dict, execution_files: dict, http_request: Request | None = None) -> dict:
     """
     Execute a single test case and capture full request/response details.
 
@@ -6932,10 +7313,14 @@ def _execute_test_case_data(request: dict, execution_files: dict) -> dict:
     if not test_case_id:
         raise HTTPException(status_code=400, detail="test_case_id is required")
 
+    if http_request is not None and not project_id:
+        raise HTTPException(status_code=422, detail="project_id is required")
     found = database.find_test_case(test_case_id, project_id)
     if not found:
         raise HTTPException(status_code=404, detail="Test case not found")
     owning_project_id, test_case = found
+    # The result is saved to the case's project, so running it needs editor access there.
+    _require_project_access(http_request, owning_project_id, "editor")
     if test_case.get("superseded_by_activity_id") and not request.get("allow_superseded_snapshot"):
         raise HTTPException(status_code=409, detail="Superseded test cases cannot be executed.")
     if test_case.get("case_kind") == "general":
@@ -6964,27 +7349,28 @@ def _execute_test_case_data(request: dict, execution_files: dict) -> dict:
 
 
 @app.post("/api/v1/test-cases/execute")
-def execute_test_case_endpoint(request: dict) -> dict:
+def execute_test_case_endpoint(request: dict, http_request: Request = None) -> dict:
     """Execute one saved case without file uploads."""
-    return _execute_test_case_data(request, {})
+    return _execute_test_case_data(request, {}, http_request)
 
 
 @app.post("/api/v1/test-cases/execute/multipart")
 async def execute_test_case_multipart_endpoint(http_request: Request) -> dict:
     """Execute one saved case with transient multipart file uploads."""
     request, files = await _read_http_payload(http_request)
-    return _execute_test_case_data(request, files)
+    return await run_in_threadpool(_execute_test_case_data, request, files, http_request)
 
 
 @app.get("/api/v1/memory/state")
-def memory_state() -> dict:
+def memory_state(request: Request) -> dict:
     """
-    Return persisted state for UI hydration.
+    Return the IDs of the projects the caller can open, for UI hydration.
+
+    There is no shared current project: each browser remembers its own
+    selection. ``current_project_id`` stays in the response, always null,
+    for older clients.
 
     Returns:
         dict: projects, current_project_id.
     """
-    return {
-        "projects": [project["id"] for project in database.list_projects()],
-        "current_project_id": database.current_project_id(),
-    }
+    return {"projects": [project["id"] for project in list_projects(request)], "current_project_id": None}

@@ -7,6 +7,7 @@ import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
 import { Badge, Button, Card, Checkbox, EmptyState, Input, Textarea } from '@/components/ui/primitives';
 import { useProject } from '@/context/ProjectContext';
 import { api } from '@/lib/api';
+import { fetchCaseStatuses } from '@/lib/testcases';
 import { showToast } from '@/components/ui/toast';
 import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import { planDeleteMessage, requirementDeleteMessage, type DeleteMessage } from '@/lib/deleteMessages';
@@ -36,7 +37,7 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
   const [selectedRevisions, setSelectedRevisions] = useState<string[]>([]);
   const [selectedCollections, setSelectedCollections] = useState<string[]>([]);
   const [caseCollections, setCaseCollections] = useState<WorkspaceRecord[]>([]);
-  const [executionRecords, setExecutionRecords] = useState<Array<Record<string, unknown>>>([]);
+  const [executionStatuses, setExecutionStatuses] = useState<Record<string, string>>({});
   const [requirementKey, setRequirementKey] = useState('');
   const [expandedRequirement, setExpandedRequirement] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<WorkspaceRecord | null>(null);
@@ -75,12 +76,12 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
 
   useEffect(() => {
     if (!projectId) {
-      setExecutionRecords([]);
+      setExecutionStatuses({});
       return;
     }
-    api.get<{ executions: Array<Record<string, unknown>> }>(`/api/v1/projects/${projectId}/executions?limit=5000`)
-      .then((result) => setExecutionRecords(Array.isArray(result.executions) ? result.executions : []))
-      .catch(() => setExecutionRecords([]));
+    fetchCaseStatuses(projectId)
+      .then(setExecutionStatuses)
+      .catch(() => setExecutionStatuses({}));
   }, [projectId]);
 
   const toggle = (values: string[], value: string) => values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
@@ -88,16 +89,7 @@ export default function QualityPages({ mode }: { mode: PageMode }) {
   const suites = project?.test_runs || [];
   const revisions = project?.test_case_revisions || [];
   const apiCollections = project?.collections || [];
-  const latestExecution = useMemo(() => {
-    const rows = executionRecords;
-    const index = new Map<string, string>();
-    rows.forEach((row) => {
-      const id = typeof row.test_case_id === 'string' ? row.test_case_id : '';
-      const outcome = typeof row.status === 'string' ? row.status : '';
-      if (id && outcome) index.set(id, outcome);
-    });
-    return index;
-  }, [executionRecords]);
+  const latestExecution = useMemo(() => new Map(Object.entries(executionStatuses)), [executionStatuses]);
 
   async function save(payload: Record<string, unknown>) {
     setBusy(true);

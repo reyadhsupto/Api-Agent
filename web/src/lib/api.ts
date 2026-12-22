@@ -1,6 +1,8 @@
 // Same-origin API client. Next.js Route Handlers forward calls with the
 // server-held HttpOnly JWT session, so browser code never handles bearer tokens.
 
+import { isSigningOut } from '@/lib/session';
+
 /** Timeout for ordinary metadata calls. */
 export const REQUEST_TIMEOUT_MS = 60000;
 /** Timeout for routes that may wait on a language-model provider. */
@@ -10,7 +12,8 @@ let isRedirectingToLogin = false;
 
 /** Redirect once when the server-side session has expired. */
 function redirectToLogin(context?: string): void {
-  if (typeof window === 'undefined' || isRedirectingToLogin) return;
+  // A deliberate sign-out is already on its way to the login page.
+  if (typeof window === 'undefined' || isRedirectingToLogin || isSigningOut()) return;
   const message = context
     ? 'Your session expired while ' + context + '. Please sign in again.'
     : 'Your session expired. Please sign in again.';
@@ -157,6 +160,10 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
       const message = messageFromDetail(detail)
         || messageFromDetail(payload)
         || 'Request failed (' + response.status + ')';
+      if (response.status === 401 && isSigningOut()) {
+        // The page is unloading after sign-out; settling would only surface an error toast.
+        return new Promise<T>(() => undefined);
+      }
       if (response.status === 401 && redirectOnUnauthorized) redirectToLogin(authContext);
       throw new ApiError(response.status, message, detail ?? payload);
     }

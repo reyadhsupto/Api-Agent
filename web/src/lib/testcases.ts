@@ -150,6 +150,14 @@ export async function answerClarifications(
  * @param testCase - Case to send, including edited assertions.
  * @returns Execution result with request, response, and assertion detail.
  */
+/** Latest execution status per test case (`{caseId: status}`), without full execution records. */
+export async function fetchCaseStatuses(projectId: string): Promise<Record<string, string>> {
+  const result = await api.get<{ statuses?: Record<string, string> }>(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/case-status`,
+  );
+  return result && typeof result.statuses === 'object' && result.statuses ? result.statuses : {};
+}
+
 export async function executeCase(projectId: string, testCase: TestCase, files: Record<string, File> = {}): Promise<ExecutionResult> {
   const assertions = testCase.case_kind === 'general' ? {} : testCase.assertions;
   const payload = {

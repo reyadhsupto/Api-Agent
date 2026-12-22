@@ -6,21 +6,65 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import WorkflowSketch from '@/components/login/WorkflowSketch';
 import { Button, Input, Notice } from '@/components/ui/primitives';
 
+/** A sign-in failure: what went wrong, and what the user can do about it. */
+interface SignInProblem {
+  message: string;
+  hint?: string;
+}
+
+const ADMIN_HINT = 'Forgot your username or password? Contact your administrator to reset it.';
+
+/**
+ * Explain a failed sign-in in plain words.
+ *
+ * @param status - HTTP status from the login route.
+ * @param detail - The backend's message, when it sent one.
+ * @param retryAfter - Seconds to wait, from the Retry-After header.
+ * @returns The message and an optional next step.
+ */
+function signInProblem(status: number, detail: string, retryAfter: number): SignInProblem {
+  if (status === 401) {
+    return { message: 'The username or password is incorrect.', hint: 'Check for typos and Caps Lock. ' + ADMIN_HINT };
+  }
+  if (status === 403) {
+    return { message: 'This account is disabled.', hint: 'Contact your administrator to turn it back on.' };
+  }
+  if (status === 429) {
+    const minutes = Math.max(1, Math.ceil(retryAfter / 60));
+    return {
+      message: retryAfter
+        ? `Too many failed attempts. Try again in about ${minutes} minute${minutes === 1 ? '' : 's'}.`
+        : 'Too many failed attempts. Try again later.',
+      hint: ADMIN_HINT,
+    };
+  }
+  if (status >= 500) {
+    return { message: detail || 'The sign-in service is unavailable right now. Try again in a moment.' };
+  }
+  return { message: detail || 'Sign in failed. Please try again.' };
+}
+
 /** Sign in to the Api-Agent QA workbench. */
 function LoginForm() {
   const router = useRouter();
   const search = useSearchParams();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<SignInProblem | null>(null);
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     try {
       const sessionError = window.sessionStorage.getItem('aa-auth-error');
       if (sessionError) {
-        setError(sessionError);
+        setError({ message: sessionError });
         window.sessionStorage.removeItem('aa-auth-error');
+      }
+      const sessionNotice = window.sessionStorage.getItem('aa-auth-notice');
+      if (sessionNotice) {
+        setNotice(sessionNotice);
+        window.sessionStorage.removeItem('aa-auth-notice');
       }
     } catch {
       // Storage can be unavailable in private or restricted browser contexts.
@@ -30,7 +74,8 @@ function LoginForm() {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
-    setError('');
+    setError(null);
+    setNotice('');
     try {
       const response = await fetch('/api/auth/login', {
         method: 'POST',
@@ -38,11 +83,15 @@ function LoginForm() {
         body: JSON.stringify({ username, password }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(String(payload.detail || 'Sign in failed. Check your credentials and try again.'));
+      if (!response.ok) {
+        const detail = typeof payload.detail === 'string' ? payload.detail : '';
+        setError(signInProblem(response.status, detail, Number(response.headers.get('retry-after')) || 0));
+        return;
+      }
       const destination = search.get('next') || '/workspace';
       router.replace(destination.startsWith('/') && !destination.startsWith('//') ? destination : '/workspace');
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Sign in failed. Please try again.');
+    } catch {
+      setError({ message: 'Could not reach the sign-in service. Check your connection and try again.' });
     } finally {
       setBusy(false);
     }
@@ -79,7 +128,15 @@ function LoginForm() {
             <p className="mt-1 text-body-sm text-text-dim">Use the account your administrator created for you.</p>
 
             <form className="mt-5 flex flex-col gap-4" onSubmit={(event) => void submit(event)}>
-              {error ? <Notice tone="bad">{error}</Notice> : null}
+              {notice && !error ? <Notice tone="ok" inline>{notice}</Notice> : null}
+              {error ? (
+                <div role="alert">
+                  <Notice tone="bad" inline>
+                    <p className="font-semibold">{error.message}</p>
+                    {error.hint ? <p className="mt-1">{error.hint}</p> : null}
+                  </Notice>
+                </div>
+              ) : null}
               <label className="flex flex-col gap-1.5 text-body-sm font-semibold text-text">
                 Username
                 <Input autoComplete="username" autoFocus value={username} onChange={(event) => setUsername(event.target.value)} required />

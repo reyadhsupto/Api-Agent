@@ -19,7 +19,7 @@ import { useProject } from '@/context/ProjectContext';
 import { useAsync } from '@/lib/hooks';
 import { api } from '@/lib/api';
 import { formatCount } from '@/lib/format';
-import { answerClarifications, executeCase, exportCasesCsv, generateCases, saveCases } from '@/lib/testcases';
+import { answerClarifications, executeCase, exportCasesCsv, fetchCaseStatuses, generateCases, saveCases } from '@/lib/testcases';
 import { showToast } from '@/components/ui/toast';
 import type { CascadeTarget } from '@/lib/cascadeDelete';
 import type {
@@ -106,7 +106,7 @@ export default function TestCasesPage() {
   const [filePickerTargets, setFilePickerTargets] = useState<TestCase[]>([]);
   // The run a flash message is about, so its "Open run" link never sticks to a later message.
   const [flashRun, setFlashRun] = useState<{ id: string; message: string } | null>(null);
-  const [executionRecords, setExecutionRecords] = useState<Array<Record<string, unknown>>>([]);
+  const [executionStatuses, setExecutionStatuses] = useState<Record<string, string>>({});
 
   useEffect(() => {
     setProgressVisible(phase === 'running');
@@ -154,12 +154,12 @@ export default function TestCasesPage() {
 
   useEffect(() => {
     if (!projectId) {
-      setExecutionRecords([]);
+      setExecutionStatuses({});
       return;
     }
-    api.get<{ executions: Array<Record<string, unknown>> }>(`/api/v1/projects/${projectId}/executions?limit=5000`)
-      .then((result) => setExecutionRecords(Array.isArray(result.executions) ? result.executions : []))
-      .catch(() => setExecutionRecords([]));
+    fetchCaseStatuses(projectId)
+      .then(setExecutionStatuses)
+      .catch(() => setExecutionStatuses({}));
   }, [projectId]);
 
   useEffect(() => {
@@ -194,15 +194,8 @@ export default function TestCasesPage() {
   // Seed the result filter from recorded executions. Without this a reload reports
   // every saved case as unrun, including cases that failed and are still failing.
   useEffect(() => {
-    const records = executionRecords;
-    const seeded: Record<string, string> = {};
-    records.forEach((item) => {
-      const caseId = typeof item.test_case_id === 'string' ? item.test_case_id : '';
-      const status = typeof item.status === 'string' ? item.status : '';
-      if (caseId && status) seeded[caseId] = status;
-    });
-    setStatuses(seeded);
-  }, [executionRecords]);
+    setStatuses({ ...executionStatuses });
+  }, [executionStatuses]);
 
   /**
    * Reload the project after a case is added.

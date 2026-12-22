@@ -48,7 +48,9 @@ def test_execute_http_assertions_sends_once_and_returns_assertion_results(monkey
     result = main.execute_http_assertions(request)
 
     assert len(calls) == 1
-    assert calls[0][0][0] == "POST"
+    assert calls[0][1]["method"] == "POST"
+    # Redirects are followed by the guard, one validated hop at a time.
+    assert calls[0][1]["allow_redirects"] is False
     assert result["status"] == 201
     assert result["assertions_passed"] is True
     assert [item["id"] for item in result["assertion_results"]] == ["status", "field"]

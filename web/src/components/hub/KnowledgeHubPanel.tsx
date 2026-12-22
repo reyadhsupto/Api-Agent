@@ -8,6 +8,7 @@ import DiffView from '@/components/ui/DiffView';
 import Markdown from '@/components/ui/Markdown';
 import LoadingModal, { TaskProgressStatus } from '@/components/layout/LoadingModal';
 import { ApiError } from '@/lib/api';
+import { isSigningOut } from '@/lib/session';
 import {
   Badge, Button, Checkbox, EmptyState, Field, Input, Modal, Notice, Select,
   Spinner, Tabs, Textarea, cx,
@@ -335,6 +336,7 @@ export default function KnowledgeHubPanel({
       window.sessionStorage.removeItem(RESUME_DRAFT_STORAGE_PREFIX + projectId);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
+        if (isSigningOut()) return;
         setSessionExpired(true);
         setError(null);
         try {

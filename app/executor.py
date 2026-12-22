@@ -18,6 +18,8 @@ from typing import Any
 from urllib.parse import quote
 from jsonschema import Draft202012Validator
 
+from app.outbound import OutboundBlocked, guarded_request, read_body
+
 
 _VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 
@@ -150,7 +152,7 @@ def execute_test_case(
 
     start_time = time.perf_counter()
     try:
-        response = requests.request(
+        response = guarded_request(
             method=method,
             url=url,
             headers=headers,
@@ -158,11 +160,12 @@ def execute_test_case(
             **http_body_kwargs(request, files),
             timeout=30,
         )
+        response_text, body_truncated = read_body(response)
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
         assertion_results, all_passed = _evaluate_assertions(
             response.status_code,
-            response.text,
+            response_text,
             status_cfg_list,
             body_contains_cfg_list,
             jsonpath_cfg_list,
@@ -182,11 +185,12 @@ def execute_test_case(
             "request_body": body,
             "response_status": response.status_code,
             "response_headers": dict(response.headers),
-            "response_body": response.text,
+            "response_body": response_text,
+            "response_body_truncated": body_truncated,
             "latency_ms": latency_ms,
             "assertion_detail": "; ".join(assertion_results) if assertion_results else "No assertions enabled",
         }
-    except requests.RequestException as exc:
+    except (requests.RequestException, OutboundBlocked) as exc:
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
         return {
             "test_case_id": test_case_id,
@@ -433,7 +437,7 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
 
         step_start = time.perf_counter()
         try:
-            response = requests.request(
+            response = guarded_request(
                 method=method,
                 url=url,
                 headers=headers,
@@ -441,8 +445,9 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
                 **http_body_kwargs(endpoint, files),
                 timeout=30,
             )
+            response_text, body_truncated = read_body(response)
             latency_ms = round((time.perf_counter() - step_start) * 1000, 2)
-            response_texts.append(response.text)
+            response_texts.append(response_text)
 
             # Evaluate every enabled assertion instance. Legacy dict configs remain valid.
             step_assertions = step.get("assertions", {}) or {}
@@ -451,7 +456,7 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
             )
             assertion_details, step_passed = _evaluate_assertions(
                 response.status_code,
-                response.text,
+                response_text,
                 status_configs,
                 _assertion_list(step_assertions.get("body_contains")),
                 _assertion_list(step_assertions.get("jsonpath")),
@@ -469,7 +474,8 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
                 "request_body": body,
                 "response_status": response.status_code,
                 "response_headers": dict(response.headers),
-                "response_body": response.text,
+                "response_body": response_text,
+                "response_body_truncated": body_truncated,
                 "latency_ms": latency_ms,
                 "status": "passed" if step_passed else "failed",
                 "assertion_detail": "; ".join(assertion_details) if assertion_details else "No assertions enabled",
@@ -480,7 +486,7 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
                 # Stop on first failed step for flow execution
                 break
 
-        except requests.RequestException as exc:
+        except (requests.RequestException, OutboundBlocked) as exc:
             latency_ms = round((time.perf_counter() - step_start) * 1000, 2)
             step_results.append({
                 "step_id": step.get("step_id"),

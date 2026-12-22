@@ -14,21 +14,41 @@ REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60
 
 
 def _encode(value: bytes) -> str:
+    """Base64url-encode bytes without padding, as JWT segments are."""
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
 def _decode(value: str) -> bytes:
+    """Decode an unpadded base64url JWT segment."""
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
+# Placeholder values shipped in .env.example. Anyone can read them, so a
+# deployment that still uses one is refused rather than silently insecure.
+EXAMPLE_SECRETS = frozenset({
+    "replace_with_a_random_secret_at_least_32_characters",
+    "change_this_local_password",
+})
+
+
 def configured_credentials() -> tuple[str, str, bytes]:
-    """Read the bootstrap super-admin credentials and signing secret or fail closed."""
+    """Read the bootstrap super-admin credentials and signing secret or fail closed.
+
+    Raises:
+        RuntimeError: When a value is missing, the secret is shorter than 32
+        characters, or the secret or password is still the published example.
+    """
     username = os.getenv("AUTH_USERNAME", "").strip()
     password = os.getenv("AUTH_PASSWORD", "")
     secret = os.getenv("AUTH_JWT_SECRET", "")
     if not username or not password or len(secret) < 32:
         raise RuntimeError(
             "Configure AUTH_USERNAME, AUTH_PASSWORD, and an AUTH_JWT_SECRET of at least 32 characters."
+        )
+    if secret in EXAMPLE_SECRETS or password in EXAMPLE_SECRETS:
+        raise RuntimeError(
+            "AUTH_JWT_SECRET and AUTH_PASSWORD must not use the .env.example values. "
+            "Generate a secret with: openssl rand -hex 32"
         )
     return username, password, secret.encode("utf-8")
 
