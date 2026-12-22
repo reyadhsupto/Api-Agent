@@ -87,6 +87,7 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
     const needsQualityData = [
       '/workspace/test-cases',
       '/workspace/test-plans',
+      '/workspace/test-suites',
       '/workspace/bugs',
       '/workspace/rtm',
       '/workspace/runs',

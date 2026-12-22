@@ -51,7 +51,7 @@ export default function ThreadRail({
     <aside className="flex w-64 shrink-0 flex-col border-r border-line bg-rail">
       <div className="shrink-0 border-b border-line p-2">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+          <h2 className="text-caption font-bold uppercase tracking-eyebrow text-text-dim">
             Threads
           </h2>
           <Button small icon="plus" onClick={onCreate}>
@@ -63,7 +63,7 @@ export default function ThreadRail({
           onChange={(event) => setQuery(event.target.value)}
           placeholder="Search threads"
           aria-label="Search threads"
-          className="mt-1.5 h-7 text-[11px]"
+          className="mt-1.5 h-7 text-caption"
         />
         <div className="mt-1.5 flex gap-1">
           {(['active', 'all', 'archived'] as const).map((option) => (
@@ -72,7 +72,7 @@ export default function ThreadRail({
               type="button"
               onClick={() => setScope(option)}
               className={cx(
-                'rounded px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-[0.05em]',
+                'rounded px-1.5 py-0.5 text-micro font-semibold uppercase tracking-label',
                 scope === option
                   ? 'bg-accent-soft text-accent'
                   : 'text-text-mute hover:bg-hover hover:text-text-dim',
@@ -89,7 +89,7 @@ export default function ThreadRail({
       <div className="aa-scroll min-h-0 flex-1 overflow-y-auto p-1.5">
         {loading ? <div className="space-y-2 p-1" role="status" aria-label="Loading threads">{[0, 1, 2, 3].map((row) => <Skeleton key={row} className="h-11 w-full" />)}</div> : null}
         {!loading && visible.length === 0 ? (
-          <p className="px-1 text-[10.5px] text-text-mute">No threads match.</p>
+          <p className="px-1 text-caption text-text-mute">No threads match.</p>
         ) : null}
 
         {visible.map((thread) => (
@@ -107,7 +107,7 @@ export default function ThreadRail({
                 <Input
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
-                  className="h-6 text-[10.5px]"
+                  className="h-6 text-caption"
                   aria-label="Thread title"
                 />
                 <Button
@@ -128,12 +128,12 @@ export default function ThreadRail({
                   onClick={() => onSelect(thread.id)}
                   className="min-w-0 flex-1 text-left"
                 >
-                  <span className="block truncate text-[11px] font-semibold text-text">
+                  <span className="block truncate text-caption font-semibold text-text">
                     {thread.title}
                   </span>
                   <span className="mt-0.5 flex items-center gap-1">
                     {thread.archived ? <Badge tone="warn">archived</Badge> : null}
-                    <span className="truncate text-[9px] text-text-mute">
+                    <span className="truncate text-micro text-text-mute">
                       {relativeTime(thread.updated_at) || 'no activity yet'}
                     </span>
                   </span>

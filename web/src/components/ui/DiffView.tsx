@@ -74,7 +74,7 @@ export default function DiffView({
   const changed = (sections || []).filter((item) => String(item.diff || '').trim());
 
   if (changed.length === 0) {
-    return <p className="text-[11px] text-text-mute">{emptyLabel}</p>;
+    return <p className="text-caption text-text-mute">{emptyLabel}</p>;
   }
 
   return (
@@ -84,7 +84,7 @@ export default function DiffView({
           key={String(section.section || index)}
           className="overflow-hidden rounded-md border border-line bg-panel-alt"
         >
-          <h4 className="border-b border-line-soft px-2.5 py-1.5 text-[10.5px] font-bold uppercase tracking-[0.06em] text-text-dim">
+          <h4 className="border-b border-line-soft px-2.5 py-1.5 text-caption font-bold uppercase tracking-label text-text-dim">
             {String(section.section || 'Section ' + String(index + 1))}
           </h4>
           <DiffBlock text={String(section.diff || '')} />

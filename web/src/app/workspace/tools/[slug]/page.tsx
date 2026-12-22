@@ -44,7 +44,7 @@ export default function StaticToolPage() {
           <Skeleton className="h-[min(65vh,44rem)] w-full rounded-xl" />
         </div>
       ) : error ? (
-        <div className="rounded-lg border border-bad/30 bg-bad/5 p-4 text-sm text-bad">{error}</div>
+        <div className="rounded-lg border border-bad/30 bg-bad/5 p-4 text-body text-bad">{error}</div>
       ) : !meta ? (
         <NotFoundState />
       ) : (

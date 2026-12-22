@@ -9,7 +9,7 @@ import {
 import { buildManualCase } from '@/lib/manualcase';
 import { saveCases } from '@/lib/testcases';
 import { api } from '@/lib/api';
-import type { SavedRequest, TestCase, TestCaseRevision, TestRun } from '@/types/api';
+import type { SavedRequest, TestCase, TestCaseRevision } from '@/types/api';
 
 /**
  * Render the manual case builder.
@@ -25,13 +25,11 @@ export default function ManualCaseBuilder({
   projectId,
   endpoints,
   revisions = [],
-  runs = [],
   onCreated,
 }: {
   projectId: string;
   endpoints: SavedRequest[];
   revisions?: TestCaseRevision[];
-  runs?: TestRun[];
   onCreated: () => Promise<void> | void;
 }) {
   const [mode, setMode] = useState<'single' | 'flow' | 'general'>('single');
@@ -44,7 +42,6 @@ export default function ManualCaseBuilder({
   const [collectionName, setCollectionName] = useState('');
   const [createCollectionName, setCreateCollectionName] = useState('');
   const [revisionId, setRevisionId] = useState('');
-  const [suiteId, setSuiteId] = useState('');
   const [collections, setCollections] = useState<Array<{ id: string; name: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,21 +111,12 @@ export default function ManualCaseBuilder({
         if (mode === 'general') { testCase.case_collection_id = collectionId; testCase.case_collection_name = collectionName; }
       }
       if (revisionId) {
-        const response = await api.post<{ test_cases: TestCase[] }>(`/api/v1/projects/${projectId}/test-case-revisions/${revisionId}/append-manual`, { test_case: testCase });
-        if (suiteId) {
-          const suite = runs.find((item) => item.id === suiteId);
-          const appendedCaseId = response.test_cases[response.test_cases.length - 1]?.id;
-          if (suite && appendedCaseId) await api.put(`/api/v1/projects/${projectId}/test-runs/${suiteId}`, { name: suite.name, case_ids: [...new Set([...suite.case_ids, appendedCaseId])] });
-        }
+        await api.post(`/api/v1/projects/${projectId}/test-case-revisions/${revisionId}/append-manual`, { test_case: testCase });
       } else {
         await saveCases(projectId, [testCase]);
-        if (suiteId) {
-          const suite = runs.find((item) => item.id === suiteId);
-          if (suite) await api.put(`/api/v1/projects/${projectId}/test-runs/${suiteId}`, { name: suite.name, case_ids: [...new Set([...suite.case_ids, testCase.id])] });
-        }
       }
       setName('');
-      setDescription(''); setManualSteps(''); setRevisionId(''); setSuiteId('');
+      setDescription(''); setManualSteps(''); setRevisionId('');
       setFlowOrder([]);
       if (mode === 'single') setRequestId('');
       await onCreated();
@@ -143,7 +131,7 @@ export default function ManualCaseBuilder({
     <Card className="p-2.5">
       <div className="flex flex-wrap items-center gap-1.5">
         <Icon name="plus" size={13} className="text-accent" />
-        <h3 className="text-[12px] font-bold text-text">Add manual test</h3>
+        <h3 className="text-body-sm font-bold text-text">Add manual test</h3>
         <span className="ml-auto flex gap-1">
           <Button
             small
@@ -168,7 +156,7 @@ export default function ManualCaseBuilder({
       {error ? <div className="mt-1.5"><Notice tone="bad">{error}</Notice></div> : null}
 
       {endpoints.length === 0 && mode !== 'general' ? (
-        <p className="mt-1.5 text-[11px] text-text-mute">
+        <p className="mt-1.5 text-caption text-text-mute">
           Save a request in API Workspace first.
         </p>
       ) : null}
@@ -177,7 +165,7 @@ export default function ManualCaseBuilder({
         <div className="mt-2 space-y-2">
           <Input value={name} onChange={(event) => setName(event.target.value)} placeholder="Scenario name" aria-label="Scenario name" />
           <Input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Scenario context (optional)" aria-label="Scenario context" />
-          <textarea value={manualSteps} onChange={(event) => setManualSteps(event.target.value)} rows={5} placeholder={'One manual step per line\n1. Sign in as…\n2. Verify…'} aria-label="Manual test steps" className="w-full rounded-md border border-line-strong bg-panel px-3 py-2 text-xs text-text placeholder:text-text-mute" />
+          <textarea value={manualSteps} onChange={(event) => setManualSteps(event.target.value)} rows={5} placeholder={'One manual step per line\n1. Sign in as…\n2. Verify…'} aria-label="Manual test steps" className="w-full rounded-md border border-line-strong bg-panel px-3 py-2 text-caption text-text placeholder:text-text-mute" />
           <div className="flex justify-end">
             <Button small icon="plus" disabled={busy || !manualSteps.trim()} onClick={() => void create()}>
               {busy ? 'Adding…' : 'Add general case'}
@@ -220,7 +208,6 @@ export default function ManualCaseBuilder({
         </Select>
         <div className="flex gap-1"><Input value={createCollectionName} onChange={(event) => setCreateCollectionName(event.target.value)} placeholder="New case collection" aria-label="New case collection name" /><Button small onClick={() => void createCollection()} disabled={!createCollectionName.trim()}>Create</Button></div>
         <Select value={revisionId} onChange={(event) => setRevisionId(event.target.value)} aria-label="Add to revision"><option value="">Save outside a revision</option>{revisions.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</Select>
-        <Select value={suiteId} onChange={(event) => setSuiteId(event.target.value)} aria-label="Add to test suite"><option value="">No test suite</option>{runs.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select>
       </div>
 
       {mode === 'flow' && endpoints.length > 0 ? (
@@ -261,7 +248,7 @@ export default function ManualCaseBuilder({
 
           <div className="flex flex-col gap-1">
             {flowOrder.length === 0 ? (
-              <p className="text-[10.5px] text-text-mute">
+              <p className="text-caption text-text-mute">
                 No steps yet. Add saved requests in the order they should run.
               </p>
             ) : null}
@@ -272,11 +259,11 @@ export default function ManualCaseBuilder({
                   key={id}
                   className="flex flex-wrap items-center gap-1.5 rounded border border-line bg-panel-alt px-1.5 py-1"
                 >
-                  <span className="w-4 shrink-0 text-center font-mono text-[9.5px] text-text-mute">
+                  <span className="w-4 shrink-0 text-center font-mono text-micro text-text-mute">
                     {String(index + 1)}
                   </span>
                   <MethodBadge method={item?.method} />
-                  <span className="min-w-0 flex-1 truncate text-[11px] text-text">
+                  <span className="min-w-0 flex-1 truncate text-caption text-text">
                     {item?.name || item?.url || id}
                   </span>
                   <Button

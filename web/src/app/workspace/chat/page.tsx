@@ -328,7 +328,7 @@ export default function ChatPage() {
               aria-pressed={view === option}
               onClick={() => setView(option)}
               className={cx(
-                'px-2.5 py-1 text-[10.5px] font-semibold',
+                'px-2.5 py-1 text-caption font-semibold',
                 view === option
                   ? 'bg-accent-soft text-accent'
                   : 'bg-panel text-text-dim hover:bg-hover',
@@ -339,7 +339,7 @@ export default function ChatPage() {
           ))}
         </div>
         {view === 'conversation' && (currentThread || selectedThread) ? (
-          <span className="truncate text-[10.5px] text-text-mute">{currentThread?.title || selectedThread?.title}</span>
+          <span className="truncate text-caption text-text-mute">{currentThread?.title || selectedThread?.title}</span>
         ) : null}
       </div>
 
@@ -380,7 +380,7 @@ export default function ChatPage() {
           {openingThread ? <ChatHistorySkeleton /> : null}
           {!openingThread && currentThread && messages.length === 0 ? (
             <Card tone="quiet" className="p-4">
-              <p className="text-[12px] text-text-dim">
+              <p className="text-body-sm text-text-dim">
                 No messages yet. Ask about a requirement, an endpoint, or a gap in the Hub.
               </p>
             </Card>
@@ -397,7 +397,7 @@ export default function ChatPage() {
               return (
                 <React.Fragment key={String(message.id || index)}>
                   {day && day !== previous ? (
-                    <div className="my-2 text-center text-[9.5px] font-semibold uppercase tracking-[0.07em] text-text-mute">
+                    <div className="my-2 text-center text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
                       {day}
                     </div>
                   ) : null}
@@ -406,7 +406,7 @@ export default function ChatPage() {
               );
             }) : null}
             {sending ? (
-              <div className="mr-auto max-w-[75%] rounded-lg border border-line bg-panel-alt px-3 py-2 text-[11.5px] text-text-dim" role="status" aria-live="polite">
+              <div className="mr-auto max-w-[75%] rounded-lg border border-line bg-panel-alt px-3 py-2 text-body-sm text-text-dim" role="status" aria-live="polite">
                 <div className="flex items-center gap-2">
                   <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-accent border-r-transparent" aria-hidden="true" />
                   <span>Working through the project context</span>
@@ -464,7 +464,7 @@ export default function ChatPage() {
           </>
         }
       >
-        <p className="text-[12px] text-text-dim">
+        <p className="text-body-sm text-text-dim">
           {pendingDelete ? pendingDelete.title : ''}
         </p>
       </Modal>

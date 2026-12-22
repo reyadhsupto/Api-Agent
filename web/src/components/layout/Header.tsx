@@ -13,6 +13,12 @@ import { WORKSPACE_MODULES } from '@/lib/navigation';
 
 const LINKS = WORKSPACE_MODULES;
 
+/**
+ * Derive up to two avatar initials from a username.
+ *
+ * @param username - Account name, possibly with separators.
+ * @returns Uppercase initials, or "U" when the name is blank.
+ */
 function userInitials(username: string): string {
   const clean = username.trim();
   if (!clean) return 'U';
@@ -77,15 +83,19 @@ export default function Header() {
   };
 
   return (
-    <header className="shrink-0 border-b border-line bg-rail">
+    <header className="relative z-20 shrink-0 border-b border-line bg-rail">
       <div className="flex h-12 items-center gap-2 px-4">
-        <span className="text-[12.5px] font-bold tracking-[-0.01em] text-text">Api-Agent</span>
+        <span className="text-body-sm font-bold tracking-[-0.01em] text-text">Api-Agent</span>
         <Icon name="chevronRight" size={12} className="text-text-mute" />
-        <span className="truncate text-[12px] font-medium text-text-dim">{title}</span>
+        {current ? <Icon name={current.icon} size={14} className="text-text-mute" /> : null}
+        <span className="truncate text-body-sm font-semibold text-text">{title}</span>
         <div className="ml-auto flex items-center gap-3">
-          <span className="hidden min-w-0 items-center gap-1.5 sm:flex">
-            <Icon name="database" size={12} className="text-text-mute" />
-            <span className="truncate font-mono text-[10.5px] text-text-mute">
+          <span
+            title="Selected project"
+            className="hidden min-w-0 max-w-[16rem] items-center gap-1.5 rounded-pill border border-line bg-panel-alt px-2.5 py-1 sm:flex"
+          >
+            <span aria-hidden="true" className={cx('h-1.5 w-1.5 shrink-0 rounded-pill', project ? 'bg-ok' : 'bg-text-mute')} />
+            <span className="truncate text-caption font-medium text-text-dim">
               {project ? project.name : 'No project selected'}
             </span>
           </span>
@@ -105,9 +115,9 @@ export default function Header() {
               aria-expanded={menuOpen}
               aria-label="User menu"
               onClick={() => setMenuOpen((prev) => !prev)}
-              className="flex items-center gap-2 rounded-full border border-line bg-panel py-1 pl-1 pr-2.5 text-[11.5px] font-semibold text-text transition-colors hover:border-line-accent hover:bg-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+              className="flex items-center gap-2 rounded-full border border-line bg-panel py-1 pl-1 pr-2.5 text-body-sm font-semibold text-text transition-colors hover:border-line-accent hover:bg-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
             >
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent-soft text-[10px] font-bold text-accent">
+              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-active text-micro font-bold text-text">
                 {userInitials(identity?.username || 'U')}
               </span>
               <span className="hidden max-w-[8rem] truncate sm:inline">{identity?.username || 'Account'}</span>
@@ -121,7 +131,7 @@ export default function Header() {
               >
                 <div className="overflow-hidden rounded-lg border border-line bg-elevated shadow-3">
                   <div className="border-b border-line-soft px-3 py-2">
-                    <p className="truncate text-[12px] font-bold text-text">{identity?.username || 'Account'}</p>
+                    <p className="truncate text-body-sm font-bold text-text">{identity?.username || 'Account'}</p>
                     <Badge tone={identity?.role === 'super_admin' ? 'accent' : 'neutral'} className="mt-1">
                       {identity?.role || 'user'}
                     </Badge>
@@ -131,7 +141,7 @@ export default function Header() {
                       href="/workspace/profile"
                       role="menuitem"
                       onClick={() => setMenuOpen(false)}
-                      className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[12px] text-text-dim hover:bg-hover hover:text-text"
+                      className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-body-sm text-text-dim hover:bg-hover hover:text-text"
                     >
                       <Icon name="info" size={13} />
                       Profile &amp; Permissions
@@ -140,7 +150,7 @@ export default function Header() {
                       href="/workspace/change-password"
                       role="menuitem"
                       onClick={() => setMenuOpen(false)}
-                      className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[12px] text-text-dim hover:bg-hover hover:text-text"
+                      className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-body-sm text-text-dim hover:bg-hover hover:text-text"
                     >
                       <Icon name="edit" size={13} />
                       Change Password
@@ -150,7 +160,7 @@ export default function Header() {
                       type="button"
                       role="menuitem"
                       onClick={() => void signOut()}
-                      className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] text-bad hover:bg-hover"
+                      className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-body-sm text-bad hover:bg-hover"
                     >
                       <Icon name="close" size={13} />
                       Sign out
@@ -170,11 +180,11 @@ export default function Header() {
               key={link.href}
               href={link.href}
               className={cx(
-                'inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-semibold',
+                'inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-body-sm font-semibold',
                 active ? 'bg-accent-soft text-text' : 'text-text-dim hover:bg-hover hover:text-text',
               )}
             >
-              <Icon name={link.icon} size={13} />
+              <Icon name={link.icon} size={13} className="text-text-mute" />
               {link.label}
             </Link>
           );

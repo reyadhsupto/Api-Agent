@@ -12,6 +12,7 @@ Returns:
 import re
 import time
 import json
+from io import BytesIO
 import requests
 from typing import Any
 from urllib.parse import quote
@@ -58,6 +59,7 @@ def interpolate_request(request: dict, variables: dict[str, Any]) -> dict:
         "headers": as_text(interpolate_value(request.get("headers", {}), variables)),
         "query_params": as_text(interpolate_value(request.get("query_params", {}), variables)),
         "body": interpolate_value(request.get("body"), variables),
+        "body_fields": interpolate_value(request.get("body_fields", []), variables),
     }
 
 
@@ -74,11 +76,39 @@ def _enabled_request_values(values) -> dict:
     return {}
 
 
+def http_body_kwargs(request: dict, files: dict | None = None) -> dict:
+    """Build requests.py body arguments for legacy, URL-encoded, or multipart data."""
+    body_type = request.get("body_type")
+    fields = [field for field in request.get("body_fields", []) if isinstance(field, dict) and field.get("enabled", True) and str(field.get("key", "")).strip()]
+    if body_type == "urlencoded":
+        return {"data": [(str(field["key"]), str(field.get("value", ""))) for field in fields]}
+    if body_type == "multipart":
+        supplied = files or {}
+        parts = []
+        for field in fields:
+            name = str(field["key"])
+            if field.get("kind") == "file":
+                selected = supplied.get(str(field.get("id", "")))
+                if not selected:
+                    raise ValueError(f'Choose a file for multipart field "{name}".')
+                filename, content, content_type = selected
+                parts.append((name, (filename, BytesIO(content), content_type or "application/octet-stream")))
+            else:
+                parts.append((name, (None, str(field.get("value", "")))))
+        return {"files": parts}
+    body = request.get("body")
+    return {
+        "json": body if isinstance(body, (dict, list)) else None,
+        "data": body if isinstance(body, str) else None,
+    }
+
+
 def execute_test_case(
     test_case: dict,
     base_url: str = "",
     assertions: dict | None = None,
     variables: dict[str, str] | None = None,
+    files: dict | None = None,
 ) -> dict:
     """
     Execute an API test case and capture full metadata.
@@ -100,6 +130,10 @@ def execute_test_case(
         url = base_url.rstrip("/") + url
 
     headers = _enabled_request_values(request.get("headers", {}))
+    if request.get("body_type") in {"multipart", "urlencoded"}:
+        headers = {key: value for key, value in headers.items() if str(key).lower() != "content-type"}
+    if request.get("body_type") == "urlencoded":
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
     query_params = _enabled_request_values(request.get("query_params", {}))
     body = request.get("body")
 
@@ -121,8 +155,7 @@ def execute_test_case(
             url=url,
             headers=headers,
             params=query_params,
-            json=body if isinstance(body, (dict, list)) else None,
-            data=body if isinstance(body, str) else None,
+            **http_body_kwargs(request, files),
             timeout=30,
         )
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -350,7 +383,7 @@ def evaluate_request_assertions(response_status: int, response_text: str, assert
     return {"results": results, "passed": all_passed}
 
 
-def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict | None = None) -> dict:
+def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict | None = None, files: dict | None = None) -> dict:
     """
     Execute a flow test case by running all steps sequentially with variable substitution.
 
@@ -391,6 +424,10 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
             url = base_url.rstrip("/") + url
 
         headers = _enabled_request_values(endpoint.get("headers", {}))
+        if endpoint.get("body_type") in {"multipart", "urlencoded"}:
+            headers = {key: value for key, value in headers.items() if str(key).lower() != "content-type"}
+        if endpoint.get("body_type") == "urlencoded":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
         query_params = _enabled_request_values(endpoint.get("query_params", {}))
         body = endpoint.get("body")
 
@@ -401,8 +438,7 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
                 url=url,
                 headers=headers,
                 params=query_params,
-                json=body if isinstance(body, (dict, list)) else None,
-                data=body if isinstance(body, str) else None,
+                **http_body_kwargs(endpoint, files),
                 timeout=30,
             )
             latency_ms = round((time.perf_counter() - step_start) * 1000, 2)

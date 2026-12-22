@@ -109,24 +109,24 @@ export default function MessageBubble({ message, pending = false }: { message: C
     <div className={cx('flex w-full', isUser ? 'justify-end' : 'justify-start')}>
       <div
         className={cx(
-          'max-w-[min(56rem,88%)] rounded-lg border px-3 py-2',
-          isUser ? 'border-line-accent bg-accent-soft' : 'border-line bg-panel',
+          'max-w-[min(56rem,88%)] rounded-lg border px-3.5 py-2.5',
+          isUser ? 'border-line-strong bg-panel-alt' : 'border-line bg-panel',
         )}
       >
         <div className="flex items-center gap-1.5">
-          <span className="text-[9.5px] font-bold uppercase tracking-[0.07em] text-text-dim">
+          <span className="text-caption font-semibold text-text">
             {isUser ? 'You' : 'Assistant'}
           </span>
-          <span className="text-[9.5px] text-text-mute">{formatTime(created)}</span>
-          <span className="font-mono text-[9px] text-text-mute">
+          <span className="text-micro text-text-mute">{formatTime(created)}</span>
+          <span className="font-mono text-micro text-text-mute">
             {'#' + String(message.ordinal)}
           </span>
           {pending ? (
-            <span className="ml-1 text-[9px] font-semibold text-text-mute">Sending…</span>
+            <span className="ml-1 text-micro font-semibold text-text-mute">Sending…</span>
           ) : null}
           {model ? (
             <span
-              className="ml-1 max-w-[14rem] truncate rounded-pill border border-chip-line bg-chip-fill px-1.5 py-0.5 font-mono text-[9px] text-text-mute"
+              className="ml-1 max-w-[14rem] truncate rounded-pill border border-chip-line bg-chip-fill px-1.5 py-0.5 font-mono text-micro text-text-mute"
               title={model}
             >
               {model}
@@ -146,7 +146,7 @@ export default function MessageBubble({ message, pending = false }: { message: C
         </div>
 
         {isUser ? (
-          <p className="aa-wrap-anywhere mt-1 whitespace-pre-wrap text-[12.5px] leading-relaxed text-text">
+          <p className="aa-wrap-anywhere mt-1 whitespace-pre-wrap text-body-sm leading-relaxed text-text">
             {shown}
           </p>
         ) : (
@@ -158,7 +158,7 @@ export default function MessageBubble({ message, pending = false }: { message: C
         {clipped ? (
           <button
             type="button"
-            className="mt-1 text-[10.5px] font-semibold text-accent"
+            className="mt-1 text-caption font-semibold text-accent"
             onClick={() => setExpanded(!expanded)}
           >
             {expanded ? 'Show less' : 'Show more'}
@@ -167,13 +167,13 @@ export default function MessageBubble({ message, pending = false }: { message: C
 
         {totalSources > 0 ? (
           <details className="mt-1.5 border-t border-line-soft pt-1.5">
-            <summary className="cursor-pointer text-[9.5px] font-semibold uppercase tracking-[0.07em] text-text-mute">
+            <summary className="cursor-pointer text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
               {'Sources (' + String(totalSources) + ')'}
             </summary>
 
             {knowledge.length > 0 ? (
               <div className="mt-1.5">
-                <p className="text-[9px] font-semibold uppercase tracking-[0.07em] text-text-mute">
+                <p className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
                   {'Knowledge ' + String(knowledge.length)}
                 </p>
                 <div className="mt-1 flex flex-col gap-1">
@@ -182,11 +182,11 @@ export default function MessageBubble({ message, pending = false }: { message: C
                       <Badge tone="info" dot={false}>
                         {String(source.kind || 'record').replace(/_/g, ' ')}
                       </Badge>
-                      <span className="aa-wrap-anywhere min-w-0 text-[10px] text-text-dim">
+                      <span className="aa-wrap-anywhere min-w-0 text-micro text-text-dim">
                         {knowledgeLabel(source)}
                       </span>
                       {source.status ? (
-                        <span className="ml-auto shrink-0 font-mono text-[9px] text-text-mute">
+                        <span className="ml-auto shrink-0 font-mono text-micro text-text-mute">
                           {String(source.status)}
                         </span>
                       ) : null}
@@ -198,7 +198,7 @@ export default function MessageBubble({ message, pending = false }: { message: C
 
             {endpoints.length > 0 ? (
               <div className="mt-1.5">
-                <p className="text-[9px] font-semibold uppercase tracking-[0.07em] text-text-mute">
+                <p className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
                   {'Endpoints ' + String(endpoints.length)}
                 </p>
                 <div className="mt-1 flex flex-col gap-1">
@@ -208,11 +208,11 @@ export default function MessageBubble({ message, pending = false }: { message: C
                         {String(source.method || 'GET').toUpperCase()}
                       </Badge>
                       <span className="min-w-0">
-                        <span className="block text-[10px] font-semibold text-text-dim">
+                        <span className="block text-micro font-semibold text-text-dim">
                           {endpointLabel(source)}
                         </span>
                         {source.collection_name ? (
-                          <span className="block text-[9px] text-text-mute">
+                          <span className="block text-micro text-text-mute">
                             {String(source.collection_name)}
                           </span>
                         ) : null}

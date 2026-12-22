@@ -20,6 +20,7 @@ export type IconName =
   | 'trash'
   | 'save'
   | 'play'
+  | 'pause'
   | 'download'
   | 'refresh'
   | 'check'
@@ -41,7 +42,10 @@ export type IconName =
   | 'filter'
   | 'external'
   | 'ban'
-  | 'info';
+  | 'info'
+  | 'clipboard'
+  | 'bug'
+  | 'route';
 
 const GLYPHS: Record<IconName, React.ReactNode> = {
   home: <><path d="M3 10.5L12 3l9 7.5" /><path d="M5.5 9.5V21h13V9.5M9.5 21v-7h5v7" /></>,
@@ -60,8 +64,9 @@ const GLYPHS: Record<IconName, React.ReactNode> = {
   trash: <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14" />,
   save: <><path d="M5 3h11l3 3v15H5z" /><path d="M8 12h8M8 16h8" /></>,
   play: <path d="M7 4l13 8-13 8z" />,
+  pause: <path d="M8 5v14M16 5v14" />,
   download: <path d="M12 3v12M7 11l5 5 5-5M4 21h16" />,
-refresh: <path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v6h-6" />,
+  refresh: <path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v6h-6" />,
   check: <path d="M4 12l5 5L20 6" />,
   alert: <><path d="M12 3l9 16H3z" /><path d="M12 9v5M12 17h.01" /></>,
   arrowUp: <path d="M12 19V5M5 12l7-7 7 7" />,
@@ -82,6 +87,9 @@ refresh: <path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v6h-6" />,
   external: <path d="M14 4h6v6M20 4l-9 9M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4" />,
   ban: <><circle cx="12" cy="12" r="9" /><path d="M5 19L19 5" /></>,
   info: <><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></>,
+  clipboard: <><rect x="5" y="4" width="14" height="17" rx="2" /><path d="M9 4V3h6v1M9 11h6M9 15h4" /></>,
+  bug: <><rect x="7" y="8" width="10" height="12" rx="5" /><path d="M9 8V6a3 3 0 0 1 6 0v2M3 13h4M17 13h4M4 7l3 3M20 7l-3 3M4 19l3-2M20 19l-3-2" /></>,
+  route: <><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5" /></>,
 };
 
 export interface IconProps extends React.SVGProps<SVGSVGElement> {

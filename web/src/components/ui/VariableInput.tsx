@@ -240,7 +240,7 @@ function VariablePopover({
       )}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate font-mono text-[12px] font-bold text-text">{`{{${openState.key}}}`}</span>
+        <span className="truncate font-mono text-body-sm font-bold text-text">{`{{${openState.key}}}`}</span>
         <Badge tone={detail.source === 'environment' ? 'accent' : detail.source === 'collection' ? 'info' : 'warn'}>
           {detail.source === 'environment'
             ? `Environment: ${detail.environmentName}`
@@ -252,11 +252,11 @@ function VariablePopover({
 
       <div className="mt-3 flex flex-col gap-2">
         <div className="flex items-center gap-2">
-          <span className="shrink-0 text-[11px] font-semibold text-text-mute">Save to:</span>
+          <span className="shrink-0 text-caption font-semibold text-text-mute">Save to:</span>
           <Select
             value={target}
             aria-label={`Target scope for ${openState.key}`}
-            className="h-7 flex-1 text-[11.5px]"
+            className="h-7 flex-1 text-body-sm"
             onChange={(e) => setTarget(e.target.value as 'environment' | 'collection')}
           >
             {activeEnv ? (
@@ -278,7 +278,7 @@ function VariablePopover({
               value={draftValue}
               aria-label={`Value for ${openState.key}`}
               placeholder="Variable value"
-              className="h-8 flex-1 font-mono text-[11.5px]"
+              className="h-8 flex-1 font-mono text-body-sm"
               onChange={(e) => setDraftValue(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
@@ -296,7 +296,7 @@ function VariablePopover({
             />
           </div>
         ) : (
-          <p className="text-[11px] text-text-mute">
+          <p className="text-caption text-text-mute">
             Activate an environment or select a collection to save this variable.
           </p>
         )}
@@ -374,7 +374,7 @@ export default function VariableInput({
         <div
           ref={mirrorRef}
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 flex items-center overflow-hidden whitespace-pre px-2.5 font-mono text-[12.5px] leading-none"
+          className="pointer-events-none absolute inset-0 flex items-center overflow-hidden whitespace-pre px-2.5 font-mono text-body-sm leading-none"
         >
           {segments.map((seg, i) => {
             if (!seg.varName) {
@@ -417,7 +417,7 @@ export default function VariableInput({
             syncScroll();
           }}
           className={cx(
-            'relative z-10 h-full w-full bg-transparent px-2.5 font-mono text-[12.5px] text-transparent caret-text',
+            'relative z-10 h-full w-full bg-transparent px-2.5 font-mono text-body-sm text-transparent caret-text',
             'placeholder:text-text-mute focus:outline-none selection:bg-accent/30',
             className,
           )}
@@ -515,7 +515,7 @@ export function VariableTextarea({
         <div
           ref={mirrorRef}
           aria-hidden="true"
-          className="aa-scroll pointer-events-none absolute inset-0 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-[11.5px] leading-relaxed"
+          className="aa-scroll pointer-events-none absolute inset-0 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-body-sm leading-relaxed"
         >
           {segments.map((seg, i) => {
             if (!seg.varName) {
@@ -590,7 +590,7 @@ export function VariableTextarea({
             syncScroll();
           }}
           className={cx(
-            'aa-scroll relative z-10 block w-full resize-y bg-transparent px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-transparent caret-text',
+            'aa-scroll relative z-10 block w-full resize-y bg-transparent px-2.5 py-2 font-mono text-body-sm leading-relaxed text-transparent caret-text',
             'placeholder:text-text-mute focus:outline-none disabled:cursor-not-allowed selection:bg-accent/30',
             className,
           )}

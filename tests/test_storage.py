@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException
 from app import main
 from app.schemas import TestCaseGenerateRequest as GenerateRequest
-from app.storage import Database
+from app.storage import Database, _execute
 
 
 @pytest.fixture
@@ -473,3 +473,50 @@ def test_test_case_update_rejects_invalid_mapping_target(database, monkeypatch):
     with pytest.raises(HTTPException) as error:
         main.update_test_case(project_id, "invalid-map", testcase)
     assert "unsupported destination" in error.value.detail
+
+
+def test_cascade_delete_cases_cleans_every_reference_in_one_transaction(database):
+    """Cases, executions, revisions, suites, plans, requirements, bugs, and the collection are cleaned together."""
+    project_id = database.create_project(f"Cascade {uuid.uuid4()}", "")["id"]
+    cases = [
+        {"id": f"{project_id}-g1", "name": "Gift card", "case_kind": "general", "case_collection_id": "col-1"},
+        {"id": f"{project_id}-g2", "name": "Refund", "case_kind": "general", "case_collection_id": "col-1"},
+        {"id": f"{project_id}-api", "name": "Create payment", "request": {"method": "GET", "url": "https://x"}},
+    ]
+    database.save_test_cases(project_id, cases)
+    g1, g2, api = (case["id"] for case in cases)
+    database.append_execution(project_id, g1, {"test_case_id": g1, "status": "passed"})
+    with database.session() as connection:
+        _execute(connection,
+            "INSERT INTO general_case_collections(project_id,id,name,created_at) VALUES(?,?,?,?)",
+            (project_id, "col-1", "Checkout", "2026-12-22T00:00:00Z"))
+    only_general = database.save_test_case_revision(project_id, {"label": "R1", "source_activity_id": "a"}, cases[:2])
+    mixed = database.save_test_case_revision(project_id, {"label": "R2", "source_activity_id": "b"}, cases)
+    suite = database.save_test_run(project_id, f"Suite {uuid.uuid4()}", [g1, api])
+    database.save_workspace_record(project_id, "test-plans", {"id": "plan-1", "name": "Plan", "case_ids": [g2, api]})
+    database.save_workspace_record(project_id, "requirements", {"id": "req-1", "title": "Req", "case_ids": [g1]})
+    database.save_workspace_record(project_id, "bug-reports", {"id": "bug-1", "title": "Bug", "case_ids": [g1, api]})
+    database.save_workspace_record(project_id, "bug-reports", {"id": "bug-2", "title": "Other", "case_ids": [api]})
+
+    result = database.cascade_delete_cases(project_id, [g1, g2], general_collection_id="col-1",
+                                           case_names={g1: "Gift card", g2: "Refund"})
+
+    assert result["cases"] == 2 and result["executions"] == 1
+    assert (result["revisions_deleted"], result["revisions_updated"]) == (1, 1)
+    assert (result["suites_updated"], result["plans_updated"], result["requirements_updated"], result["bugs_updated"]) == (1, 1, 1, 1)
+    assert result["collection_deleted"]
+    project = database.get_project(project_id)
+    assert [item["id"] for item in project["test_cases"]] == [api]
+    assert [item["id"] for item in project["test_case_revisions"]] == [mixed["id"]]
+    assert project["test_case_revisions"][0]["case_ids"] == [api]
+    assert only_general["id"] not in {item["id"] for item in project["test_case_revisions"]}
+    assert next(item for item in database.list_test_runs(project_id) if item["id"] == suite["id"])["case_ids"] == [api]
+    records = {record_type: {item["id"]: item for item in database.list_workspace_records(project_id, record_type)}
+               for record_type in ("test-plans", "requirements", "bug-reports")}
+    assert records["test-plans"]["plan-1"]["case_ids"] == [api]
+    assert records["requirements"]["req-1"]["case_ids"] == []
+    assert records["bug-reports"]["bug-1"]["case_ids"] == [api]
+    assert [item["name"] for item in records["bug-reports"]["bug-1"]["deleted_cases"]] == ["Gift card"]
+    assert "deleted_cases" not in records["bug-reports"]["bug-2"]
+    assert database.list_general_case_collections(project_id) == []
+    assert database.count_case_executions(project_id, [g1]) == 0

@@ -25,11 +25,14 @@ import { interpolateValue } from '@/lib/http-client';
 import { formatBytes, formatCount, formatLatency, formatTimestamp, isJsonPayload, prettyPayload, truncate } from '@/lib/format';
 import type {
   ApiRequest, Assertions, Collection, CollectionAuth, CollectionFolder, EndpointResponse, HttpMethod, HttpResult,
-  ParsedCurl, Project, ProjectEnvironment, RequestAuth, SavedRequest, ValueRow, VariableType,
+  ParsedCurl, Project, ProjectEnvironment, RequestAuth, RequestBodyField, RequestBodyType, SavedRequest, ValueRow, VariableType,
 } from '@/types/api';
 
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
-const BODY_TYPES = ['json', 'text', 'xml'] as const;
+const BODY_TYPES: Array<{ value: RequestBodyType; label: string }> = [
+  { value: 'json', label: 'JSON' }, { value: 'text', label: 'Text' }, { value: 'xml', label: 'XML' },
+  { value: 'urlencoded', label: 'x-www-form-urlencoded' }, { value: 'multipart', label: 'form-data' },
+];
 
 /** One editable key/value row. */
 interface Row {
@@ -53,7 +56,9 @@ interface Draft {
   query: Row[];
   body: string;
   includeBody: boolean;
-  bodyType: 'json' | 'text' | 'xml';
+  bodyType: RequestBodyType;
+  bodyFields: RequestBodyField[];
+  bodyFiles: Record<string, File>;
   authType: RequestAuth['mode'];
   token: string;
   username: string;
@@ -172,6 +177,7 @@ function signatureOf(draft: Draft): string {
     query: draft.query.map((row) => [row.key.trim(), row.key ? row.value : '', row.enabled]),
     body: draft.includeBody ? draft.body.trim() : '',
     bodyType: draft.bodyType,
+    bodyFields: draft.bodyFields.map((field) => [field.id, field.key, field.value, field.enabled, field.kind, field.description]),
     authType: draft.authType,
     token: draft.token,
     username: draft.username,
@@ -190,6 +196,17 @@ function rowsToObject(rows: Row[]): Record<string, string> {
     if (key && row.enabled && !(key in result)) result[key] = row.value;
   });
   return result;
+}
+
+function emptyBodyField(kind: RequestBodyField['kind'] = 'text'): RequestBodyField {
+  return { id: newId(), key: '', value: '', enabled: true, kind };
+}
+
+function multipartEnvelope(request: unknown, files: Record<string, File>): FormData {
+  const form = new FormData();
+  form.append('request', JSON.stringify(request));
+  for (const [fieldId, file] of Object.entries(files)) form.append('upload_' + fieldId, file, file.name);
+  return form;
 }
 
 /** Return the authorization header implied by the auth fields, if any. */
@@ -262,6 +279,8 @@ function buildRequest(draft: Draft, project?: Project | null): ApiRequest {
     headers,
     query_params: rowsToObject(draft.query),
     body: (body ?? null) as ApiRequest['body'],
+    body_type: draft.includeBody ? draft.bodyType : undefined,
+    body_fields: draft.includeBody ? draft.bodyFields : [],
     timeout_seconds: 120,
     ...(project?.id ? { project_id: project.id } : {}),
     ...(draft.collectionId ? { collection_id: draft.collectionId } : {}),
@@ -281,8 +300,12 @@ function newDraft(saved?: SavedRequest, collectionId?: string): Draft {
     headers: toRows(saved?.headers),
     query: toRows(saved?.query_params),
     body: bodyText(saved?.body),
-    includeBody: saved ? saved.include_body !== false && saved?.body != null : false,
-    bodyType: 'json',
+    includeBody: saved
+      ? saved.include_body !== false && (saved.body != null || Boolean(saved.body_fields?.length))
+      : false,
+    bodyType: saved?.body_type || 'json',
+    bodyFields: Array.isArray(saved?.body_fields) ? saved.body_fields.map((field) => ({ ...field, id: field.id || newId() })) : [],
+    bodyFiles: {},
     authType: saved ? ((saved.auth?.mode || 'none') as Draft['authType']) : 'inherit',
     token: String(saved?.auth?.token || ''),
     username: String(saved?.auth?.username || ''),
@@ -446,7 +469,7 @@ function DraftTab({
         title={draft.name || 'Untitled request'}
       >
         <MethodBadge method={draft.method} />
-        <span className="truncate text-[11.5px] font-semibold text-text">{draft.name || 'Untitled'}</span>
+        <span className="truncate text-body-sm font-semibold text-text">{draft.name || 'Untitled'}</span>
         {draft.dirty ? <span className="text-accent" title="Unsaved changes">*</span> : null}
       </button>
       <IconButton icon="close" label={'Close ' + (draft.name || 'request')} onClick={onClose} />
@@ -477,16 +500,16 @@ function ResponsePanel({
     return (
       <div className="flex flex-col gap-2">
         <Card tone="quiet" className="flex min-h-[9rem] items-center justify-center p-4">
-          <p className="text-[11.5px] text-text-mute">Send the request to inspect the response.</p>
+          <p className="text-body-sm text-text-mute">Send the request to inspect the response.</p>
         </Card>
         {savedResponses && savedResponses.length > 0 ? (
           <div className="rounded-md border border-line-soft bg-panel-alt p-2">
-            <p className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-text-mute">
+            <p className="mb-1.5 text-caption font-semibold uppercase tracking-wide text-text-mute">
               Saved responses ({savedResponses.length})
             </p>
             <div className="flex flex-wrap gap-1.5">
               {savedResponses.map((resp) => (
-                <div key={resp.id} className="inline-flex items-center gap-1 rounded border border-line bg-panel px-2 py-1 text-[11px]">
+                <div key={resp.id} className="inline-flex items-center gap-1 rounded border border-line bg-panel px-2 py-1 text-caption">
                   <button type="button" className="font-medium text-text hover:text-accent" onClick={() => onSelectSavedResponse?.(resp)}>
                     {resp.name} ({resp.status_code})
                   </button>
@@ -533,9 +556,9 @@ function ResponsePanel({
 
       {savedResponses && savedResponses.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-line-soft bg-panel-alt px-2 py-1.5">
-          <span className="text-[10px] font-semibold uppercase tracking-wide text-text-mute">Saved:</span>
+          <span className="text-micro font-semibold uppercase tracking-wide text-text-mute">Saved:</span>
           {savedResponses.map((resp) => (
-            <div key={resp.id} className="inline-flex items-center gap-1 rounded border border-line bg-panel px-2 py-0.5 text-[11px]">
+            <div key={resp.id} className="inline-flex items-center gap-1 rounded border border-line bg-panel px-2 py-0.5 text-caption">
               <button
                 type="button"
                 className="font-medium text-text hover:text-accent"
@@ -595,7 +618,7 @@ function ResponsePanel({
               collapseAllSignal={collapseSignal}
             />
           ) : (
-            <pre className="aa-scroll aa-wrap-anywhere max-h-[24rem] overflow-auto rounded-md border border-code-border bg-code-bg p-3 font-mono text-[11.5px] leading-relaxed text-text">
+            <pre className="aa-scroll aa-wrap-anywhere max-h-[24rem] overflow-auto rounded-md border border-code-border bg-code-bg p-3 font-mono text-body-sm leading-relaxed text-text">
               {rawBeautified || '(empty response body)'}
             </pre>
           )}
@@ -604,7 +627,7 @@ function ResponsePanel({
 
       {tab === 'headers' ? (
         <div className="aa-scroll max-h-[24rem] overflow-auto rounded-md border border-line">
-          <table className="w-full border-collapse text-[11.5px]">
+          <table className="w-full border-collapse text-body-sm">
             <tbody>
               {Object.entries(result.headers || {}).map(([key, value]) => (
                 <tr key={key} className="border-b border-line-soft last:border-0">
@@ -619,9 +642,9 @@ function ResponsePanel({
 
       {result.assertion_results?.length ? (
         <div className="flex flex-col gap-1 rounded-md border border-line bg-panel-alt p-2">
-          <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-text-mute">Checks</p>
+          <p className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">Checks</p>
           {result.assertion_results.map((item, index) => (
-            <div key={index} className="flex items-start gap-2 text-[11.5px]">
+            <div key={index} className="flex items-start gap-2 text-body-sm">
               <Badge tone={item.passed ? 'ok' : 'bad'}>{item.passed ? 'Pass' : 'Fail'}</Badge>
               <span className="min-w-0 text-text-dim">{item.detail}</span>
             </div>
@@ -763,8 +786,10 @@ export default function ApiWorkspacePage() {
         headers: toRows(parsed.headers),
         query: toRows(parsed.query_params),
         body: bodyText(parsed.body),
-        includeBody: parsed.body != null,
-        bodyType: 'json',
+        includeBody: parsed.body != null || Boolean(parsed.body_fields?.length),
+        bodyType: parsed.body_type || 'json',
+        bodyFields: parsed.body_fields || [],
+        bodyFiles: {},
         response: undefined,
       };
       return { ...next, dirty: signatureOf(next) !== item.baseline };
@@ -823,27 +848,30 @@ export default function ApiWorkspacePage() {
     if (!active) return;
     update({ busy: true });
     const reqPayload = buildRequest(active, project);
+    const proxyPayload = active.bodyType === 'multipart'
+      ? multipartEnvelope(reqPayload, active.bodyFiles)
+      : reqPayload;
     try {
       let result: HttpResult;
       if (sendMode === 'direct') {
         try {
           const vars = resolveProjectVariables(project, active.collectionId);
-          result = await sendBrowserRequest(reqPayload, vars);
+          result = await sendBrowserRequest(reqPayload, vars, 60_000, active.bodyFiles);
         } catch (err) {
           if (err instanceof TypeError) {
-            result = await api.post<HttpResult>('/api/v1/http/send', reqPayload, { timeoutMs: LLM_TIMEOUT_MS });
+            result = await api.post<HttpResult>(active.bodyType === 'multipart' ? '/api/v1/http/send/multipart' : '/api/v1/http/send', proxyPayload, { timeoutMs: LLM_TIMEOUT_MS });
             showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success');
           } else {
             throw err;
           }
         }
       } else {
-        result = await api.post<HttpResult>('/api/v1/http/send', reqPayload, { timeoutMs: LLM_TIMEOUT_MS });
+        result = await api.post<HttpResult>(active.bodyType === 'multipart' ? '/api/v1/http/send/multipart' : '/api/v1/http/send', proxyPayload, { timeoutMs: LLM_TIMEOUT_MS });
       }
-      update({ response: result, busy: false });
+      update({ response: result, busy: false, bodyFiles: {} });
       setFlash({ tone: result.status < 400 ? 'ok' : 'bad', text: 'Response ' + String(result.status) + ' in ' + formatLatency(result.elapsed_ms) });
     } catch (reason) {
-      update({ busy: false });
+      update({ busy: false, bodyFiles: {} });
       fail(reason);
     }
   };
@@ -863,13 +891,14 @@ export default function ApiWorkspacePage() {
       if (sendMode === 'direct') {
         try {
           const vars = resolveProjectVariables(project, active.collectionId);
-          const rawResult = await sendBrowserRequest(reqPayload, vars);
+          const rawResult = await sendBrowserRequest(reqPayload, vars, 60_000, active.bodyFiles);
           result = evaluateClientAssertions(rawResult, checks);
         } catch (err) {
           if (err instanceof TypeError) {
+            const assertionPayload = { request: reqPayload, assertions: checks };
             result = await api.post<HttpResult>(
-              '/api/v1/http/execute-assertions',
-              { request: reqPayload, assertions: checks },
+              active.bodyType === 'multipart' ? '/api/v1/http/execute-assertions/multipart' : '/api/v1/http/execute-assertions',
+              active.bodyType === 'multipart' ? multipartEnvelope(assertionPayload, active.bodyFiles) : assertionPayload,
               { timeoutMs: LLM_TIMEOUT_MS },
             );
             showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success');
@@ -878,17 +907,18 @@ export default function ApiWorkspacePage() {
           }
         }
       } else {
+        const assertionPayload = { request: reqPayload, assertions: checks };
         result = await api.post<HttpResult>(
-          '/api/v1/http/execute-assertions',
-          { request: reqPayload, assertions: checks },
+          active.bodyType === 'multipart' ? '/api/v1/http/execute-assertions/multipart' : '/api/v1/http/execute-assertions',
+          active.bodyType === 'multipart' ? multipartEnvelope(assertionPayload, active.bodyFiles) : assertionPayload,
           { timeoutMs: LLM_TIMEOUT_MS },
         );
       }
-      update({ response: result, busy: false });
+      update({ response: result, busy: false, bodyFiles: {} });
       const passed = result.assertion_results?.filter((item) => item.passed).length ?? 0;
       setFlash({ tone: result.assertions_passed ? 'ok' : 'bad', text: String(passed) + ' of ' + String(checks.length) + ' checks passed.' });
     } catch (reason) {
-      update({ busy: false });
+      update({ busy: false, bodyFiles: {} });
       fail(reason);
     }
   };
@@ -919,6 +949,8 @@ export default function ApiWorkspacePage() {
       headers: active.headers.filter((row) => row.key.trim()),
       query_params: active.query.filter((row) => row.key.trim()),
       body,
+      body_type: active.bodyType,
+      body_fields: active.bodyFields,
       include_body: active.includeBody,
       auth: {
         mode: active.authType,
@@ -966,7 +998,7 @@ export default function ApiWorkspacePage() {
   };
 
   /** Copy a draft or saved request as a cURL command. */
-  const copyAsCurl = async (source: { method: string; url: string; headers?: ValueRow[] | Record<string, unknown>; query_params?: ValueRow[] | Record<string, unknown>; body?: unknown; include_body?: boolean }, collectionId?: string) => {
+  const copyAsCurl = async (source: { method: string; url: string; headers?: ValueRow[] | Record<string, unknown>; query_params?: ValueRow[] | Record<string, unknown>; body?: unknown; body_type?: RequestBodyType; body_fields?: RequestBodyField[]; include_body?: boolean }, collectionId?: string) => {
     try {
       const variables = resolveProjectVariables(project, collectionId);
       const resolved = interpolateValue(source, variables);
@@ -1599,7 +1631,6 @@ export default function ApiWorkspacePage() {
             <Button
               small
               tone="primary"
-              icon="flask"
               disabled={eligibleCount === 0}
               title="Open Test Cases with the enabled requests preselected."
               onClick={goToGeneration}
@@ -1610,15 +1641,14 @@ export default function ApiWorkspacePage() {
               <>
                 <Button
                   small
-                  icon="layers"
                   disabled={contractSources.length === 0}
                   title={contractSources.length === 0 ? 'Import an API contract first.' : 'Find response-to-request dependencies and generate ordered flows.'}
                   onClick={openDependencyDiscovery}
                 >
                   Discover dependencies
                 </Button>
-                <Button small icon="file" onClick={() => setImporting(true)}>Import</Button>
-                <Button small icon="trash" disabled={busy} onClick={() => setConfirmProject(true)}>
+                <Button small onClick={() => setImporting(true)}>Import</Button>
+                <Button small disabled={busy} onClick={() => setConfirmProject(true)}>
                   Delete project
                 </Button>
               </>
@@ -1684,7 +1714,7 @@ export default function ApiWorkspacePage() {
 
         {dependencyBusy && !dependencyResult ? (
           <div className="mt-3 rounded-md border border-line bg-panel-alt p-3" role="status" aria-live="polite">
-            <div className="flex items-center gap-2 text-[11px] text-text-dim">
+            <div className="flex items-center gap-2 text-caption text-text-dim">
               <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-accent border-r-transparent" aria-hidden="true" />
               Comparing response fields with downstream request parameters…
             </div>
@@ -1703,13 +1733,13 @@ export default function ApiWorkspacePage() {
             </div>
             {dependencyResult.dependencies.length ? (
               <details className="rounded-md border border-line bg-panel-alt px-3 py-2">
-                <summary className="cursor-pointer text-[11px] font-semibold text-text">Dependency evidence</summary>
+                <summary className="cursor-pointer text-caption font-semibold text-text">Dependency evidence</summary>
                 <ul className="mt-2 flex flex-col gap-1.5">
                   {dependencyResult.dependencies.map((edge, index) => {
                     const producer = requests.find((item) => item.id === edge.from);
                     const consumer = requests.find((item) => item.id === edge.to);
                     return (
-                      <li key={`${edge.from}-${edge.to}-${index}`} className="text-[10.5px] text-text-dim">
+                      <li key={`${edge.from}-${edge.to}-${index}`} className="text-caption text-text-dim">
                         <span className="font-semibold">{producer?.method || 'API'} {producer?.name || edge.from}</span>
                         {' → '}
                         <span className="font-semibold">{consumer?.method || 'API'} {consumer?.name || edge.to}</span>
@@ -1746,8 +1776,8 @@ export default function ApiWorkspacePage() {
                         })}
                       />
                       <span className="min-w-0 flex-1">
-                        <span className="block text-[11px] font-semibold text-text">{path.join(' → ')}</span>
-                        <span className="text-[10px] text-text-mute">{String(candidate.dependency_count)} linked request dependencies</span>
+                        <span className="block text-caption font-semibold text-text">{path.join(' → ')}</span>
+                        <span className="text-micro text-text-mute">{String(candidate.dependency_count)} linked request dependencies</span>
                       </span>
                     </label>
                   );
@@ -1800,7 +1830,7 @@ export default function ApiWorkspacePage() {
                     value={(project.environments || []).find((e) => e.is_active)?.id || ''}
                     aria-label="Active environment"
                     title="Active environment whose {{variables}} override collection defaults."
-                    className="h-7 w-36 text-[11px]"
+                    className="h-7 w-36 text-caption"
                     onChange={(event) => void activateEnvironment(event.target.value)}
                   >
                     <option value="">No environment</option>
@@ -1897,7 +1927,7 @@ export default function ApiWorkspacePage() {
                         <option key={collection.id} value={collection.id}>{collection.name}</option>
                       ))}
                     </Select>
-                    <span className="text-[10.5px] font-semibold text-text-mute sm:text-right">
+                    <span className="text-caption font-semibold text-text-mute sm:text-right">
                       {active.busy ? 'Working' : active.dirty ? 'Unsaved changes' : 'Saved'}
                     </span>
                   </div>
@@ -1936,7 +1966,7 @@ export default function ApiWorkspacePage() {
                     </div>
                   </div>
 
-                  <p className="text-[10.5px] text-text-mute">
+                  <p className="text-caption text-text-mute">
                     {/^\s*curl(\.exe)?\s/i.test(active.url)
                       ? 'cURL detected: parsing into these fields after 3 seconds of quiet.'
                       : 'Paste a cURL command into the URL field to fill this tab from it.'}
@@ -1957,7 +1987,7 @@ export default function ApiWorkspacePage() {
                   <div className="pt-1">
                     {tab === 'params' ? (
                       <div className="flex flex-col gap-2">
-                        <p className="text-[10.5px] text-text-mute">
+                        <p className="text-caption text-text-mute">
                           Query values are merged into the URL when the request is sent.
                         </p>
                         <RowEditor
@@ -1976,7 +2006,7 @@ export default function ApiWorkspacePage() {
 
                     {tab === 'headers' ? (
                       <div className="flex flex-col gap-2">
-                        <p className="text-[10.5px] text-text-mute">
+                        <p className="text-caption text-text-mute">
                           An explicit Authorization row wins over the Auth tab.
                         </p>
                         <RowEditor
@@ -1996,7 +2026,7 @@ export default function ApiWorkspacePage() {
                     {tab === 'body' ? (
                       <div className="flex flex-col gap-2">
                         <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
-                          <label className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10.5px] font-semibold text-text-dim">
+                          <label className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-caption font-semibold text-text-dim">
                             <Checkbox
                               checked={active.includeBody}
                               onChange={(event) => update({ includeBody: event.target.checked })}
@@ -2005,17 +2035,17 @@ export default function ApiWorkspacePage() {
                           </label>
                           <Select
                             value={active.bodyType}
-                            aria-label="Body language"
-                            title="Choose how the request body is formatted and sent."
-                            className="h-7 !w-[5rem] shrink-0 px-1 pr-5 text-[10.5px]"
-                            style={{ width: '5rem' }}
+                            aria-label="Body type"
+                            title="Choose JSON, text, XML, URL-encoded form, or multipart form data."
+                            className="h-7 !w-[10rem] shrink-0 px-1 pr-5 text-caption"
+                            style={{ width: '10rem' }}
                             disabled={!active.includeBody}
                             onChange={(event) => update({
                               bodyType: event.target.value as Draft['bodyType'],
                             })}
                           >
                             {BODY_TYPES.map((type) => (
-                              <option key={type} value={type}>{type.toUpperCase()}</option>
+                              <option key={type.value} value={type.value}>{type.label}</option>
                             ))}
                           </Select>
                           <Button
@@ -2036,23 +2066,115 @@ export default function ApiWorkspacePage() {
                           />
                         </div>
                         {active.bodyType === 'json' && active.includeBody ? (
-                          <span className={'text-[10.5px] font-semibold ' + (bodyJsonValid ? 'text-text-mute' : 'text-bad')}>
+                          <span className={'text-caption font-semibold ' + (bodyJsonValid ? 'text-text-mute' : 'text-bad')}>
                             {bodyJsonValid ? 'valid JSON' : 'invalid JSON: sent as raw text'}
                           </span>
                         ) : null}
-                        <VariableTextarea
-                          rows={9}
-                          aria-label="Request body"
-                          title="Request payload. JSON is parsed before sending when JSON is selected."
-                          placeholder='{"key": "value"}'
-                          value={active.body}
-                          disabled={!active.includeBody}
-                          project={project}
-                          collectionId={active.collectionId}
-                          onSaved={applyProjectVariableUpdate}
-                          onSubmit={() => void send()}
-                          onChange={(body) => update({ body })}
-                        />
+                        {active.bodyType === 'urlencoded' || active.bodyType === 'multipart' ? (
+                          <div className="space-y-2" aria-label="Form body fields">
+                            {active.bodyFields.map((field, index) => (
+                              <div key={field.id} className="grid min-w-0 grid-cols-[auto_minmax(5rem,1fr)_minmax(6rem,1.4fr)_auto] items-center gap-1.5 rounded-md border border-line-soft p-1.5">
+                                <Checkbox
+                                  checked={field.enabled}
+                                  aria-label={'Enable form field ' + String(index + 1)}
+                                  disabled={!active.includeBody}
+                                  onChange={(event) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, enabled: event.target.checked } : item) })}
+                                />
+                                <Input
+                                  value={field.key}
+                                  aria-label="Form field name"
+                                  placeholder="Key"
+                                  className="h-7 min-w-0 text-caption"
+                                  disabled={!active.includeBody}
+                                  onChange={(event) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, key: event.target.value } : item) })}
+                                />
+                                {active.bodyType === 'multipart' ? (
+                                  <div className="flex min-w-0 items-center gap-1">
+                                    <Select
+                                      value={field.kind}
+                                      aria-label="Multipart field type"
+                                      className="h-7 w-[4.5rem] shrink-0 px-1 text-micro"
+                                      disabled={!active.includeBody}
+                                      onChange={(event) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, kind: event.target.value as RequestBodyField['kind'] } : item) })}
+                                    >
+                                      <option value="text">Text</option>
+                                      <option value="file">File</option>
+                                    </Select>
+                                    {field.kind === 'file' ? (
+                                      <input
+                                        key={field.id + ':' + String(active.bodyFiles[field.id]?.name || '')}
+                                        type="file"
+                                        aria-label={'Select file for ' + (field.key || 'multipart field')}
+                                        className="min-w-0 flex-1 text-micro text-text-dim"
+                                        disabled={!active.includeBody}
+                                        onChange={(event) => {
+                                          const file = event.target.files?.[0];
+                                          if (!file) return;
+                                          update({ bodyFiles: { ...active.bodyFiles, [field.id]: file } });
+                                        }}
+                                      />
+                                    ) : (
+                                      <VariableInput
+                                        value={field.value}
+                                        aria-label="Form field value"
+                                        placeholder="Value"
+                                        project={project}
+                                        collectionId={active.collectionId}
+                                        onSaved={applyProjectVariableUpdate}
+                                        onChange={(value) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, value } : item) })}
+                                      />
+                                    )}
+                                  </div>
+                                ) : (
+                                  <VariableInput
+                                    value={field.value}
+                                    aria-label="Form field value"
+                                    placeholder="Value"
+                                    project={project}
+                                    collectionId={active.collectionId}
+                                    onSaved={applyProjectVariableUpdate}
+                                    onChange={(value) => update({ bodyFields: active.bodyFields.map((item) => item.id === field.id ? { ...item, value } : item) })}
+                                  />
+                                )}
+                                <IconButton
+                                  icon="close"
+                                  label="Remove form field"
+                                  onClick={() => {
+                                    update({
+                                      bodyFields: active.bodyFields.filter((item) => item.id !== field.id),
+                                      bodyFiles: Object.fromEntries(Object.entries(active.bodyFiles).filter(([id]) => id !== field.id)),
+                                    });
+                                  }}
+                                />
+                              </div>
+                            ))}
+                            <Button
+                              small
+                              icon="plus"
+                              disabled={!active.includeBody}
+                              onClick={() => update({ bodyFields: [...active.bodyFields, emptyBodyField()] })}
+                            >
+                              Add field
+                            </Button>
+                            {active.bodyType === 'multipart' ? (
+                              <p className="text-micro text-text-mute">Files are selected for this request and are not saved with the request.</p>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <VariableTextarea
+                            rows={9}
+                            aria-label="Request body"
+                            title="Request payload. JSON is parsed before sending when JSON is selected."
+                            placeholder='{"key": "value"}'
+                            value={active.body}
+                            disabled={!active.includeBody}
+                            project={project}
+                            collectionId={active.collectionId}
+                            onSaved={applyProjectVariableUpdate}
+                            onSubmit={() => void send()}
+                            onChange={(body) => update({ body })}
+                          />
+                        )}
                       </div>
                     ) : null}
 
@@ -2075,7 +2197,7 @@ export default function ApiWorkspacePage() {
                         </Select>
 
                         {active.authType === 'inherit' ? (
-                          <p className="rounded border border-line-soft bg-panel-alt px-2 py-1.5 text-[10.5px] text-text-mute">
+                          <p className="rounded border border-line-soft bg-panel-alt px-2 py-1.5 text-caption text-text-mute">
                             {activeCollection?.auth && activeCollection.auth.mode !== 'none'
                               ? `Using ${activeCollection.auth.mode} authentication from ${activeCollection.name}.`
                               : 'The containing collection has no authentication configured.'}
@@ -2144,14 +2266,14 @@ export default function ApiWorkspacePage() {
                           </div>
                         ) : null}
 
-                        <p className="aa-wrap-anywhere font-mono text-[10.5px] text-text-mute">
+                        <p className="aa-wrap-anywhere font-mono text-caption text-text-mute">
                           {auth
                             ? auth[0] + ': ' + (auth[0].toLowerCase() === 'authorization'
                               ? auth[1].slice(0, 12) + '...'
                               : '***')
                             : 'No auth header will be added.'}
                         </p>
-                        <p className="text-[10.5px] text-text-mute">
+                        <p className="text-caption text-text-mute">
                           Credentials stay in this browser session; only the resulting header is sent.
                         </p>
                       </div>
@@ -2171,7 +2293,7 @@ export default function ApiWorkspacePage() {
 
             <Card className="p-3">
               <div className="mb-2 flex items-center justify-between gap-2">
-                <h2 className="text-[12.5px] font-bold text-text">Response</h2>
+                <h2 className="text-body-sm font-bold text-text">Response</h2>
                 {active?.response ? <Badge tone="neutral">{truncate(active.url, 46)}</Badge> : null}
               </div>
               <ResponsePanel
@@ -2196,7 +2318,7 @@ export default function ApiWorkspacePage() {
           <aside className="flex min-w-0 flex-col gap-3">
             <Card className="p-3">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[12.5px] font-bold text-text">Collections</h2>
+                <h2 className="text-body-sm font-bold text-text">Collections</h2>
                 <Button small icon="plus" onClick={() => setCreating(true)}>New</Button>
               </div>
 
@@ -2238,7 +2360,7 @@ export default function ApiWorkspacePage() {
                         />
                         <button
                           type="button"
-                          className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left text-[12px] font-semibold text-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                          className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left text-body-sm font-semibold text-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                           aria-expanded={!collapsed}
                           aria-label={`${collapsed ? 'Expand' : 'Collapse'} ${collection.name} requests`}
                           onClick={() => setCollapsedCollections((current) => ({
@@ -2249,7 +2371,7 @@ export default function ApiWorkspacePage() {
                           <Icon name={collapsed ? 'chevronRight' : 'chevronDown'} size={12} className="shrink-0 text-text-mute" />
                           <span className="truncate">{collection.name}</span>
                         </button>
-                        <span className="shrink-0 font-mono text-[10px] text-text-mute">
+                        <span className="shrink-0 font-mono text-micro text-text-mute">
                           {String(on) + '/' + String(total)}
                         </span>
                         <Menu
@@ -2308,13 +2430,13 @@ export default function ApiWorkspacePage() {
                                 <div className="flex items-center gap-1.5 bg-panel px-2 py-1">
                                   <button
                                     type="button"
-                                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-semibold text-text-dim hover:text-text"
+                                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-body-sm font-semibold text-text-dim hover:text-text"
                                     onClick={() => setCollapsedFolders((prev) => ({ ...prev, [folder.id]: !prev[folder.id] }))}
                                   >
                                     <Icon name={fCollapsed ? 'chevronRight' : 'chevronDown'} size={11} className="shrink-0 text-text-mute" />
                                     <Icon name="layers" size={11} className="shrink-0 text-accent" />
                                     <span className="truncate">{folder.name}</span>
-                                    <span className="ml-auto font-mono text-[10px] text-text-mute">{folderReqs.length}</span>
+                                    <span className="ml-auto font-mono text-micro text-text-mute">{folderReqs.length}</span>
                                   </button>
                                   <Menu
                                     label={'Actions for folder ' + folder.name}
@@ -2327,7 +2449,7 @@ export default function ApiWorkspacePage() {
                                 {!fCollapsed ? (
                                   <ul className="flex flex-col pl-3">
                                     {folderReqs.length === 0 ? (
-                                      <li className="px-2 py-1 text-[10px] text-text-mute">Drop endpoints here</li>
+                                      <li className="px-2 py-1 text-micro text-text-mute">Drop endpoints here</li>
                                     ) : folderReqs.map((request) => {
                                       const eligible = request.include_for_generation ?? request.include ?? false;
                                       return (
@@ -2345,7 +2467,7 @@ export default function ApiWorkspacePage() {
                                           <MethodBadge method={request.method} />
                                           <button
                                             type="button"
-                                            className="min-w-0 flex-1 truncate text-left text-[11.5px] text-text hover:text-accent"
+                                            className="min-w-0 flex-1 truncate text-left text-body-sm text-text hover:text-accent"
                                             title={request.url}
                                             onClick={() => openSaved(request)}
                                           >
@@ -2380,7 +2502,7 @@ export default function ApiWorkspacePage() {
                             }}
                           >
                             {visible.filter((r) => !r.folder_id).length === 0 && (collection.folders || []).length === 0 ? (
-                              <li className="px-2 py-1.5 text-[10.5px] text-text-mute">No matching requests.</li>
+                              <li className="px-2 py-1.5 text-caption text-text-mute">No matching requests.</li>
                             ) : null}
                             {visible.filter((r) => !r.folder_id).map((request) => {
                               const eligible = request.include_for_generation ?? request.include ?? false;
@@ -2399,7 +2521,7 @@ export default function ApiWorkspacePage() {
                                   <MethodBadge method={request.method} />
                                   <button
                                     type="button"
-                                    className="min-w-0 flex-1 truncate text-left text-[11.5px] text-text hover:text-accent"
+                                    className="min-w-0 flex-1 truncate text-left text-body-sm text-text hover:text-accent"
                                     title={request.url}
                                     onClick={() => openSaved(request)}
                                   >
@@ -2437,7 +2559,7 @@ export default function ApiWorkspacePage() {
         wide
         footer={importPreview ? (
           <>
-            <span className="mr-auto text-[10.5px] text-text-mute">
+            <span className="mr-auto text-caption text-text-mute">
               {String(importSelected.size)} of {String(importPreview.endpoints.length)} endpoints selected
             </span>
             <Button disabled={busy} onClick={() => setImportPreview(null)}>Back to source</Button>
@@ -2478,7 +2600,7 @@ export default function ApiWorkspacePage() {
               </Field>
             ) : (
               <Field label="Document content" tooltip="Paste an OpenAPI/Swagger document, Postman collection, or endpoint documentation in Markdown or plain text.">
-                <Textarea rows={8} value={importContent} placeholder="Paste API documentation here" onChange={(event) => setImportContent(event.target.value)} className="font-mono text-[11px]" />
+                <Textarea rows={8} value={importContent} placeholder="Paste API documentation here" onChange={(event) => setImportContent(event.target.value)} className="font-mono text-caption" />
               </Field>
             )}
             <Field label="API base URL" tooltip="Used to resolve relative paths such as /v1/orders. Leave blank when the source already has server URLs.">
@@ -2516,7 +2638,7 @@ export default function ApiWorkspacePage() {
             ) : null}
             <div className="flex items-center gap-2">
               <Badge tone="neutral">{importPreview.source_format}</Badge>
-              <span className="text-[11px] text-text-mute">Review and choose where to save the selected requests.</span>
+              <span className="text-caption text-text-mute">Review and choose where to save the selected requests.</span>
             </div>
             <div className="grid gap-3 rounded-md border border-line bg-panel-alt p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
               <Field label="Destination collection" tooltip="All selected requests are saved to this collection.">
@@ -2539,7 +2661,7 @@ export default function ApiWorkspacePage() {
               </Button>
             </div>
             {importDestinationCollection ? (
-              <p className="-mt-1 text-[10.5px] text-text-mute">
+              <p className="-mt-1 text-caption text-text-mute">
                 New requests will be added to {collections.find((item) => item.id === importDestinationCollection)?.name || 'the selected collection'}.
               </p>
             ) : null}
@@ -2550,10 +2672,10 @@ export default function ApiWorkspacePage() {
                   <Checkbox checked={importSelected.has(id)} aria-label={'Import ' + String(endpoint.name || endpoint.url || 'endpoint')} onChange={(event) => setImportSelected((old) => { const next = new Set(old); if (event.target.checked) next.add(id); else next.delete(id); return next; })} />
                   <Badge tone="neutral" dot={false}>{String(endpoint.method || 'GET')}</Badge>
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[11.5px] font-semibold text-text">{String(endpoint.name || 'Untitled request')}</span>
-                    <span className="block truncate font-mono text-[10px] text-text-mute">{String(endpoint.url || '')}</span>
+                    <span className="block truncate text-body-sm font-semibold text-text">{String(endpoint.name || 'Untitled request')}</span>
+                    <span className="block truncate font-mono text-micro text-text-mute">{String(endpoint.url || '')}</span>
                   </span>
-                  <span className="max-w-[15rem] truncate text-[10px] text-text-mute">{String(endpoint.description || '')}</span>
+                  <span className="max-w-[15rem] truncate text-micro text-text-mute">{String(endpoint.description || '')}</span>
                 </label>;
               })}
             </div>
@@ -2679,7 +2801,7 @@ export default function ApiWorkspacePage() {
           </>
         }
       >
-        <p className="text-[12px] text-text-dim">Deleted items cannot be restored.</p>
+        <p className="text-body-sm text-text-dim">Deleted items cannot be restored.</p>
       </Modal>
 
       <Modal
@@ -2696,7 +2818,7 @@ export default function ApiWorkspacePage() {
           </>
         }
       >
-        <p className="text-[12px] text-text-dim">This action cannot be undone.</p>
+        <p className="text-body-sm text-text-dim">This action cannot be undone.</p>
       </Modal>
 
       <Modal
@@ -2721,7 +2843,7 @@ export default function ApiWorkspacePage() {
               New environment
             </Button>
             {(project?.environments || []).map((env) => (
-              <div key={env.id} className="flex items-center justify-between gap-1 rounded border border-line-soft px-2 py-1 text-[11.5px]">
+              <div key={env.id} className="flex items-center justify-between gap-1 rounded border border-line-soft px-2 py-1 text-body-sm">
                 <button
                   type="button"
                   className="min-w-0 flex-1 truncate text-left font-medium text-text hover:text-accent"
@@ -2943,7 +3065,7 @@ export default function ApiWorkspacePage() {
           </>
         )}
       >
-        <p className="text-[12px] text-text-dim">
+        <p className="text-body-sm text-text-dim">
           {!active?.collectionId
             ? 'Select a collection in the request header, then click Save endpoint now.'
             : 'Click "Save endpoint now" to persist this endpoint, then click Save response again.'}

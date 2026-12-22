@@ -40,7 +40,7 @@ def parse_curl(curl_string: str) -> dict:
 - Do NOT use emojis in any documentation, code comments, or README files.
 - Do NOT hardcode secrets or API keys in source code. Use environment variables.
 - Use the configured PostgreSQL persistence layer; do not replace durable project data with in-memory storage.
-- Do NOT implement authentication or authorization for MVP.
+- Authentication and RBAC (JWT sessions, `super_admin`, and per-project `owner`/`editor`/`viewer` roles) already exist; do not weaken or bypass them.
 - Do NOT write unnecessary functions or methods. Keep code flat and readable.
 
 ## HTTP Client Standard
@@ -48,6 +48,6 @@ def parse_curl(curl_string: str) -> dict:
 - Do NOT use httpx, urllib, or other HTTP clients unless explicitly approved.
 
 ## LLM Integration Standard
-- Support multiple free-tier LLM providers.
+- Support multiple free-tier LLM providers, plus the optional paid Anthropic provider (raw `requests` calls to the Messages API).
 - Implement automatic fallback: if Provider A hits a token or rate limit, switch to Provider B.
 - Log which provider was used for each generation request.

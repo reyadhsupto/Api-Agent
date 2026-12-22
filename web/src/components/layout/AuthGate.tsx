@@ -70,31 +70,23 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
           {children}
         </div>
         {status !== 'ready' ? (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-canvas/90 p-4 backdrop-blur-sm" role="presentation">
-            <div className="w-full max-w-sm rounded-xl border border-line-strong bg-panel p-6 text-center shadow-3" role="dialog" aria-modal="true" aria-labelledby="session-title">
-              <span className="relative mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-line-accent bg-accent-soft">
-                {status === 'checking' ? (
-                  <span className="h-6 w-6 animate-spin rounded-full border-[3px] border-accent border-r-transparent" aria-hidden="true" />
-                ) : (
-                  <span className="text-xl font-bold text-warn" aria-hidden="true">!</span>
-                )}
-              </span>
+          <div className="aa-scene fixed inset-0 z-[100] flex items-center justify-center p-4" role="presentation">
+            <div className="w-full max-w-sm rounded-lg border border-line-strong bg-panel p-6 text-center shadow-2" role="dialog" aria-modal="true" aria-labelledby="session-title">
+              {status === 'checking' ? (
+                <span className="mx-auto block h-5 w-5 animate-spin rounded-full border-2 border-accent border-r-transparent" aria-hidden="true" />
+              ) : null}
               <h1 id="session-title" className="mt-4 text-base font-bold text-text">
                 {status === 'checking' ? 'Checking your session' : 'Could not verify your session'}
               </h1>
-              <p className="mt-1.5 text-[12px] leading-relaxed text-text-dim" role="status" aria-live="polite">
-                {status === 'checking' ? 'Securing your workspace…' : error}
+              <p className="mt-1.5 text-body-sm leading-relaxed text-text-dim" role="status" aria-live="polite">
+                {status === 'checking' ? 'This usually takes a second.' : error}
               </p>
               {status === 'unavailable' ? (
                 <div className="mt-4 flex justify-center gap-2">
                   <Button tone="primary" onClick={value.retry}>Retry</Button>
                   <Button onClick={() => router.replace('/login')}>Sign in</Button>
                 </div>
-              ) : (
-                <div className="mt-5 h-1 overflow-hidden rounded-full bg-line-soft" aria-hidden="true">
-                  <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />
-                </div>
-              )}
+              ) : null}
             </div>
           </div>
         ) : null}

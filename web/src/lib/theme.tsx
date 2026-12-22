@@ -2,8 +2,29 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
-/** Supported palettes. */
-export type Theme = 'dark' | 'light';
+/** Supported palettes, generated from design/tokens.py. */
+export type Theme = 'light' | 'dark' | 'paper' | 'midnight';
+
+/** Palettes in the order the Appearance menu lists them, with their labels. */
+export const THEMES: Array<{ id: Theme; label: string; note: string }> = [
+  { id: 'light', label: 'Light', note: 'Grey and white' },
+  { id: 'dark', label: 'Dark', note: 'Pure black' },
+  { id: 'paper', label: 'Paper', note: 'Warm notebook' },
+  { id: 'midnight', label: 'Midnight', note: 'Blue-black' },
+];
+
+/** Palettes that use the dark colour scheme and the `dark` class. */
+const DARK_THEMES: ReadonlySet<Theme> = new Set<Theme>(['dark', 'midnight']);
+
+/**
+ * Narrow a stored value to a known palette.
+ *
+ * @param value - Raw value, usually from localStorage.
+ * @returns The palette, or null when the value is unknown.
+ */
+function asTheme(value: unknown): Theme | null {
+  return THEMES.some((item) => item.id === value) ? (value as Theme) : null;
+}
 
 const STORAGE_KEY = 'aa-theme';
 
@@ -18,9 +39,11 @@ export const DEFAULT_THEME: Theme = 'light';
  */
 export const THEME_BOOT_SCRIPT = [
   'try{',
-  "var t=window.localStorage.getItem('" + STORAGE_KEY + "');",
-  "if(t==='dark'){document.documentElement.classList.add('dark');document.documentElement.style.colorScheme='dark';}",
-  "else{document.documentElement.classList.remove('dark');document.documentElement.style.colorScheme='light';}",
+  "var t=window.localStorage.getItem('" + STORAGE_KEY + "'),r=document.documentElement;",
+  "if(['light','dark','paper','midnight'].indexOf(t)<0){t='" + DEFAULT_THEME + "';}",
+  "var d=t==='dark'||t==='midnight';",
+  "r.classList.toggle('dark',d);r.style.colorScheme=d?'dark':'light';",
+  "if(t==='paper'||t==='midnight'){r.setAttribute('data-theme',t);}else{r.removeAttribute('data-theme');}",
   '}catch(e){}',
 ].join('');
 
@@ -39,8 +62,11 @@ const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
  */
 function applyTheme(theme: Theme): void {
   const root = document.documentElement;
-  root.classList.toggle('dark', theme === 'dark');
-  root.style.colorScheme = theme;
+  const dark = DARK_THEMES.has(theme);
+  root.classList.toggle('dark', dark);
+  root.style.colorScheme = dark ? 'dark' : 'light';
+  if (theme === 'paper' || theme === 'midnight') root.setAttribute('data-theme', theme);
+  else root.removeAttribute('data-theme');
 }
 
 /**
@@ -55,7 +81,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const stored = window.localStorage.getItem(STORAGE_KEY);
-    const next: Theme = stored === 'light' || stored === 'dark' ? stored : DEFAULT_THEME;
+    const next: Theme = asTheme(stored) ?? DEFAULT_THEME;
     hydrated.current = true;
     setThemeState(next);
     applyTheme(next);
@@ -68,8 +94,12 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, [theme]);
 
   const setTheme = useCallback((next: Theme) => setThemeState(next), []);
+  /** Step to the next palette in menu order; used by the compact switch. */
   const toggleTheme = useCallback(
-    () => setThemeState((previous) => (previous === 'dark' ? 'light' : 'dark')),
+    () => setThemeState((previous) => {
+      const index = THEMES.findIndex((item) => item.id === previous);
+      return THEMES[(index + 1) % THEMES.length].id;
+    }),
     [],
   );
 

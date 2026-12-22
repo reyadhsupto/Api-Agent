@@ -154,7 +154,7 @@ export default function VariablePlaceholderBar({
               onClick={() => (isOpen ? setOpenKey(null) : openEditorFor(key))}
               aria-expanded={isOpen}
               className={cx(
-                'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent',
+                'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-caption transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent',
                 resolved
                   ? 'border-ok/40 bg-ok/10 text-text hover:border-ok'
                   : 'border-warn/50 bg-warn/10 text-warn hover:border-warn',
@@ -172,7 +172,7 @@ export default function VariablePlaceholderBar({
                 className="absolute left-0 top-full z-50 mt-1 w-72 rounded-lg border border-line bg-elevated p-3 shadow-3"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-mono text-[11.5px] font-bold text-text">{`{{${key}}}`}</span>
+                  <span className="truncate font-mono text-body-sm font-bold text-text">{`{{${key}}}`}</span>
                   <Badge tone={detail.source === 'environment' ? 'accent' : detail.source === 'collection' ? 'info' : 'warn'}>
                     {detail.source === 'environment'
                       ? `Env: ${detail.environmentName}`
@@ -182,8 +182,8 @@ export default function VariablePlaceholderBar({
                   </Badge>
                 </div>
 
-                <div className="mt-2 rounded border border-line-soft bg-panel-alt px-2 py-1.5 font-mono text-[11px]">
-                  <span className="text-[10px] uppercase tracking-wide text-text-mute">Resolved: </span>
+                <div className="mt-2 rounded border border-line-soft bg-panel-alt px-2 py-1.5 font-mono text-caption">
+                  <span className="text-micro uppercase tracking-wide text-text-mute">Resolved: </span>
                   <span className={resolved ? 'aa-wrap-anywhere text-text' : 'text-warn'}>
                     {resolved ? (detail.value || '(empty string)') : 'Unset'}
                   </span>
@@ -191,11 +191,11 @@ export default function VariablePlaceholderBar({
 
                 <div className="mt-2.5 flex flex-col gap-2">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[10.5px] font-semibold text-text-mute">Save to:</span>
+                    <span className="text-caption font-semibold text-text-mute">Save to:</span>
                     <Select
                       value={target}
                       aria-label={`Target scope for ${key}`}
-                      className="h-7 flex-1 text-[11px]"
+                      className="h-7 flex-1 text-caption"
                       onChange={(e) => setTarget(e.target.value as 'environment' | 'collection')}
                     >
                       {activeEnv ? (
@@ -217,7 +217,7 @@ export default function VariablePlaceholderBar({
                         value={draftValue}
                         aria-label={`Value for ${key}`}
                         placeholder="Variable value"
-                        className="h-7 flex-1 font-mono text-[11px]"
+                        className="h-7 flex-1 font-mono text-caption"
                         onChange={(e) => setDraftValue(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
@@ -236,7 +236,7 @@ export default function VariablePlaceholderBar({
                       </Button>
                     </div>
                   ) : (
-                    <p className="text-[10.5px] text-text-mute">
+                    <p className="text-caption text-text-mute">
                       Activate an environment or select a collection to save this variable.
                     </p>
                   )}

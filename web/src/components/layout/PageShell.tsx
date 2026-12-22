@@ -44,10 +44,10 @@ export function PageHeader({
   actions?: React.ReactNode;
 }) {
   return (
-    <header className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3">
+    <header className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
       <div className="min-w-0">
-        <h1 className="text-[18px] font-semibold leading-tight tracking-[-0.025em] text-text">{title}</h1>
-        {description ? <p className="mt-1 text-[12.5px] leading-5 text-text-dim">{description}</p> : null}
+        <h1 className="text-title font-bold leading-tight tracking-[-0.025em] text-text">{title}</h1>
+        {description ? <p className="mt-1 max-w-3xl text-body-sm text-text-dim">{description}</p> : null}
       </div>
       {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
     </header>

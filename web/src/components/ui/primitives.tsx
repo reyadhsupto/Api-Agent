@@ -36,14 +36,14 @@ export function TableSkeleton({ rows = 4, columns = 4 }: { rows?: number; column
   );
 }
 
-/** Show a branded not-found state for missing or inaccessible workspace content. */
+/** Show a not-found state for missing or inaccessible workspace content. */
 export function NotFoundState({ title = 'Page not found', body = 'This page may have moved, or you may not have access.' }: { title?: string; body?: string }) {
   return (
-    <div className="mx-auto flex min-h-[55vh] max-w-lg flex-col items-center justify-center text-center">
-      <span className="flex h-16 w-16 items-center justify-center rounded-2xl border border-line-accent bg-accent-soft text-2xl font-black text-accent">404</span>
-      <h1 className="mt-5 text-xl font-bold tracking-tight text-text">{title}</h1>
-      <p className="mt-2 text-sm leading-relaxed text-text-dim">{body}</p>
-      <Link href="/workspace" className="mt-5 inline-flex h-9 items-center rounded-md border border-line-strong bg-panel-alt px-3 text-sm font-semibold text-text hover:bg-hover">Go to workspace</Link>
+    <div className="aa-scene mx-auto flex min-h-[55vh] max-w-2xl flex-col items-center justify-center rounded-lg border border-line px-6 text-center">
+      <p className="font-mono text-body-sm font-semibold text-text-mute">404</p>
+      <h1 className="mt-2 text-xl font-bold tracking-tight text-text">{title}</h1>
+      <p className="mt-2 text-body leading-relaxed text-text-dim">{body}</p>
+      <Link href="/workspace" className="mt-5 inline-flex h-9 items-center rounded-md border border-line-strong bg-panel-alt px-3 text-body-sm font-semibold text-text transition-colors hover:border-line-accent hover:bg-hover">Go to workspace</Link>
     </div>
   );
 }
@@ -53,12 +53,12 @@ const FOCUS = 'focus-visible:outline focus-visible:outline-2 focus-visible:outli
 type Tone = 'primary' | 'secondary' | 'ghost' | 'danger' | 'success' | 'dangerSolid';
 
 const BUTTON_TONE: Record<Tone, string> = {
-  primary: 'border border-accent bg-accent text-on-accent hover:bg-accent-hover',
-  secondary: 'border border-line-strong bg-panel-alt text-text hover:bg-hover',
+  primary: 'border border-accent-fill bg-accent-fill text-on-accent hover:border-accent-fill-hover hover:bg-accent-fill-hover active:bg-accent-fill-press',
+  secondary: 'border border-line-strong bg-panel-alt text-text hover:border-line-accent hover:bg-hover',
   ghost: 'border border-transparent bg-transparent text-text-dim hover:bg-hover hover:text-text',
-  danger: 'border border-bad/40 bg-bad/10 text-bad hover:bg-bad/20',
-  success: 'border border-ok bg-ok text-white hover:bg-ok-strong',
-  dangerSolid: 'border border-bad bg-bad text-white hover:bg-bad-strong',
+  danger: 'border border-bad/40 bg-bad-soft text-bad hover:bg-bad/20',
+  success: 'border border-ok bg-ok text-on-status hover:bg-ok-strong',
+  dangerSolid: 'border border-bad bg-bad text-on-status hover:bg-bad-strong',
 };
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -84,8 +84,10 @@ export function Button({ tone = 'secondary', small = false, icon, loading = fals
       type="button"
       aria-busy={loading || undefined}
       className={cx(
-        'inline-flex select-none items-center justify-center gap-1.5 rounded-md font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45',
-        small ? 'h-7 px-2 text-[11.5px]' : 'h-9 px-3 text-[12.5px]',
+        'inline-flex select-none items-center justify-center gap-1.5 rounded-md font-semibold',
+        'transition-colors duration-150',
+        'disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45',
+        small ? 'h-7 px-2.5 text-caption' : 'h-9 px-3.5 text-body-sm',
         BUTTON_TONE[tone],
         FOCUS,
         className,
@@ -141,7 +143,7 @@ export function IconButton({ icon, label, tone = 'ghost', className, ...rest }: 
 }
 
 const FIELD = cx(
-  'w-full rounded-md border border-line-strong bg-panel-alt px-2.5 text-[12.5px] text-text',
+  'w-full rounded-md border border-line-strong bg-panel-alt px-2.5 text-body-sm text-text',
   'placeholder:text-text-mute transition-colors hover:border-line-contrast',
   'focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25',
   'disabled:cursor-not-allowed disabled:opacity-50',
@@ -161,12 +163,12 @@ export function Field({
 }) {
   return (
     <label className="flex min-w-0 flex-col gap-1.5">
-      <span className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-[0.09em] text-text-mute">
+      <span className="flex items-center gap-1 text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
         {label}
         {tooltip ? <abbr title={tooltip} aria-label={tooltip} tabIndex={0} className="cursor-help no-underline text-accent">?</abbr> : null}
       </span>
       {children}
-      {hint ? <span className="text-[11px] text-text-mute">{hint}</span> : null}
+      {hint ? <span className="text-caption text-text-mute">{hint}</span> : null}
     </label>
   );
 }
@@ -204,26 +206,54 @@ export function Checkbox(props: React.InputHTMLAttributes<HTMLInputElement>) {
 }
 
 const CARD_TONE = {
-  plain: 'border-line bg-panel',
+  plain: 'border-line bg-panel shadow-1',
   quiet: 'border-line-soft bg-panel-alt',
   inset: 'border-line-soft bg-canvas',
   raised: 'border-line-strong bg-elevated shadow-2',
 };
 
-/** Surface recipe used by every card, row group, and dialog body. */
+/**
+ * Surface recipe used by every card, row group, and dialog body.
+ *
+ * @param props - Surface tone, optional hover edge for clickable cards, and content.
+ * @returns Card element.
+ */
 export function Card({
   tone = 'plain',
+  interactive = false,
   className,
   children,
 }: {
   tone?: keyof typeof CARD_TONE;
+  /** Show a stronger edge on hover; use when the whole card is a link or button. */
+  interactive?: boolean;
   className?: string;
   children: React.ReactNode;
 }) {
-  return <div className={cx('rounded-lg border', CARD_TONE[tone], className)}>{children}</div>;
+  return (
+    <div
+      className={cx(
+        'rounded-lg border',
+        CARD_TONE[tone],
+        interactive && 'transition-colors duration-150 hover:border-line-strong hover:bg-hover',
+        className,
+      )}
+    >
+      {children}
+    </div>
+  );
 }
 
 export type BadgeTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'bad' | 'info';
+
+const BADGE_TONE: Record<BadgeTone, string> = {
+  neutral: 'border-chip-line bg-chip-fill',
+  accent: 'border-line-accent bg-accent-soft',
+  ok: 'border-ok/35 bg-ok-soft',
+  warn: 'border-warn/35 bg-warn-soft',
+  bad: 'border-bad/35 bg-bad-soft',
+  info: 'border-info/35 bg-info-soft',
+};
 
 const DOT_TONE: Record<BadgeTone, string> = {
   neutral: 'bg-text-mute',
@@ -237,8 +267,8 @@ const DOT_TONE: Record<BadgeTone, string> = {
 /**
  * Render a compact status badge.
  *
- * Meaning is carried by the dot and the border, and the label stays in the
- * normal text colour, so contrast holds in both palettes.
+ * Meaning is carried by the dot, the tinted fill, and the border, and the
+ * label stays in the normal text colour, so contrast holds in both palettes.
  */
 export function Badge({
   tone = 'neutral',
@@ -257,8 +287,9 @@ export function Badge({
     <span
       title={title}
       className={cx(
-        'inline-flex items-center gap-1.5 rounded-pill border border-chip-line bg-chip-fill px-2 py-0.5',
-        'text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text',
+        'inline-flex items-center gap-1.5 rounded-pill border px-2 py-0.5',
+        'text-micro font-semibold uppercase tracking-label text-text',
+        BADGE_TONE[tone],
         className,
       )}
     >
@@ -283,7 +314,7 @@ export function MethodBadge({ method, className }: { method?: string; className?
     <span
       className={cx(
         'inline-flex min-w-[3.2rem] justify-center rounded-sm border px-1.5 py-0.5',
-        'font-mono text-[10px] font-bold uppercase tracking-[0.03em]',
+        'font-mono text-micro font-bold uppercase tracking-label',
         METHOD_TONE[value] || 'border-line-strong bg-chip-fill text-text-dim',
         className,
       )}
@@ -322,7 +353,7 @@ export function Tooltip({ children, label }: { children: React.ReactNode; label:
       {children}
       <span
         className={cx(
-          'pointer-events-none absolute bottom-full mb-2 w-max max-w-xs rounded bg-text text-white px-2 py-1 text-[10px] opacity-0 transition-opacity group-hover:opacity-100',
+          'pointer-events-none absolute bottom-full mb-2 w-max max-w-xs rounded bg-text px-2 py-1 text-micro text-canvas shadow-2 opacity-0 transition-opacity group-hover:opacity-100',
           'z-50 text-center whitespace-nowrap'
         )}
       >
@@ -335,7 +366,7 @@ export function Tooltip({ children, label }: { children: React.ReactNode; label:
 /** Render a small spinner with a label. */
 export function Spinner({ label = 'Loading' }: { label?: string }) {
   return (
-    <span className="inline-flex items-center gap-2 text-[12px] text-text-mute">
+    <span className="inline-flex items-center gap-2 text-body-sm text-text-mute">
       <svg className="h-3.5 w-3.5 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="3" opacity="0.25" />
         <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
@@ -345,30 +376,38 @@ export function Spinner({ label = 'Loading' }: { label?: string }) {
   );
 }
 
-/** Render an empty state with one primary action. */
+/**
+ * Render an empty state with an optional icon and one primary action.
+ *
+ * @param props - Title, body, optional icon, and an action element.
+ * @returns Empty-state element.
+ */
 export function EmptyState({
   title,
   body,
   action,
+  icon = 'layers',
 }: {
   title: string;
   body?: React.ReactNode;
   action?: React.ReactNode;
+  icon?: IconName;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-line-strong px-6 py-10 text-center">
-      <p className="text-[13.5px] font-semibold text-text">{title}</p>
-      {body ? <p className="max-w-md text-[12px] text-text-dim">{body}</p> : null}
+    <div className="flex flex-col items-center justify-center gap-2 aa-scene rounded-lg border border-dashed border-line-strong px-6 py-10 text-center">
+      <span aria-hidden="true" className="mb-1 text-text-mute"><Icon name={icon} size={22} /></span>
+      <p className="text-body font-semibold text-text">{title}</p>
+      {body ? <p className="max-w-md text-body-sm text-text-dim">{body}</p> : null}
       {action ? <div className="pt-2">{action}</div> : null}
     </div>
   );
 }
 
 const NOTICE_TONE = {
-  ok: 'border-ok/40 bg-ok/10 text-text',
-  warn: 'border-warn/40 bg-warn/10 text-text',
-  bad: 'border-bad/40 bg-bad/10 text-text',
-  info: 'border-info/40 bg-info/10 text-text',
+  ok: 'border-ok/40 bg-ok-soft text-text',
+  warn: 'border-warn/40 bg-warn-soft text-text',
+  bad: 'border-bad/40 bg-bad-soft text-text',
+  info: 'border-info/40 bg-info-soft text-text',
 };
 
 /** Render one inline notice with a tone-matched border. */
@@ -394,7 +433,7 @@ export function Notice({
   }, [message, tone, transient]);
 
   if (transient) return null;
-  return <div className={cx('rounded-md border px-3 py-2 text-[12px]', NOTICE_TONE[tone])}>{children}</div>;
+  return <div className={cx('rounded-md border px-3 py-2 text-body-sm', NOTICE_TONE[tone])}>{children}</div>;
 }
 
 /** One action inside a Menu. */
@@ -491,7 +530,7 @@ export function Menu({
         <div
           ref={menu}
           style={{ top: position.top, right: position.right }}
-          className="fixed z-[100] max-h-[min(16rem,calc(100dvh-1rem))] w-52 overflow-y-auto rounded-md border border-line-strong bg-elevated py-1 shadow-3"
+          className="fixed z-[100] max-h-[min(16rem,calc(100dvh-1rem))] w-52 overflow-y-auto rounded-lg border border-line-strong bg-elevated p-1 shadow-3"
         >
           {items.map((item) => (
             <button
@@ -503,7 +542,7 @@ export function Menu({
                 item.onSelect();
               }}
               className={cx(
-                'flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] transition-colors',
+                'flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-body-sm transition-colors',
                 'hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40',
                 item.danger ? 'text-bad' : 'text-text',
               )}
@@ -567,7 +606,7 @@ export function Modal({
   return createPortal(
     <div
       role="presentation"
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/65 p-4 sm:p-8"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 sm:p-8"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -577,14 +616,14 @@ export function Modal({
         aria-modal="true"
         aria-label={title}
         className={cx(
-          'my-auto w-full overflow-hidden rounded-xl border border-line-strong bg-elevated shadow-3',
+          'relative my-auto w-full overflow-hidden rounded-lg border border-line-strong bg-elevated shadow-3',
           wide ? 'max-w-4xl' : 'max-w-xl',
         )}
       >
         <header className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
           <div className="min-w-0">
-            <h2 className="text-[15px] font-bold text-text">{title}</h2>
-            {description ? <p className="mt-1 text-[12px] text-text-dim">{description}</p> : null}
+            <h2 className="text-title font-bold text-text">{title}</h2>
+            {description ? <p className="mt-1 text-body-sm text-text-dim">{description}</p> : null}
           </div>
           <IconButton icon="close" label={'Close ' + title} onClick={onClose} />
         </header>
@@ -629,13 +668,13 @@ export function Tabs({
             aria-selected={active}
             onClick={() => onChange(tab.id)}
             className={cx(
-              'inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-[12px] font-semibold transition-colors',
-              active ? 'border-accent text-text' : 'border-transparent text-text-dim hover:text-text',
+              'inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-body-sm font-semibold transition-colors',
+              active ? 'border-accent text-text' : 'border-transparent text-text-dim hover:border-line-strong hover:text-text',
             )}
           >
             {tab.label}
             {tab.badge ? (
-              <span className="rounded-pill bg-chip-fill px-1.5 py-0.5 text-[10px] text-text-dim">{tab.badge}</span>
+              <span className={cx('rounded-pill px-1.5 py-0.5 text-micro', active ? 'bg-accent-soft text-accent' : 'bg-chip-fill text-text-dim')}>{tab.badge}</span>
             ) : null}
           </button>
         );

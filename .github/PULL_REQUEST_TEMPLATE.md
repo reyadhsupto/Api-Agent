@@ -37,7 +37,7 @@ N.B: All tasks needs to be checked before merging the pull request
 
 - [ ] Unit tests pass (`make test`)
 - [ ] Backend starts successfully (`make run-backend`)
-- [ ] Frontend starts successfully (`make run-frontend`)
+- [ ] Frontend starts successfully (`make run-local-web`)
 - [ ] Manual smoke test completed
 
 ## Checklist

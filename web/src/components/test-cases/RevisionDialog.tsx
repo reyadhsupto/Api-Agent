@@ -329,7 +329,7 @@ export default function RevisionDialog({
       )}
     >
       <div className="flex flex-col gap-3">
-        {error ? <Notice tone="bad">{error}</Notice> : null}
+        {error ? <Notice tone="bad" inline>Could not load generation history: {error}</Notice> : null}
         {reasons.length > 0 ? (
           <Notice tone="warn">
             <span className="block font-semibold">Cannot generate yet</span>
@@ -340,7 +340,7 @@ export default function RevisionDialog({
         ) : null}
 
         <section className="flex flex-col gap-1.5">
-          <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+          <h4 className="text-caption font-bold uppercase tracking-eyebrow text-text-dim">
             1 - Source action
           </h4>
           <Select
@@ -366,22 +366,22 @@ export default function RevisionDialog({
             })}
           </Select>
           {source ? (
-            <p className="text-[10px] text-text-mute">
+            <p className="text-micro text-text-mute">
               {truncate(String(source.business_requirements || ''), 220)}
             </p>
           ) : null}
         </section>
 
         <section className="flex flex-col gap-1.5">
-          <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+          <h4 className="text-caption font-bold uppercase tracking-eyebrow text-text-dim">
             {'2 - Baseline (' + String(baselineIds.length) + ')'}
           </h4>
-          <p className="text-[10px] text-text-mute">
+          <p className="text-micro text-text-mute">
             Selected cases form the starting point. They can be updated for this release or kept unchanged.
           </p>
           <div className="aa-scroll max-h-[16rem] overflow-y-auto rounded border border-line bg-panel-alt p-1.5">
             {groups.length === 0 ? (
-              <p className="px-1 py-1 text-[11px] text-text-mute">
+              <p className="px-1 py-1 text-caption text-text-mute">
                 Choose a source action that produced cases.
               </p>
             ) : null}
@@ -395,7 +395,7 @@ export default function RevisionDialog({
                       aria-label={'Select group ' + group.label}
                       onChange={() => toggleGroup(group.cases, !all)}
                     />
-                    <span className="text-[10.5px] font-bold uppercase tracking-[0.06em] text-text-dim">
+                    <span className="text-caption font-bold uppercase tracking-label text-text-dim">
                       {group.label}
                     </span>
                     <Badge tone="neutral" dot={false}>{String(group.cases.length)}</Badge>
@@ -403,7 +403,7 @@ export default function RevisionDialog({
                   {group.cases.map((item) => (
                     <label
                       key={item.id}
-                      className="flex cursor-pointer items-center gap-1.5 px-1 py-0.5 text-[11px] text-text-dim"
+                      className="flex cursor-pointer items-center gap-1.5 px-1 py-0.5 text-caption text-text-dim"
                     >
                       <Checkbox
                         checked={baselineIds.includes(item.id)}
@@ -422,7 +422,7 @@ export default function RevisionDialog({
 
         {selectedGeneralCollections.length > 0 ? (
           <section className="flex flex-col gap-1.5">
-            <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+            <h4 className="text-caption font-bold uppercase tracking-eyebrow text-text-dim">
               New General cases
             </h4>
             {needsGeneralDestination ? (
@@ -440,7 +440,7 @@ export default function RevisionDialog({
                 </Select>
               </Field>
             ) : (
-              <p className="text-[10px] text-text-mute">
+              <p className="text-micro text-text-mute">
                 New General cases will be added to {selectedGeneralCollections[0].name}.
               </p>
             )}
@@ -448,20 +448,20 @@ export default function RevisionDialog({
         ) : null}
 
         <section className="flex flex-col gap-1.5">
-          <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+          <h4 className="text-caption font-bold uppercase tracking-eyebrow text-text-dim">
             {'3 - Keep unchanged (' + String(keepIds.length) + ')'}
           </h4>
-          <p className="text-[10px] text-text-mute">
+          <p className="text-micro text-text-mute">
             Chosen baseline cases are copied verbatim; everything else is re-authored.
           </p>
           {baselineIds.length === 0 ? (
-            <p className="text-[11px] text-text-mute">Select baseline cases first.</p>
+            <p className="text-caption text-text-mute">Select baseline cases first.</p>
           ) : null}
           <div className="flex flex-col gap-0.5">
             {candidates.filter((item) => baselineIds.includes(item.id)).map((item) => (
               <label
                 key={item.id}
-                className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-text-dim hover:bg-hover"
+                className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-caption text-text-dim hover:bg-hover"
               >
                 <Checkbox
                   checked={keepIds.includes(item.id)}
@@ -475,10 +475,10 @@ export default function RevisionDialog({
         </section>
 
         <section className="flex flex-col gap-1.5">
-          <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+          <h4 className="text-caption font-bold uppercase tracking-eyebrow text-text-dim">
             {'4 - Endpoint scope (optional, ' + String(endpointIds.length) + ' chosen)'}
           </h4>
-          <p className="text-[10px] text-text-mute">
+          <p className="text-micro text-text-mute">
             Leave empty to regenerate from every saved request.
           </p>
           <div className="flex gap-1">
@@ -491,12 +491,12 @@ export default function RevisionDialog({
           </div>
           <div className="aa-scroll max-h-[13rem] overflow-y-auto rounded border border-line bg-panel p-1.5">
             {scopeEndpoints.length === 0 ? (
-              <p className="px-1 py-1 text-[11px] text-text-mute">No saved requests.</p>
+              <p className="px-1 py-1 text-caption text-text-mute">No saved requests.</p>
             ) : null}
             {scopeEndpoints.map((item) => (
               <label
                 key={item.id}
-                className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-text-dim hover:bg-hover"
+                className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-caption text-text-dim hover:bg-hover"
               >
                 <Checkbox
                   checked={endpointIds.includes(item.id)}
@@ -515,7 +515,7 @@ export default function RevisionDialog({
         </section>
 
         <section className="flex flex-col gap-1.5">
-          <h4 className="text-[11px] font-bold uppercase tracking-[0.07em] text-text-dim">
+          <h4 className="text-caption font-bold uppercase tracking-eyebrow text-text-dim">
             5 - Release
           </h4>
           <Field label="Release label">
@@ -568,14 +568,14 @@ export default function RevisionDialog({
 
           {briefs.length > 0 ? (
             <div>
-              <p className="text-[10.5px] font-semibold uppercase tracking-[0.09em] text-text-mute">
+              <p className="text-caption font-semibold uppercase tracking-eyebrow text-text-mute">
                 {'Knowledge pages (' + String(briefIds.length) + ')'}
               </p>
               <div className="mt-1 flex flex-col gap-0.5">
                 {briefs.map((brief) => (
                   <label
                     key={brief.id}
-                    className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-[11px] text-text-dim hover:bg-hover"
+                    className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-caption text-text-dim hover:bg-hover"
                   >
                     <Checkbox
                       checked={briefIds.includes(brief.id)}

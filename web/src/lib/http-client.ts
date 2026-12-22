@@ -209,6 +209,7 @@ export async function sendBrowserRequest(
   request: ApiRequest,
   variables: Record<string, string | number | boolean | null>,
   timeoutMs = 60_000,
+  selectedFiles: Record<string, File> = {},
 ): Promise<HttpResult> {
   const resolved = interpolateApiRequest(request, variables);
   const rawUrl = String(resolved.url || '').trim();
@@ -228,8 +229,39 @@ export async function sendBrowserRequest(
   }
 
   let body: BodyInit | undefined;
-  if (!['GET', 'HEAD'].includes(method) && resolved.body !== null && resolved.body !== undefined) {
-    if (typeof resolved.body === 'string') {
+  if (!['GET', 'HEAD'].includes(method) && (
+    resolved.body !== null && resolved.body !== undefined
+    || resolved.body_type === 'urlencoded' || resolved.body_type === 'multipart'
+  )) {
+    if (resolved.body_type === 'urlencoded') {
+      const fields = new URLSearchParams();
+      for (const field of resolved.body_fields || []) {
+        if (field.enabled && field.kind !== 'file' && field.key.trim()) {
+          fields.append(String(field.key), String(field.value ?? ''));
+        }
+      }
+      body = fields;
+      Object.keys(headers).forEach((h) => {
+        if (h.toLowerCase() === 'content-type') delete headers[h];
+      });
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    } else if (resolved.body_type === 'multipart') {
+      const fields = new FormData();
+      for (const field of resolved.body_fields || []) {
+        if (!field.enabled || !field.key.trim()) continue;
+        if (field.kind === 'file') {
+          const file = selectedFiles[field.id];
+          if (!file) throw new Error('Choose a file for multipart field "' + field.key + '".');
+          fields.append(String(field.key), file, file.name);
+        } else {
+          fields.append(String(field.key), String(field.value ?? ''));
+        }
+      }
+      body = fields;
+      Object.keys(headers).forEach((h) => {
+        if (h.toLowerCase() === 'content-type') delete headers[h];
+      });
+    } else if (typeof resolved.body === 'string') {
       body = resolved.body;
     } else {
       body = JSON.stringify(resolved.body);

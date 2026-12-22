@@ -205,15 +205,15 @@ export default function AdminPage() {
             ].map((stat) => (
               <Card key={stat.label} tone="quiet" className="relative overflow-hidden p-3">
                 <span className="absolute inset-y-0 left-0 w-1 bg-accent" aria-hidden="true" />
-                <span className="block text-[10px] font-semibold uppercase tracking-[0.08em] text-text-mute">{stat.label}</span>
+                <span className="block text-micro font-semibold uppercase tracking-eyebrow text-text-mute">{stat.label}</span>
                 <span className="mt-1 block text-2xl font-bold leading-none text-text">{stat.value}</span>
-                <span className="mt-1 block text-[10.5px] text-text-dim">{stat.detail}</span>
+                <span className="mt-1 block text-caption text-text-dim">{stat.detail}</span>
               </Card>
             ))}
           </div>
           <div className="grid gap-4 xl:grid-cols-[1.1fr_.9fr]">
           <Card className="p-4">
-            <h2 className="text-[13.5px] font-bold text-text">Users</h2>
+            <h2 className="text-body font-bold text-text">Users</h2>
             <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto] items-end">
               <Field label="Username">
                 <Input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="qa_engineer" />
@@ -230,8 +230,8 @@ export default function AdminPage() {
               <Button tone="primary" small disabled={busy} onClick={() => void createUser()}>Add user</Button>
             </div>
             <div className="aa-scroll mt-4 overflow-x-auto rounded-md border border-line-soft">
-              <table className="w-full min-w-[640px] text-left text-[11.5px]">
-                <thead className="bg-panel-alt text-[9.5px] uppercase tracking-[0.08em] text-text-mute">
+              <table className="w-full min-w-[640px] text-left text-body-sm">
+                <thead className="bg-panel-alt text-micro uppercase tracking-eyebrow text-text-mute">
                   <tr><th className="px-3 py-2">Account</th><th className="px-3 py-2">Role</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Created</th><th className="px-3 py-2 text-right">Actions</th></tr>
                 </thead>
                 <tbody className="divide-y divide-line-soft">
@@ -239,7 +239,7 @@ export default function AdminPage() {
                     <tr key={u.id} className="hover:bg-hover/50">
                       <td className="px-3 py-2.5 font-semibold text-text">{u.username}</td>
                       <td className="px-3 py-2.5">
-                        <Select aria-label={`Role for ${u.username}`} value={u.role} onChange={(e) => void changeUserRole(u, e.target.value as 'user' | 'super_admin')} className="h-7 w-32 text-[10.5px]">
+                        <Select aria-label={`Role for ${u.username}`} value={u.role} onChange={(e) => void changeUserRole(u, e.target.value as 'user' | 'super_admin')} className="h-7 w-32 text-caption">
                           <option value="user">User</option><option value="super_admin">Super Admin</option>
                         </Select>
                       </td>
@@ -255,8 +255,8 @@ export default function AdminPage() {
           </Card>
 
           <Card className="p-4">
-            <h2 className="text-[13.5px] font-bold text-text">Project access</h2>
-            <p className="mt-1 text-[11px] text-text-mute">
+            <h2 className="text-body font-bold text-text">Project access</h2>
+            <p className="mt-1 text-caption text-text-mute">
               Super Admins have full access. Grant other users Owner, Editor, or Viewer access per project.
             </p>
             <div className="mt-3">
@@ -290,10 +290,10 @@ export default function AdminPage() {
             </div>
             <div className="aa-scroll mt-4 overflow-x-auto rounded-md border border-line-soft">
               {members.length === 0 ? (
-                <p className="px-3 py-4 text-center text-[11px] text-text-mute">No explicit project members assigned.</p>
+                <p className="px-3 py-4 text-center text-caption text-text-mute">No explicit project members assigned.</p>
               ) : (
-                <table className="w-full min-w-[520px] text-left text-[11.5px]">
-                  <thead className="bg-panel-alt text-[9.5px] uppercase tracking-[0.08em] text-text-mute"><tr><th className="px-3 py-2">User</th><th className="px-3 py-2">Global role</th><th className="px-3 py-2">Project role</th><th className="px-3 py-2">Granted</th><th className="px-3 py-2 text-right">Action</th></tr></thead>
+                <table className="w-full min-w-[520px] text-left text-body-sm">
+                  <thead className="bg-panel-alt text-micro uppercase tracking-eyebrow text-text-mute"><tr><th className="px-3 py-2">User</th><th className="px-3 py-2">Global role</th><th className="px-3 py-2">Project role</th><th className="px-3 py-2">Granted</th><th className="px-3 py-2 text-right">Action</th></tr></thead>
                   <tbody className="divide-y divide-line-soft">
                     {members.map((m) => (
                       <tr key={m.user_id} className="hover:bg-hover/50">
@@ -314,8 +314,8 @@ export default function AdminPage() {
           <Card className="p-4 lg:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[13.5px] font-bold text-text">Custom sidebar pages</h2>
-                <p className="mt-0.5 text-[11px] text-text-mute">
+                <h2 className="text-body font-bold text-text">Custom sidebar pages</h2>
+                <p className="mt-0.5 text-caption text-text-mute">
                   Add an HTML page to the sidebar, choose its order and icon, and limit it to selected projects.
                 </p>
               </div>
@@ -371,7 +371,7 @@ export default function AdminPage() {
                   </Select>
                 </Field>
                 <div className="flex items-end pb-1.5">
-                  <label className="inline-flex items-center gap-1.5 text-[11.5px] text-text">
+                  <label className="inline-flex items-center gap-1.5 text-body-sm text-text">
                     <Checkbox checked={pageEnabled} onChange={(e) => setPageEnabled(e.target.checked)} />
                     Enabled
                   </label>
@@ -390,7 +390,7 @@ export default function AdminPage() {
                   <input
                     type="file"
                     accept=".html,.htm,text/html"
-                    className="block h-9 text-[11.5px] text-text-dim file:mr-2 file:rounded file:border file:border-line file:bg-panel file:px-2.5 file:py-1 file:text-[11px] file:font-semibold file:text-text"
+                    className="block h-9 text-body-sm text-text-dim file:mr-2 file:rounded file:border file:border-line file:bg-panel file:px-2.5 file:py-1 file:text-caption file:font-semibold file:text-text"
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (!file) return;
@@ -411,7 +411,7 @@ export default function AdminPage() {
                 <Textarea
                   rows={6}
                   spellCheck={false}
-                  className="font-mono text-[11px]"
+                  className="font-mono text-caption"
                   value={pageHtml}
                   onChange={(e) => setPageHtml(e.target.value)}
                   placeholder="<!doctype html><html><body>...</body></html>"
@@ -419,11 +419,11 @@ export default function AdminPage() {
               </Field>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                <span className="text-[11px] font-semibold text-text-mute">Associate with projects:</span>
+                <span className="text-caption font-semibold text-text-mute">Associate with projects:</span>
                 {projects.map((proj) => {
                   const checked = pageProjectIds.includes(proj.id);
                   return (
-                    <label key={proj.id} className="inline-flex items-center gap-1 text-[11.5px] text-text-dim">
+                    <label key={proj.id} className="inline-flex items-center gap-1 text-body-sm text-text-dim">
                       <Checkbox
                         checked={checked}
                         onChange={(e) => {
@@ -485,22 +485,22 @@ export default function AdminPage() {
             </div>
 
             {staticPages.length === 0 ? (
-              <p className="mt-3 rounded-md border border-line-soft px-3 py-4 text-center text-[11.5px] text-text-mute">
+              <p className="mt-3 rounded-md border border-line-soft px-3 py-4 text-center text-body-sm text-text-mute">
                 No DB-backed static HTML pages configured yet.
               </p>
             ) : (
               <div className="mt-3 divide-y divide-line-soft rounded-md border border-line-soft">
                 {staticPages.map((page) => (
-                  <div key={page.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]">
+                  <div key={page.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-body-sm">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge tone="neutral">#{page.serial_order}</Badge>
                         <span className="font-semibold text-text">{page.title}</span>
-                        <span className="font-mono text-[10.5px] text-text-mute">/{page.slug}</span>
+                        <span className="font-mono text-caption text-text-mute">/{page.slug}</span>
                         <Badge tone="info">{page.icon}</Badge>
                         <Badge tone={page.enabled ? 'ok' : 'bad'}>{page.enabled ? 'Enabled' : 'Disabled'}</Badge>
                       </div>
-                      <p className="mt-0.5 text-[11px] text-text-dim">
+                      <p className="mt-0.5 text-caption text-text-dim">
                         {page.hint || 'No description'} · Projects:{' '}
                         {page.project_ids.length === 0
                           ? 'All'

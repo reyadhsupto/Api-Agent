@@ -231,7 +231,7 @@
     linear-gradient(
       90deg,
       var(--aa-surface) 0%,
-      var(--aa-surface-hover) 50%,
+      var(--aa-accent-wash) 50%,
       var(--aa-surface) 100%
     );
   background-size: 200% 100%;
@@ -267,4 +267,15 @@
 .aa-row-selected {
   background: var(--aa-accent-wash);
   border-color: var(--aa-line-accent);
+}
+
+/*
+ * Scene: the themed backdrop (dot grid, ruled paper, or blueprint grid) used
+ * only on the sign-in panel, Project flow, Home header, empty states, and
+ * error pages. Working surfaces stay plain.
+ */
+.aa-scene {
+  background-color: var(--aa-scene-bg);
+  background-image: var(--aa-scene-pattern);
+  background-size: var(--aa-scene-size);
 }

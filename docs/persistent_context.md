@@ -1,6 +1,6 @@
 # Project Chat and Knowledge Hub
 
-Api-Agent keeps project conversations and approved product knowledge in PostgreSQL. LLM requests use the shared provider order configured by `LLM_PROVIDER_ORDER` (AMD Token Lab first by default), rather than provider-owned conversation threads. The backend stores the transcript, summarizes older turns, and assembles bounded context for each chat request. A chat message is only a conversation turn. It does not run knowledge extraction or change saved Hub pages.
+Api-Agent keeps project conversations and approved product knowledge in PostgreSQL. LLM requests use the shared provider order configured by `LLM_PROVIDER_ORDER` (Anthropic first by default, skipped when `ANTHROPIC_API_KEY` is unset), rather than provider-owned conversation threads. The backend stores the transcript, summarizes older turns, and assembles bounded context for each chat request. A chat message is only a conversation turn. It does not run knowledge extraction or change saved Hub pages.
 
 ## User workflow
 

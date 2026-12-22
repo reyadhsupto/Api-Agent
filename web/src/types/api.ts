@@ -27,9 +27,24 @@ export interface ApiRequest {
   headers: Record<string, string>;
   query_params: Record<string, unknown>;
   body?: string | Record<string, unknown> | unknown[] | null;
+  body_type?: RequestBodyType;
+  body_fields?: RequestBodyField[];
   timeout_seconds?: number;
   project_id?: string;
   collection_id?: string;
+}
+
+export type RequestBodyType = 'json' | 'text' | 'xml' | 'urlencoded' | 'multipart';
+
+/** Persisted form field definition. File bytes are supplied only at send time. */
+export interface RequestBodyField {
+  id: string;
+  key: string;
+  value: string;
+  enabled: boolean;
+  kind: 'text' | 'file';
+  description?: string;
+  filename?: string;
 }
 
 /** A request saved in a collection. */
@@ -41,6 +56,8 @@ export interface SavedRequest {
   headers: ValueRow[] | Record<string, string>;
   query_params: ValueRow[] | Record<string, unknown>;
   body?: unknown;
+  body_type?: RequestBodyType;
+  body_fields?: RequestBodyField[];
   include_body?: boolean;
   include_for_generation?: boolean;
   include?: boolean;
@@ -426,6 +443,8 @@ export interface ParsedCurl {
   headers?: Record<string, string> | ValueRow[];
   query_params?: Record<string, unknown> | ValueRow[];
   body?: unknown;
+  body_type?: RequestBodyType;
+  body_fields?: RequestBodyField[];
   [key: string]: unknown;
 }
 

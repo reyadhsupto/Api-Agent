@@ -211,6 +211,9 @@ export const api = {
   put: <T>(endpoint: string, body: unknown, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>
     apiRequest<T>(endpoint, { ...options, method: 'PUT', body }),
 
+  patch: <T>(endpoint: string, body: unknown, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>
+    apiRequest<T>(endpoint, { ...options, method: 'PATCH', body }),
+
   delete: <T>(endpoint: string, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>
     apiRequest<T>(endpoint, { ...options, method: 'DELETE' }),
 };

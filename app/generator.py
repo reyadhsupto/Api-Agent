@@ -489,8 +489,17 @@ def _build_prompt(
     )
 
 
-_DEFAULT_PROVIDER_ORDER = ("amd", "openrouter", "groq", "cohere", "huggingface")
+_DEFAULT_PROVIDER_ORDER = ("anthropic", "amd", "openrouter", "groq", "cohere", "huggingface")
 _SUPPORTED_PROVIDERS = set(_DEFAULT_PROVIDER_ORDER)
+
+ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_API_VERSION = "2026-10-21"
+ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# Models that accept the server-side refusal fallback in its "default" form.
+_ANTHROPIC_FALLBACK_MODELS = {
+    "claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1", "claude-sonnet-5-5",
+}
+_ANTHROPIC_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
 
 def _configured_provider_order() -> list[str]:
@@ -511,6 +520,7 @@ def _configured_provider_order() -> list[str]:
 def _provider_api_key(provider: str) -> str | None:
     """Read the API key for a provider without exposing it in errors or logs."""
     variable = {
+        "anthropic": "ANTHROPIC_API_KEY",
         "amd": "AMD_API_KEY",
         "openrouter": "OPENROUTER_API_KEY",
         "groq": "GROQ_API_KEY",
@@ -523,12 +533,14 @@ def _provider_api_key(provider: str) -> str | None:
 def _provider_model(provider: str) -> str:
     """Read the configured model ID for a provider."""
     defaults = {
+        "anthropic": "claude-opus-5-5",
         "amd": "Gemma-4-31B-IT",
         "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free",
         "cohere": "command-r",
         "huggingface": "meta-llama/Llama-3.1-8B-Instruct",
     }
     variable = {
+        "anthropic": "ANTHROPIC_MODEL",
         "amd": "AMD_MODEL",
         "openrouter": "OPENROUTER_MODEL",
         "cohere": "COHERE_MODEL",
@@ -583,8 +595,112 @@ def _openai_compatible_call(
     }
 
 
+def _anthropic_effort() -> str | None:
+    """
+    Read the configured Anthropic effort level.
+
+    Returns:
+        str | None: A supported effort value, or None when ANTHROPIC_EFFORT is blank.
+
+    Raises:
+        RuntimeError: If ANTHROPIC_EFFORT names an unsupported level.
+    """
+    value = os.getenv("ANTHROPIC_EFFORT", "high").strip().lower()
+    if not value:
+        return None
+    if value not in _ANTHROPIC_EFFORTS:
+        raise RuntimeError(
+            f"ANTHROPIC_EFFORT must be one of: {', '.join(sorted(_ANTHROPIC_EFFORTS))}, or blank."
+        )
+    return value
+
+
+def _anthropic_call(messages: list[dict], api_key: str, max_tokens: int) -> dict:
+    """
+    Call the Anthropic Messages API and normalize the reply like other providers.
+
+    System-role messages are joined into the top-level ``system`` field because the
+    Messages API does not accept them as the first conversation turn. Sampling
+    parameters are not sent: API version 2026-10-21 rejects them.
+
+    Args:
+        messages (list[dict]): Ordered system/user/assistant messages with string content.
+        api_key (str): The Anthropic API key, sent only in the ``x-api-key`` header.
+        max_tokens (int): Completion ceiling, which includes adaptive thinking tokens.
+
+    Returns:
+        dict: ``content`` text plus ``provider_metadata`` (provider, model, finish
+        reason, usage, and the Anthropic request ID).
+
+    Raises:
+        ValueError: If no user/assistant messages remain or the reply has no text.
+        RuntimeError: If the model declines the request, so the next provider is tried.
+        requests.HTTPError: For non-2xx API responses.
+    """
+    system_parts = [
+        str(message.get("content") or "").strip()
+        for message in messages
+        if message.get("role") == "system"
+    ]
+    conversation = [
+        {"role": message.get("role"), "content": str(message.get("content") or "")}
+        for message in messages
+        if message.get("role") in {"user", "assistant"}
+    ]
+    if not conversation:
+        raise ValueError("anthropic requires at least one user message.")
+
+    model = _provider_model("anthropic")
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": ANTHROPIC_API_VERSION,
+        "content-type": "application/json",
+    }
+    payload: dict = {"model": model, "max_tokens": max_tokens, "messages": conversation}
+    system = "\n\n".join(part for part in system_parts if part)
+    if system:
+        payload["system"] = system
+    effort = _anthropic_effort()
+    if effort:
+        payload["output_config"] = {"effort": effort}
+    fallback_enabled = os.getenv("ANTHROPIC_SERVER_FALLBACK", "true").strip().lower() not in {"0", "false", "no", "off"}
+    if fallback_enabled and model in _ANTHROPIC_FALLBACK_MODELS:
+        headers["anthropic-beta"] = ANTHROPIC_FALLBACK_BETA
+        payload["fallbacks"] = "default"
+
+    response = requests.post(
+        ANTHROPIC_MESSAGES_URL, headers=headers, json=payload, timeout=LLM_HTTP_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    body = response.json()
+    stop_reason = body.get("stop_reason")
+    if stop_reason == "refusal":
+        details = body.get("stop_details") or {}
+        category = details.get("category") or "unspecified"
+        raise RuntimeError(f"anthropic declined the request (category: {category}).")
+    content = "".join(
+        block.get("text", "")
+        for block in body.get("content") or []
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
+    if not content.strip():
+        raise ValueError("anthropic returned no text content.")
+    return {
+        "content": content.strip(),
+        "provider_metadata": {
+            "provider": "anthropic",
+            "model": body.get("model") or model,
+            "finish_reason": stop_reason,
+            "usage": body.get("usage"),
+            "request_id": response.headers.get("request-id"),
+        },
+    }
+
+
 def _call_provider(provider: str, messages: list[dict], api_key: str, max_tokens: int) -> dict:
     """Call one configured provider and normalize its response metadata."""
+    if provider == "anthropic":
+        return _anthropic_call(messages, api_key, max_tokens)
     if provider in {"amd", "openrouter", "groq"}:
         return _openai_compatible_call(provider, messages, api_key, max_tokens)
 

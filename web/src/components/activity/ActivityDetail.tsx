@@ -55,7 +55,7 @@ function valueOrNA(value: unknown): string {
 function SectionCard({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="flex flex-col gap-1.5">
-      <h4 className="text-[10px] font-bold uppercase tracking-[0.08em] text-text-mute">
+      <h4 className="text-micro font-bold uppercase tracking-eyebrow text-text-mute">
         {title}
       </h4>
       <div className="rounded-lg border border-line bg-panel p-2.5 shadow-sm">
@@ -68,8 +68,8 @@ function SectionCard({ title, children }: { title: string; children: React.React
 function Line({ label, value }: { label: string; value: unknown }) {
   const text = valueOrNA(value);
   return (
-    <div className="flex flex-wrap items-baseline gap-1.5 text-[11px]">
-      <span className="font-semibold uppercase tracking-[0.05em] text-text-mute">{label}</span>
+    <div className="flex flex-wrap items-baseline gap-1.5 text-caption">
+      <span className="font-semibold uppercase tracking-label text-text-mute">{label}</span>
       <span className="aa-wrap-anywhere min-w-0 text-text-dim">{text}</span>
     </div>
   );
@@ -156,7 +156,7 @@ export default function ActivityDetail({
                   ) : null}
                 </>
               )}
-              <span className="ml-auto font-mono text-[9.5px] text-text-mute">
+              <span className="ml-auto font-mono text-micro text-text-mute">
                 {formatTimestamp(String(row.created_at || row.timestamp || ''))}
               </span>
             </div>
@@ -219,10 +219,10 @@ export default function ActivityDetail({
                           <Badge tone="accent" dot={false}>
                             {String(endpoint.method || 'GET')}
                           </Badge>
-                          <span className="min-w-0 flex-1 truncate text-[11px] text-text">
+                          <span className="min-w-0 flex-1 truncate text-caption text-text">
                             {String(endpoint.name || endpoint.url || 'request')}
                           </span>
-                          <span className="text-[9px] text-text-mute">
+                          <span className="text-micro text-text-mute">
                             {valueOrNA(endpoint.collection_name)}
                           </span>
                         </div>
@@ -250,15 +250,15 @@ export default function ActivityDetail({
                               {statusRaw}
                             </Badge>
                             {refLabel ? (
-                              <span className="font-mono text-[9.5px] text-text-mute">
+                              <span className="font-mono text-micro text-text-mute">
                                 {valueOrNA(refLabel)}
                               </span>
                             ) : null}
                           </div>
-                          <p className="mt-1.5 text-[11px] font-medium leading-relaxed text-text">
+                          <p className="mt-1.5 text-caption font-medium leading-relaxed text-text">
                             {valueOrNA(reqText)}
                           </p>
-                          <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-[10px] leading-relaxed">
+                          <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-micro leading-relaxed">
                             <span className="font-semibold uppercase tracking-wide text-text-mute">
                               {isCovered ? 'Evidence' : 'Gap detail'}
                             </span>
@@ -283,17 +283,17 @@ export default function ActivityDetail({
                       return (
                         <div key={id} className="border-b border-line-soft px-3 py-2.5 last:border-b-0">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wide text-text-mute">
+                            <span className="font-mono text-micro font-semibold uppercase tracking-wide text-text-mute">
                               {'Question ' + String(index + 1)}
                             </span>
                             <Badge tone={answer.trim() ? 'info' : 'warn'} dot={false}>
                               {answer.trim() ? 'Answered' : 'Open'}
                             </Badge>
                           </div>
-                          <p className="mt-1.5 text-[11px] font-semibold leading-relaxed text-text">
+                          <p className="mt-1.5 text-caption font-semibold leading-relaxed text-text">
                             {valueOrNA(questionText)}
                           </p>
-                          <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-[10px] leading-relaxed">
+                          <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-micro leading-relaxed">
                             {!isText && question.why ? (
                               <>
                                 <span className="font-semibold uppercase tracking-wide text-text-mute">Context</span>
@@ -328,13 +328,13 @@ export default function ActivityDetail({
                       <div key={String(index)} className="rounded border border-line bg-panel-alt p-2 mb-2 last:mb-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Badge tone="neutral" dot={false}>{String(page.scope_type || 'page')}</Badge>
-                          <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-text">
+                          <span className="min-w-0 flex-1 truncate text-body-sm font-semibold text-text">
                             {String(page.scope_name || page.name || 'Untitled page')}
                           </span>
                           {page.error ? <Badge tone="bad" dot={false}>failed</Badge> : null}
                         </div>
                         {page.error ? (
-                          <p className="aa-wrap-anywhere mt-1 text-[10.5px] text-bad">{String(page.error)}</p>
+                          <p className="aa-wrap-anywhere mt-1 text-caption text-bad">{String(page.error)}</p>
                         ) : null}
                         {diffs.length > 0 ? (
                           <div className="mt-1.5"><DiffView sections={diffs} /></div>
@@ -360,19 +360,19 @@ export default function ActivityDetail({
                             <Badge tone="info" dot={false}>{String(proposal.category)}</Badge>
                           ) : null}
                           {proposal.scope_name ? (
-                            <span className="text-[9.5px] text-text-mute">{String(proposal.scope_name)}</span>
+                            <span className="text-micro text-text-mute">{String(proposal.scope_name)}</span>
                           ) : null}
                           {evidence > 0 ? (
-                            <span className="ml-auto text-[9px] text-text-mute">
+                            <span className="ml-auto text-micro text-text-mute">
                               {String(evidence) + ' evidence'}{evidence === 1 ? '' : 's'}
                             </span>
                           ) : null}
                         </div>
-                        <p className="mt-1 text-[11.5px] text-text">
+                        <p className="mt-1 text-body-sm text-text">
                           {String(proposal.statement || proposal.title || proposal.content || '')}
                         </p>
                         {proposal.source_quote ? (
-                          <p className="aa-wrap-anywhere mt-1 border-l-2 border-line-accent pl-2 text-[10.5px] text-text-mute">
+                          <p className="aa-wrap-anywhere mt-1 border-l-2 border-line-accent pl-2 text-caption text-text-mute">
                             {String(proposal.source_quote)}
                           </p>
                         ) : null}
@@ -393,19 +393,19 @@ export default function ActivityDetail({
       ) : null}
 
       {tab === 'prompt' ? (
-        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-3 font-mono text-[10px] leading-relaxed text-text">
+        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-3 font-mono text-micro leading-relaxed text-text">
           {promptContent}
         </pre>
       ) : null}
 
       {tab === 'response' ? (
-        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-3 font-mono text-[10px] leading-relaxed text-text">
+        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-3 font-mono text-micro leading-relaxed text-text">
           {responseContent}
         </pre>
       ) : null}
 
       {tab === 'raw' ? (
-        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-2.5 font-mono text-[10px] text-text">
+        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-2.5 font-mono text-micro text-text">
           {prettyPayload(row)}
         </pre>
       ) : null}

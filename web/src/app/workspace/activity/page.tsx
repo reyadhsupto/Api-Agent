@@ -11,6 +11,7 @@ import {
 import { useProject } from '@/context/ProjectContext';
 import { api } from '@/lib/api';
 import { formatTimestamp } from '@/lib/format';
+import { outcomeTone } from '@/lib/testcases';
 
 /** The two history streams the backend records. */
 type Stream = 'generation' | 'knowledge';
@@ -67,7 +68,10 @@ export default function ActivityPage() {
     const path = stream === 'generation'
       ? '/api/v1/projects/' + projectId + '/generation-activity'
       : '/api/v1/projects/' + projectId + '/knowledge/activity';
-    const query = '?limit=' + String(pageSize) + '&offset=' + String(offset);
+    // Generation records hold prompts and context snapshots (megabytes each),
+    // so the list asks for summaries and a row loads its full record on open.
+    const query = '?limit=' + String(pageSize) + '&offset=' + String(offset)
+      + (stream === 'generation' ? '&view=summary' : '');
     api.get<unknown>(path + query).then(
       (payload) => {
         if (!live) return;
@@ -96,18 +100,15 @@ export default function ActivityPage() {
   const pages = Math.max(1, Math.ceil(total / pageSize));
 
   /**
-   * Open one record, loading the fuller payload for knowledge events.
+   * Open one record, loading its full payload; list rows are summaries.
    *
    * @param row - Selected activity row.
    */
   async function openDetail(row: Record<string, unknown>): Promise<void> {
-    if (stream === 'generation') {
-      setDetail(row);
-      return;
-    }
+    const route = stream === 'generation' ? '/generation-activity/' : '/knowledge/activity/';
     try {
       const payload = await api.get<Record<string, unknown>>(
-        '/api/v1/projects/' + projectId + '/knowledge/activity/' + String(row.id),
+        '/api/v1/projects/' + projectId + route + encodeURIComponent(String(row.id)),
       );
       setDetail(payload);
     } catch (caught) {
@@ -216,7 +217,7 @@ export default function ActivityPage() {
               type="button"
               onClick={() => { setStream(option); setOffset(0); }}
               className={cx(
-                'px-2.5 py-1 text-[10.5px] font-semibold',
+                'px-2.5 py-1 text-caption font-semibold',
                 stream === option
                   ? 'bg-accent-soft text-accent'
                   : 'bg-panel text-text-dim hover:bg-hover',
@@ -235,14 +236,14 @@ export default function ActivityPage() {
 
         {!loading && rows.length === 0 ? (
           <div className="p-3">
-            <p className="text-[11.5px] text-text-mute">No records yet.</p>
+            <p className="text-body-sm text-text-mute">No records yet.</p>
           </div>
         ) : null}
 
         {!loading && rows.length > 0 ? (
           <div className="aa-scroll overflow-x-auto">
           <table className="w-full min-w-[44rem] border-collapse text-left">
-            <thead className="border-b border-line bg-panel-alt text-[9.5px] font-bold uppercase tracking-[0.08em] text-text-mute">
+            <thead className="border-b border-line bg-panel-alt text-micro font-bold uppercase tracking-eyebrow text-text-mute">
               <tr>
                 <th className="px-3 py-2">Time</th>
                 <th className="px-3 py-2">Activity</th>
@@ -262,14 +263,14 @@ export default function ActivityPage() {
 
           return (
             <tr key={String(row.id)} className="group hover:bg-hover">
-              <td className="whitespace-nowrap px-3 py-2 font-mono text-[10px] text-text-mute">{formatTimestamp(created)}</td>
-              <td className="max-w-[23rem] px-3 py-2 text-[11.5px] font-semibold text-text">
+              <td className="whitespace-nowrap px-3 py-2 font-mono text-micro text-text-mute">{formatTimestamp(created)}</td>
+              <td className="max-w-[23rem] px-3 py-2 text-body-sm font-semibold text-text">
                 <span className="block truncate">{label}</span>
-                <span className="block truncate text-[9.5px] font-normal text-text-mute">{stream === 'generation' ? 'Generation action' : String(row.event_type || 'Knowledge event').replace(/_/g, ' ')}</span>
+                <span className="block truncate text-micro font-normal text-text-mute">{stream === 'generation' ? 'Generation action' : String(row.event_type || 'Knowledge event').replace(/_/g, ' ')}</span>
               </td>
-              <td className="px-3 py-2"><Badge tone={status === 'failed' ? 'bad' : status === 'superseded' ? 'warn' : 'ok'}>{status}</Badge></td>
-              <td className="max-w-[16rem] truncate px-3 py-2 text-[10.5px] text-text-dim">{source || 'Project context'}</td>
-              <td className="px-3 py-2 text-right"><button type="button" onClick={(event) => { event.stopPropagation(); void openDetail(row); }} className="rounded px-2 py-1 text-[10.5px] font-semibold text-accent hover:bg-accent-soft">View details</button></td>
+              <td className="px-3 py-2"><Badge tone={status === 'failed' || status === 'superseded' ? outcomeTone(status) : 'ok'}>{status}</Badge></td>
+              <td className="max-w-[16rem] truncate px-3 py-2 text-caption text-text-dim">{source || 'Project context'}</td>
+              <td className="px-3 py-2 text-right"><button type="button" onClick={(event) => { event.stopPropagation(); void openDetail(row); }} className="rounded px-2 py-1 text-caption font-semibold text-accent hover:bg-accent-soft">View details</button></td>
             </tr>
           );
             })}
@@ -280,19 +281,19 @@ export default function ActivityPage() {
       </Card>
 
       <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-line-soft pt-2">
-        <label className="flex items-center gap-2 text-[10.5px] font-semibold text-text-mute">
+        <label className="flex items-center gap-2 text-caption font-semibold text-text-mute">
           Per page
           <Select
             value={String(pageSize)}
             aria-label="Activity records per page"
-            className="h-8 w-[4.5rem] text-[10.5px]"
+            className="h-8 w-[4.5rem] text-caption"
             onChange={(event) => { setPageSize(Number(event.target.value)); setOffset(0); }}
           >
             {[10, 25, 50, 100].map((size) => <option key={size} value={size}>{String(size)}</option>)}
           </Select>
         </label>
         <span className="ml-auto flex items-center gap-1">
-          <span className="mr-1 font-mono text-[10px] text-text-mute">{'Page ' + String(page) + ' of ' + String(pages)}</span>
+          <span className="mr-1 font-mono text-micro text-text-mute">{'Page ' + String(page) + ' of ' + String(pages)}</span>
           <Button small disabled={offset === 0 || loading} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</Button>
           <Button small disabled={offset + pageSize >= total || loading} onClick={() => setOffset(offset + pageSize)}>Next</Button>
         </span>
