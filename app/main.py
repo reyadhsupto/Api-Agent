@@ -3624,15 +3624,25 @@ def list_project_executions(project_id: str, limit: int = 5000, offset: int = 0)
 
 @app.get("/api/v1/projects/{project_id}/case-status")
 def list_case_statuses(project_id: str) -> dict:
-    """Return each test case's latest execution status, for status badges.
+    """Return each test case's latest execution status and time, for status badges.
 
     Pages that only colour cases by their last outcome use this instead of
-    downloading full execution records.
+    downloading full execution records. ``last_run_at`` maps a case id to the
+    time of that latest execution.
     """
-    statuses = database.latest_case_statuses(project_id)
-    if statuses is None:
+    read_outcomes = getattr(database, "latest_case_outcomes", None)
+    if read_outcomes is None:
+        statuses = database.latest_case_statuses(project_id)
+        if statuses is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        return {"statuses": statuses, "last_run_at": {}}
+    outcomes = read_outcomes(project_id)
+    if outcomes is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    return {"statuses": statuses}
+    return {
+        "statuses": {case_id: item["status"] for case_id, item in outcomes.items()},
+        "last_run_at": {case_id: item["created_at"] for case_id, item in outcomes.items() if item.get("created_at")},
+    }
 
 
 @app.put("/api/v1/projects/{project_id}")

@@ -3379,7 +3379,7 @@
     "/api/v1/projects/{project_id}/case-status": {
       "get": {
         "summary": "List Case Statuses",
-        "description": "Return each test case's latest execution status, for status badges.\n\nPages that only colour cases by their last outcome use this instead of\ndownloading full execution records.",
+        "description": "Return each test case's latest execution status and time, for status badges.\n\nPages that only colour cases by their last outcome use this instead of\ndownloading full execution records. ``last_run_at`` maps a case id to the\ntime of that latest execution.",
         "operationId": "list_case_statuses_api_v1_projects__project_id__case_status_get",
         "parameters": [
           {

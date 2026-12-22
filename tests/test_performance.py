@@ -75,7 +75,38 @@ def test_case_status_route_returns_only_statuses():
     """Status badges come from one small query, not 5,000 full execution records."""
     main.database, saved = CountingDb(), main.database
     try:
-        assert main.list_case_statuses("p1") == {"statuses": {"c1": "passed", "c2": "failed"}}
+        assert main.list_case_statuses("p1") == {"statuses": {"c1": "passed", "c2": "failed"}, "last_run_at": {}}
+        with pytest.raises(HTTPException) as caught:
+            main.list_case_statuses("missing")
+        assert caught.value.status_code == 404
+    finally:
+        main.database = saved
+
+
+def test_case_status_route_returns_last_run_times():
+    """Each case's latest status comes with the time it ran, from the same query."""
+
+    class OutcomeDb(CountingDb):
+        """Fake that offers the status-and-time lookup."""
+
+        def latest_case_outcomes(self, project_id):
+            """Return two cases' latest outcomes for the known project."""
+            self._note("latest_case_outcomes")
+            if project_id != "p1":
+                return None
+            return {
+                "c1": {"status": "passed", "created_at": "2026-12-01T10:00:00Z"},
+                "c2": {"status": "failed", "created_at": "2026-12-02T09:30:00Z"},
+            }
+
+    fake = OutcomeDb()
+    main.database, saved = fake, main.database
+    try:
+        assert main.list_case_statuses("p1") == {
+            "statuses": {"c1": "passed", "c2": "failed"},
+            "last_run_at": {"c1": "2026-12-01T10:00:00Z", "c2": "2026-12-02T09:30:00Z"},
+        }
+        assert "latest_case_statuses" not in fake.calls
         with pytest.raises(HTTPException) as caught:
             main.list_case_statuses("missing")
         assert caught.value.status_code == 404

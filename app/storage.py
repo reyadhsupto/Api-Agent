@@ -1714,9 +1714,6 @@ class Database:
     def latest_case_statuses(self, project_id: str) -> dict[str, str] | None:
         """Return each test case's most recent execution status.
 
-        Uses idx_executions_case, so it reads one row per case instead of every
-        execution with its stored case and response body.
-
         Args:
             project_id (str): Project whose executions are read.
 
@@ -1724,16 +1721,37 @@ class Database:
             dict[str, str] | None: ``{test_case_id: status}``, or None when the
             project does not exist.
         """
+        outcomes = self.latest_case_outcomes(project_id)
+        if outcomes is None:
+            return None
+        return {case_id: item["status"] for case_id, item in outcomes.items()}
+
+    def latest_case_outcomes(self, project_id: str) -> dict[str, dict[str, str]] | None:
+        """Return each test case's most recent execution status and time.
+
+        Uses idx_executions_case, so it reads one row per case instead of every
+        execution with its stored case and response body.
+
+        Args:
+            project_id (str): Project whose executions are read.
+
+        Returns:
+            dict[str, dict[str, str]] | None: ``{test_case_id: {"status": ...,
+            "created_at": ...}}``, or None when the project does not exist.
+        """
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
             rows = _execute(
                 connection,
-                "SELECT DISTINCT ON (test_case_id) test_case_id, payload_json->>'status' AS status "
+                "SELECT DISTINCT ON (test_case_id) test_case_id, created_at, payload_json->>'status' AS status "
                 "FROM executions WHERE project_id=? ORDER BY test_case_id, created_at DESC, id DESC",
                 (project_id,),
             ).fetchall()
-            return {row["test_case_id"]: row["status"] for row in rows if row["status"]}
+            return {
+                row["test_case_id"]: {"status": row["status"], "created_at": row["created_at"]}
+                for row in rows if row["status"]
+            }
 
     def get_collection(self, project_id: str, collection_id: str) -> dict | None:
         """Return one collection and its saved requests, scoped to its project."""

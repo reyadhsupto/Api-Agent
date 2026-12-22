@@ -492,6 +492,8 @@ export function Menu({
     };
     const dismissEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        // Mark the key as handled so an enclosing drawer stays open.
+        event.preventDefault();
         close();
         trigger.current?.focus();
       }
@@ -561,8 +563,9 @@ export function Menu({
 /**
  * Render a modal dialog over the whole viewport.
  *
- * Locks body scroll and closes on Escape or a backdrop click. Focus moves into
- * the dialog on mount through the first focusable control.
+ * Locks body scroll and closes on Escape or a backdrop click; with dialogs
+ * stacked, Escape closes only the top one. Focus moves into the dialog on
+ * mount through the first focusable control.
  */
 export function Modal({
   open,
@@ -582,6 +585,7 @@ export function Modal({
   wide?: boolean;
 }) {
   const [mounted, setMounted] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -590,7 +594,11 @@ export function Modal({
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // Only the topmost dialog closes, so a confirmation stacked on a dialog leaves it open.
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (dialogs.length && dialogs[dialogs.length - 1] !== dialogRef.current) return;
+      onClose();
     };
     window.addEventListener('keydown', onKey);
     const previous = document.body.style.overflow;
@@ -612,6 +620,7 @@ export function Modal({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -634,6 +643,219 @@ export function Modal({
       </div>
     </div>,
     document.body,
+  );
+}
+
+const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
+/**
+ * Render a side sheet over the page, from the right by default.
+ *
+ * Moves focus into the sheet when it opens and back to the control that opened
+ * it when it closes, keeps Tab inside the sheet, locks body scroll, and closes
+ * on Escape or a backdrop click. Escape pressed inside a dialog stacked above
+ * the sheet (a confirmation, for example) is left to that dialog.
+ *
+ * @param props - Open state, heading, close handler, body, optional footer and width.
+ * @returns Portal with the sheet, or null when closed.
+ */
+export function Drawer({
+  open,
+  title,
+  description,
+  onClose,
+  children,
+  footer,
+  headerActions,
+  width = 'max-w-[34rem]',
+  hideHeader = false,
+  side = 'right',
+}: {
+  open: boolean;
+  title: React.ReactNode;
+  description?: React.ReactNode;
+  onClose: () => void;
+  children: React.ReactNode;
+  footer?: React.ReactNode;
+  /** Extra controls placed before the close button. */
+  headerActions?: React.ReactNode;
+  /** Max-width utility for the sheet. */
+  width?: string;
+  /** Leave the header out when the content brings its own; the title still labels the sheet. */
+  hideHeader?: boolean;
+  /** Edge the sheet slides from. */
+  side?: 'left' | 'right';
+}) {
+  const [mounted, setMounted] = useState(false);
+  const panel = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const titleId = React.useId();
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  useEffect(() => {
+    if (!open || !mounted) return undefined;
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const first = panel.current?.querySelector<HTMLElement>('[data-autofocus]') || panel.current;
+    first?.focus({ preventScroll: true });
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previous;
+      const target = opener.current;
+      if (target && document.contains(target)) target.focus({ preventScroll: true });
+    };
+  }, [open, mounted]);
+
+  /** Close on Escape and keep Tab inside the sheet. */
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const root = panel.current;
+    if (!root || !(event.target instanceof Node) || !root.contains(event.target)) return;
+    if (event.key === 'Escape') {
+      if (event.defaultPrevented) return;
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const items = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((item) => item.offsetParent !== null);
+    if (items.length === 0) return;
+    const firstItem = items[0];
+    const lastItem = items[items.length - 1];
+    if (event.shiftKey && (document.activeElement === firstItem || document.activeElement === root)) {
+      event.preventDefault();
+      lastItem.focus();
+    } else if (!event.shiftKey && document.activeElement === lastItem) {
+      event.preventDefault();
+      firstItem.focus();
+    }
+  };
+
+  if (!open || !mounted) return null;
+
+  return createPortal(
+    <div
+      role="presentation"
+      className={cx('fixed inset-0 z-50 flex bg-black/45', side === 'left' ? 'justify-start' : 'justify-end')}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={panel}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
+        className={cx(
+          'flex h-full w-full flex-col border-line-strong bg-elevated shadow-3 focus:outline-none',
+          side === 'left' ? 'border-r' : 'border-l',
+          width,
+        )}
+      >
+        {hideHeader ? (
+          <h2 id={titleId} className="sr-only">{title}</h2>
+        ) : (
+          <header className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
+            <div className="min-w-0">
+              <h2 id={titleId} className="truncate text-body font-bold text-text">{title}</h2>
+              {description ? <p className="mt-0.5 text-caption text-text-dim">{description}</p> : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {headerActions}
+              <IconButton icon="close" label="Close panel" onClick={onClose} />
+            </div>
+          </header>
+        )}
+        <div className="aa-scroll min-h-0 flex-1 overflow-y-auto">{children}</div>
+        {footer ? (
+          <footer className="flex items-center justify-end gap-2 border-t border-line px-4 py-3">{footer}</footer>
+        ) : null}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+/** One option of a segmented control. */
+export interface SegmentItem {
+  id: string;
+  label: React.ReactNode;
+  /** Optional trailing count. */
+  count?: number;
+  /** Colour of the leading dot; no dot when omitted. */
+  tone?: BadgeTone;
+  /** Accessible name when the label is not plain text. */
+  ariaLabel?: string;
+}
+
+/**
+ * Render a row of mutually exclusive options that read as one control.
+ *
+ * @param props - Options, the selected id, change handler, and accessible group label.
+ * @returns Radio group element.
+ */
+export function Segmented({
+  items,
+  value,
+  onChange,
+  label,
+  className,
+}: {
+  items: SegmentItem[];
+  value: string;
+  onChange: (id: string) => void;
+  label: string;
+  className?: string;
+}) {
+  /** Move the choice with the arrow keys, as a radio group does. */
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+    event.preventDefault();
+    const index = items.findIndex((item) => item.id === value);
+    const step = event.key === 'ArrowRight' ? 1 : -1;
+    const next = items[(index + step + items.length) % items.length];
+    onChange(next.id);
+    const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    buttons[(index + step + items.length) % items.length]?.focus();
+  };
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      onKeyDown={onKeyDown}
+      className={cx('inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-md border border-line bg-panel-alt p-0.5', className)}
+    >
+      {items.map((item) => {
+        const active = item.id === value;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            aria-label={item.ariaLabel}
+            tabIndex={active ? 0 : -1}
+            onClick={() => onChange(item.id)}
+            className={cx(
+              'inline-flex h-7 shrink-0 items-center gap-1.5 rounded px-2.5 text-caption font-semibold transition-colors',
+              active ? 'bg-panel text-text shadow-1' : 'text-text-dim hover:bg-hover hover:text-text',
+              FOCUS,
+            )}
+          >
+            {item.tone ? <span aria-hidden="true" className={cx('h-1.5 w-1.5 rounded-pill', DOT_TONE[item.tone])} /> : null}
+            {item.label}
+            {item.count !== undefined ? (
+              <span className={cx('tabular-nums', active ? 'text-text-dim' : 'text-text-mute')}>{String(item.count)}</span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

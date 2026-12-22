@@ -150,12 +150,30 @@ export async function answerClarifications(
  * @param testCase - Case to send, including edited assertions.
  * @returns Execution result with request, response, and assertion detail.
  */
-/** Latest execution status per test case (`{caseId: status}`), without full execution records. */
-export async function fetchCaseStatuses(projectId: string): Promise<Record<string, string>> {
-  const result = await api.get<{ statuses?: Record<string, string> }>(
+/** Latest outcome per test case: its status and when it last ran. */
+export interface CaseOutcomes {
+  statuses: Record<string, string>;
+  lastRunAt: Record<string, string>;
+}
+
+/**
+ * Latest execution status and run time per test case, without full execution records.
+ *
+ * @param projectId - Owning project.
+ * @returns Status and last-run maps keyed by case id.
+ */
+export async function fetchCaseOutcomes(projectId: string): Promise<CaseOutcomes> {
+  const result = await api.get<{ statuses?: Record<string, string>; last_run_at?: Record<string, string> }>(
     `/api/v1/projects/${encodeURIComponent(projectId)}/case-status`,
   );
-  return result && typeof result.statuses === 'object' && result.statuses ? result.statuses : {};
+  const statuses = result && typeof result.statuses === 'object' && result.statuses ? result.statuses : {};
+  const lastRunAt = result && typeof result.last_run_at === 'object' && result.last_run_at ? result.last_run_at : {};
+  return { statuses, lastRunAt };
+}
+
+/** Latest execution status per test case (`{caseId: status}`), without full execution records. */
+export async function fetchCaseStatuses(projectId: string): Promise<Record<string, string>> {
+  return (await fetchCaseOutcomes(projectId)).statuses;
 }
 
 export async function executeCase(projectId: string, testCase: TestCase, files: Record<string, File> = {}): Promise<ExecutionResult> {

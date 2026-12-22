@@ -227,16 +227,22 @@ function XmlNodeView({
 
 /**
  * Interactive collapsible tree viewer for JSON and XML responses with breakpoints.
+ *
+ * With `fill`, the viewer takes the height of its parent instead of capping
+ * itself, and leaves out its caption, for panes that scroll on their own.
  */
 export default function ResponseTree({
   text,
   expandAllSignal = 0,
   collapseAllSignal = 0,
+  fill = false,
 }: {
   text: string;
   expandAllSignal?: number;
   collapseAllSignal?: number;
+  fill?: boolean;
 }) {
+  const height = fill ? 'h-full min-h-0' : 'max-h-[420px]';
   const parsedJson = useMemo(() => {
     const trimmed = text.trim();
     if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
@@ -254,20 +260,22 @@ export default function ResponseTree({
 
   if (!parsedJson && !parsedXml) {
     return (
-      <pre className="aa-scroll max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line-soft bg-panel-alt p-3 font-mono text-body-sm leading-relaxed text-text">
+      <pre className={`aa-scroll ${height} overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line-soft bg-panel-alt p-3 font-mono text-body-sm leading-relaxed text-text`}>
         {text || 'Empty response body'}
       </pre>
     );
   }
 
   return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex items-center justify-end">
-        <span className="text-caption text-text-mute">
-          {parsedJson ? 'JSON breakpoints' : 'XML breakpoints'}
-        </span>
-      </div>
-      <div className="aa-scroll max-h-[420px] overflow-auto rounded-lg border border-line-soft bg-panel-alt p-3">
+    <div className={fill ? 'flex h-full min-h-0 flex-col' : 'flex flex-col gap-1.5'}>
+      {fill ? null : (
+        <div className="flex items-center justify-end">
+          <span className="text-caption text-text-mute">
+            {parsedJson ? 'JSON breakpoints' : 'XML breakpoints'}
+          </span>
+        </div>
+      )}
+      <div className={`aa-scroll ${height} overflow-auto rounded-lg border border-line-soft bg-panel-alt p-3`}>
         {parsedJson ? (
           <JsonNode
             value={parsedJson.value}
