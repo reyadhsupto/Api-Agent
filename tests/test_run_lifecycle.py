@@ -200,12 +200,17 @@ def test_completing_drops_held_upload_files(db):
     assert "run-1" not in main._EXECUTION_RUN_FILES
 
 
-def test_client_saved_records_keep_the_hold(db):
-    """A whole-record save from an older client does not drop the hold or the history."""
-    db.run()["status"] = "in_progress"
-    _act("pause", "Hold")
-    saved = main.save_workspace_record("p-1", "test-execution-runs", {
-        "id": "run-1", "name": "Run 1", "status": "passed", "case_ids": ["api-1"],
-        "outcomes": [{"test_case_id": "api-1", "status": "passed"}],
-    })
-    assert saved["status"] == "paused" and saved["hold"]["reason"] == "Hold" and saved["lifecycle"]
+def test_whole_record_saves_cannot_overwrite_server_or_held_runs(db):
+    """A server-started run refuses whole-record saves; a browser-driven run refuses them while on hold."""
+    with pytest.raises(HTTPException) as caught:
+        main.save_workspace_record("p-1", "test-execution-runs", {
+            "id": "run-1", "name": "Run 1", "status": "passed", "case_ids": ["api-1"], "outcomes": []})
+    assert caught.value.status_code == 409 and "run page" in caught.value.detail
+    assert db.run()["case_ids"] == ["api-1", "flow-1", "man-1", "up-1"]
+    client_run = {"id": "run-c", "name": "Run C", "status": "in_progress", "case_ids": ["man-1"], "outcomes": []}
+    main.save_workspace_record("p-1", "test-execution-runs", client_run)
+    main.change_run_lifecycle("p-1", "run-c", RunLifecycleRequest(action="pause", reason="Hold"), _tasks(), _request())
+    with pytest.raises(HTTPException) as caught:
+        main.save_workspace_record("p-1", "test-execution-runs", {**client_run, "status": "passed"})
+    assert caught.value.status_code == 409 and "Resume" in caught.value.detail
+    assert db.run("run-c")["hold"]["reason"] == "Hold"

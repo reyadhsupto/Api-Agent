@@ -50,6 +50,7 @@ from app.schemas import (
     BugCommentRequest,
     BugCreateRequest,
     BugUpdateRequest,
+    RunAddCasesRequest,
     RunLifecycleRequest,
     RunResultRequest,
     ProjectChatThreadRequest,
@@ -3753,6 +3754,7 @@ def _run_bugs(project_id: str, run_id: str) -> list[dict]:
 
 def _save_automation_progress(
     project_id: str, run_id: str, fields: dict, finish: bool = False, token: str | None = None,
+    latest_cases: dict | None = None,
 ) -> bool:
     """Merge automation fields into the latest run record under the run lock.
 
@@ -3761,6 +3763,12 @@ def _save_automation_progress(
     progress is saved and the caller is told to stop. When the run's
     ``automation_token`` no longer matches ``token``, a newer automation task
     owns the run (it was resumed), so nothing is saved.
+
+    Cases can be added to a run while automation works on it. When
+    ``latest_cases`` is given it receives the stored ``case_ids`` and
+    ``case_snapshots``, so the caller picks up added cases. A finishing save
+    that finds cases past ``next_index`` does not finish the run; it sets
+    ``latest_cases["more"]`` so the caller runs them first.
 
     Returns:
         bool: True while automation should continue.
@@ -3772,6 +3780,16 @@ def _save_automation_progress(
         held = _run_hold_state(latest)
         if held:
             fields = {key: value for key, value in fields.items() if key != "status"}
+        stored_ids = list(latest.get("case_ids") or [])
+        if finish and not held and int(fields.get("next_index") or 0) < len(stored_ids):
+            # Cases were added after the loop's last check: save progress and keep going.
+            finish = False
+            fields = {key: value for key, value in fields.items() if key != "automation_finished_at"}
+            if latest_cases is not None:
+                latest_cases["more"] = True
+        if latest_cases is not None:
+            latest_cases["case_ids"] = stored_ids
+            latest_cases["case_snapshots"] = latest.get("case_snapshots") if isinstance(latest.get("case_snapshots"), dict) else {}
         latest.update(fields)
         if finish and not held:
             latest["status"] = "automation_done"
@@ -3835,25 +3853,33 @@ def _run_automation(project_id: str, run_id: str, run: dict, execution_files: di
         "automation_started_at": run.get("automation_started_at") or _execution_timestamp(),
     }, token=token):
         return False
-    while index < len(case_ids):
-        case_id = str(case_ids[index])
-        test_case = snapshots.get(case_id)
-        index += 1
-        if isinstance(test_case, dict) and test_case.get("case_kind") == "general":
-            continue
-        if not isinstance(test_case, dict):
-            outcomes.append({"test_case_id": case_id, "status": "error", "error": "Saved case snapshot is missing.",
-                             "at": _execution_timestamp()})
-        else:
-            outcomes.append(_execute_run_case(project_id, case_id, test_case, run_files))
-        if not _save_automation_progress(project_id, run_id, {
-            "status": "running", "next_index": index, "outcomes": outcomes, "updated_at": _execution_timestamp(),
-        }, token=token):
-            return False
-    return _save_automation_progress(project_id, run_id, {
-        "next_index": index, "outcomes": outcomes, "waiting_case_id": None,
-        "automation_finished_at": _execution_timestamp(),
-    }, finish=True, token=token)
+    while True:
+        while index < len(case_ids):
+            case_id = str(case_ids[index])
+            test_case = snapshots.get(case_id)
+            index += 1
+            if isinstance(test_case, dict) and test_case.get("case_kind") == "general":
+                continue
+            if not isinstance(test_case, dict):
+                outcomes.append({"test_case_id": case_id, "status": "error", "error": "Saved case snapshot is missing.",
+                                 "at": _execution_timestamp()})
+            else:
+                outcomes.append(_execute_run_case(project_id, case_id, test_case, run_files))
+            latest: dict = {}
+            if not _save_automation_progress(project_id, run_id, {
+                "status": "running", "next_index": index, "outcomes": outcomes, "updated_at": _execution_timestamp(),
+            }, token=token, latest_cases=latest):
+                return False
+            # Pick up cases added to the run while this one executed.
+            case_ids, snapshots = latest.get("case_ids", case_ids), latest.get("case_snapshots", snapshots)
+        latest = {}
+        finished = _save_automation_progress(project_id, run_id, {
+            "next_index": index, "outcomes": outcomes, "waiting_case_id": None,
+            "automation_finished_at": _execution_timestamp(),
+        }, finish=True, token=token, latest_cases=latest)
+        if not (finished and latest.get("more")):
+            return finished
+        case_ids, snapshots = latest["case_ids"], latest["case_snapshots"]
 
 
 def _execute_run_case(project_id: str, case_id: str, test_case: dict, run_files: dict) -> dict:
@@ -4235,6 +4261,135 @@ def change_run_lifecycle(
     return get_project_execution_run(project_id, run_id)
 
 
+def _is_server_run(run: dict) -> bool:
+    """Return whether a run was started on the server rather than driven by the Test Cases page.
+
+    Server runs carry an ``automation_token`` (or, before tokens, case
+    snapshots and a ``next_index``); browser-driven runs carry none of them
+    until cases are added on the run page.
+    """
+    return bool(run.get("automation_token") or run.get("case_snapshots") or "next_index" in run)
+
+
+def _merge_client_run_save(existing: dict, request: dict) -> dict:
+    """Merge a whole-record save from the browser into a stored run.
+
+    Only runs that the Test Cases page drives in the browser are saved this
+    way. A run started on the server, or one that had cases added on its
+    run page, changes only through its run routes, so a whole-record save
+    cannot replace its cases or results. A paused or completed run refuses
+    the save.
+
+    Args:
+        existing (dict): Stored run record.
+        request (dict): Record sent by the client.
+
+    Returns:
+        dict: The record to save.
+
+    Raises:
+        HTTPException: 409 for a server-run run or a run on hold.
+    """
+    if _is_server_run(existing):
+        raise HTTPException(status_code=409, detail="This run is managed on its run page. Use the run's actions to change it.")
+    _ensure_run_editable(existing)
+    merged = dict(request)
+    for key in ("results", "started_by", "hold", "lifecycle"):
+        if key not in merged and key in existing:
+            merged[key] = existing[key]
+    return merged
+
+
+def _add_cases_to_run(
+    project_id: str, run_id: str, request: RunAddCasesRequest, actor: str,
+    background_tasks: BackgroundTasks | None,
+) -> dict:
+    """Append saved cases to a started run, under its lock.
+
+    Each new case is copied as it is now, like the cases copied when the run
+    started. Cases already in the run are skipped. Automated cases run in
+    the background: an automation task already working picks them up, and
+    otherwise a new task starts from the first added case.
+
+    Returns:
+        dict: ``added`` (count) and ``skipped`` (cases already in the run).
+
+    Raises:
+        HTTPException: 404 for an unknown run or case; 409 for a paused or
+        completed run, or while the Test Cases page is running it; 422 when
+        nothing is new or a case needs upload files the run does not hold.
+    """
+    with _run_lock(run_id):
+        run = _load_execution_run(project_id, run_id)
+        _ensure_run_editable(run)
+        server_run = _is_server_run(run)
+        active = run.get("status") in _ACTIVE_RUN_STATUSES
+        if active and not server_run:
+            raise HTTPException(status_code=409, detail="This run is executing on the Test Cases page. Add cases once it finishes.")
+        present = {str(item) for item in run.get("case_ids") or []}
+        wanted = [item for item in dict.fromkeys(str(value).strip() for value in request.case_ids) if item]
+        new_ids = [item for item in wanted if item not in present]
+        if not new_ids:
+            raise HTTPException(status_code=422, detail="Every chosen case is already in this run.")
+        snapshots: dict[str, dict] = {}
+        for case_id in new_ids:
+            found = database.find_test_case(case_id, project_id)
+            if found is None:
+                raise HTTPException(status_code=404, detail="One or more chosen cases no longer exist.")
+            snapshots[case_id] = copy.deepcopy(found[1])
+        uploads = [case["name"] for case in snapshots.values() if _case_needs_upload(case)]
+        if uploads and not _EXECUTION_RUN_FILES.get(run_id):
+            raise HTTPException(status_code=422, detail=(
+                f"{', '.join(uploads[:3])}{' and others' if len(uploads) > 3 else ''} upload files, "
+                "which this run does not hold. Start a new run to choose the files."))
+
+        first_new = len(run.get("case_ids") or [])
+        run["case_ids"] = [*(run.get("case_ids") or []), *new_ids]
+        run["case_snapshots"] = {**(run.get("case_snapshots") if isinstance(run.get("case_snapshots"), dict) else {}),
+                                 **snapshots}
+        for key, values in (("case_names", {key: case.get("name") for key, case in snapshots.items()}),
+                            ("case_kinds", {key: _case_kind(case) for key, case in snapshots.items()})):
+            if isinstance(run.get(key), dict):
+                run[key] = {**run[key], **values}
+        run["total"] = len(run["case_ids"])
+        now = _execution_timestamp()
+        run["case_changes"] = [*(run.get("case_changes") or []), {
+            "action": "add", "count": len(new_ids), "names": [case.get("name") for case in snapshots.values()][:20],
+            "source": request.source.strip(), "by": actor, "at": now,
+        }]
+        run["updated_at"] = now
+        automated = any(case.get("case_kind") != "general" for case in snapshots.values())
+        if automated and not active:
+            # Start automation at the first added case; earlier cases keep their outcomes.
+            run["next_index"] = first_new
+            run["automation_finished_at"] = None
+            run["automation_token"] = str(uuid.uuid4())
+            run["status"] = "queued"
+            if background_tasks is not None:
+                background_tasks.add_task(_continue_execution_job, project_id, run_id)
+        elif not active:
+            run["status"] = "automation_done"
+            _refresh_run_status(run)
+        run["completed"] = sum(1 for row in _run_case_rows(run) if row["status"] != "not_executed")
+        _persist_execution_job(project_id, run)
+    return {"added": len(new_ids), "skipped": len(wanted) - len(new_ids)}
+
+
+@app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/cases")
+def add_cases_to_run(
+    project_id: str, run_id: str, request: RunAddCasesRequest,
+    background_tasks: BackgroundTasks, http_request: Request = None,
+) -> dict:
+    """Add saved test cases to a started run; the run keeps its earlier results.
+
+    Returns the run as the run page shows it, plus ``added`` and ``skipped``.
+    """
+    if not _project_exists(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    counts = _add_cases_to_run(project_id, run_id, request, _request_username(http_request), background_tasks)
+    return {**get_project_execution_run(project_id, run_id), **counts}
+
+
 @app.post("/api/v1/projects/{project_id}/test-execution-runs/{run_id}/manual-result")
 def record_run_manual_checkpoint(
     project_id: str, run_id: str, request: ManualTestResultRequest, background_tasks: BackgroundTasks,
@@ -4320,10 +4475,7 @@ def save_workspace_record(project_id: str, record_type: str, request: dict, http
         existing = next((item for item in database.list_workspace_records(project_id, record_type) or []
                          if request.get("id") and item.get("id") == request.get("id")), None)
         if existing:
-            for key in ("results", "case_snapshots", "started_by", "automation_started_at", "hold", "lifecycle",
-                        "automation_token"):
-                if key not in request and key in existing:
-                    request = {**request, key: existing[key]}
+            request = _merge_client_run_save(existing, request)
         if request.get("status") in {"passed", "failed", "in_progress"}:
             request = _refresh_run_status({**request, "status": "automation_done"})
     saved = database.save_workspace_record(project_id, record_type, request)

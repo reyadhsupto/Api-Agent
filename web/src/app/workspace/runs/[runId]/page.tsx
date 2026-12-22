@@ -6,6 +6,7 @@ import { useParams, useRouter } from 'next/navigation';
 
 import PageShell from '@/components/layout/PageShell';
 import PageLoadingSkeleton from '@/components/layout/PageLoadingSkeleton';
+import AddCasesDialog from '@/components/runs/AddCasesDialog';
 import CaseResultPanel, { type VerdictDraft } from '@/components/runs/CaseResultPanel';
 import LogBugModal from '@/components/runs/LogBugModal';
 import RunMetrics from '@/components/runs/RunMetrics';
@@ -86,6 +87,7 @@ export default function RunPage() {
   const [bugDraft, setBugDraft] = useState<BugDraft | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [lifecycleAction, setLifecycleAction] = useState<'pause' | 'complete' | null>(null);
+  const [addingCases, setAddingCases] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
 
   const liveCases = useMemo(() => new Map((project?.test_cases || []).map((item: TestCase) => [item.id, item])), [project?.test_cases]);
@@ -250,7 +252,7 @@ export default function RunPage() {
   // J/K move through the visible cases; P/F/B/S choose a verdict.
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (tab !== 'cases' || isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey || bugDraft || bulk || confirmingDelete || lifecycleAction) return;
+      if (tab !== 'cases' || isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey || bugDraft || bulk || confirmingDelete || lifecycleAction || addingCases) return;
       const key = event.key.toLowerCase();
       if (key === 'j' || key === 'k') {
         const at = visible.findIndex((row) => row.case_id === selectedId);
@@ -263,12 +265,12 @@ export default function RunPage() {
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [tab, visible, selectedId, selected, selectRow, bugDraft, bulk, confirmingDelete, lifecycleAction, lockedMessage]);
+  }, [tab, visible, selectedId, selected, selectRow, bugDraft, bulk, confirmingDelete, lifecycleAction, addingCases, lockedMessage]);
 
   const activity = useMemo<ActivityItem[]>(() => {
     if (!run) return [];
     const items: ActivityItem[] = [];
-    if (run.created_at) items.push({ at: run.created_at, tone: 'info', text: <>Run started{run.started_by ? <> by <strong>{run.started_by}</strong></> : null} with {run.total} cases</> });
+    if (run.created_at) items.push({ at: run.created_at, tone: 'info', text: <>Run started{run.started_by ? <> by <strong>{run.started_by}</strong></> : null} with {run.total - (run.case_changes || []).reduce((sum, change) => sum + (change.count || 0), 0)} cases</> });
     if (run.automation_finished_at) items.push({ at: run.automation_finished_at, tone: 'info', text: <>Automation finished: {run.summary.automation_done} of {run.summary.automation_total} automated cases ran</> });
     for (const row of rows) {
       for (const entry of row.verdict?.history || []) {
@@ -291,6 +293,16 @@ export default function RunPage() {
         at: event.at,
         tone: event.action === 'pause' ? 'blocked' : 'info',
         text: <>{event.by ? <strong>{event.by}</strong> : 'Someone'} {LIFECYCLE_VERB[event.action]}{event.action === 'complete' && event.not_executed ? <> with {event.not_executed} {event.not_executed === 1 ? 'case' : 'cases'} without a result</> : null}{why ? <span className="text-text-mute">: {why}</span> : null}</>,
+      });
+    }
+    for (const change of run.case_changes || []) {
+      if (!change.at) continue;
+      const names = change.names || [];
+      const shown = names.slice(0, 3).join(', ') + (change.count > 3 ? ` and ${change.count - 3} more` : '');
+      items.push({
+        at: change.at,
+        tone: 'info',
+        text: <>{change.by ? <strong>{change.by}</strong> : 'Someone'} added {change.count} {change.count === 1 ? 'case' : 'cases'}{change.source ? <> from {change.source}</> : null}{shown ? <span className="text-text-mute">: {shown}</span> : null}</>,
       });
     }
     return items.sort((a, b) => b.at.localeCompare(a.at));
@@ -325,6 +337,7 @@ export default function RunPage() {
             {run.legacy_paused ? <Button small tone="primary" loading={busy} onClick={() => void resume()}>Resume automation</Button> : null}
             {holdState === 'paused' ? <Button small tone="primary" icon="play" loading={busy} disabled={busy} onClick={() => void release('resume')}>Resume</Button> : null}
             {holdState === 'completed' ? <Button small icon="refresh" loading={busy} disabled={busy} onClick={() => void release('reopen')}>Reopen</Button> : null}
+            {!holdState && !run.legacy_paused ? <Button small icon="plus" disabled={busy} onClick={() => setAddingCases(true)}>Add cases</Button> : null}
             {!holdState && !run.legacy_paused ? <Button small icon="pause" disabled={busy} onClick={() => setLifecycleAction('pause')}>Pause</Button> : null}
             {holdState !== 'completed' ? <Button small icon="check" disabled={busy} onClick={() => setLifecycleAction('complete')}>Complete run</Button> : null}
             <Link href={`/workspace/release-signoff?run_id=${encodeURIComponent(run.id)}`} className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line-strong bg-panel-alt px-3 text-caption font-semibold text-text transition-colors hover:border-line-accent hover:bg-hover">
@@ -489,6 +502,12 @@ export default function RunPage() {
           onSaved={() => { setBugDraft(null); void load(); }} />
       ) : null}
 
+      <AddCasesDialog open={addingCases} project={project} run={run} onClose={() => setAddingCases(false)}
+        onAdded={(next) => {
+          setRun(next);
+          setAddingCases(false);
+          showToast(`Added ${next.added} ${next.added === 1 ? 'case' : 'cases'} to the run.${next.skipped ? ` ${next.skipped} already in it were skipped.` : ''}`, 'success');
+        }} />
       <RunLifecycleDialog projectId={projectId} run={run} action={lifecycleAction}
         onClose={() => setLifecycleAction(null)} onDone={onLifecycleDone} />
 

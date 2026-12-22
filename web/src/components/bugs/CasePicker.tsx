@@ -42,13 +42,18 @@ function caseMeta(testCase: TestCase): string {
  * @returns Picker element.
  */
 export default function CasePicker({
-  project, testCollections, runs, selected, onChange,
+  project, testCollections, runs, selected, onChange, locked = [], lockedLabel = 'already linked', onPick,
 }: {
   project: Project | null;
   testCollections: Array<{ id: string; name: string }>;
   runs: PickerRun[];
   selected: string[];
   onChange: (ids: string[]) => void;
+  /** Cases shown ticked and disabled, such as cases already in a run. */
+  locked?: string[];
+  lockedLabel?: string;
+  /** Called with the source's label, such as "Suite: Refunds", when cases are picked from it. */
+  onPick?: (source: string) => void;
 }) {
   const [kind, setKind] = useState<SourceKind>('all');
   const [sourceId, setSourceId] = useState('');
@@ -97,17 +102,22 @@ export default function CasePicker({
   const needle = search.trim().toLowerCase();
   const shown = needle ? sourceCases.filter((item) => item.name.toLowerCase().includes(needle) || caseMeta(item).toLowerCase().includes(needle)) : sourceCases;
   const chosen = new Set(selected);
-  const allShownChosen = shown.length > 0 && shown.every((item) => chosen.has(item.id));
+  const lockedSet = new Set(locked);
+  const pickable = shown.filter((item) => !lockedSet.has(item.id));
+  const allShownChosen = pickable.length > 0 && pickable.every((item) => chosen.has(item.id));
+  const sourceLabel = kind === 'all' ? SOURCE_LABEL.all : `${SOURCE_LABEL[kind]}: ${sources.find((item) => item.id === sourceId)?.name || ''}`;
   const selectedCases = selected.map((id) => ({ id, name: byId.get(id)?.name || 'Case no longer saved' }));
 
   /** Add or remove one case. */
   function toggle(id: string) {
+    if (!chosen.has(id)) onPick?.(sourceLabel);
     onChange(chosen.has(id) ? selected.filter((value) => value !== id) : [...selected, id]);
   }
 
   /** Add every shown case, or remove them all when they are all chosen. */
   function toggleShown() {
-    const ids = shown.map((item) => item.id);
+    const ids = pickable.map((item) => item.id);
+    if (!allShownChosen) onPick?.(sourceLabel);
     onChange(allShownChosen ? selected.filter((id) => !ids.includes(id)) : [...new Set([...selected, ...ids])]);
   }
 
@@ -129,22 +139,26 @@ export default function CasePicker({
       {kind !== 'all' && sourceId ? <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search these cases" aria-label="Search cases" className="h-8" /> : null}
       <div className="rounded-md border border-line">
         <div className="flex items-center gap-2 border-b border-line-soft px-3 py-1.5 text-micro text-text-mute">
-          <Checkbox aria-label="Select all shown cases" checked={allShownChosen} disabled={!shown.length} onChange={toggleShown} />
+          <Checkbox aria-label="Select all shown cases" checked={allShownChosen} disabled={!pickable.length} onChange={toggleShown} />
           <span className="flex-1">{kind !== 'all' && !sourceId ? 'Choose a source to see its cases' : formatCount(shown.length, 'case')}</span>
-          {selected.length ? <span className="font-semibold text-accent">{selected.length} linked</span> : null}
+          {lockedSet.size && shown.length !== pickable.length ? <span>{shown.length - pickable.length} {lockedLabel}</span> : null}
+          {selected.length ? <span className="font-semibold text-accent">{selected.length} chosen</span> : null}
         </div>
         <ul className="aa-scroll max-h-56 divide-y divide-line-soft overflow-y-auto">
-          {shown.map((item) => (
-            <li key={item.id}>
-              <label className={cx('flex cursor-pointer items-center gap-2 px-3 py-1.5', chosen.has(item.id) && 'bg-accent-soft/40')}>
-                <Checkbox checked={chosen.has(item.id)} onChange={() => toggle(item.id)} />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-caption font-semibold text-text">{item.name}</span>
-                  <span className="block truncate text-micro text-text-mute">{caseMeta(item)}{item.superseded_by_activity_id ? ' · older version' : ''}</span>
-                </span>
-              </label>
-            </li>
-          ))}
+          {shown.map((item) => {
+            const isLocked = lockedSet.has(item.id);
+            return (
+              <li key={item.id}>
+                <label className={cx('flex items-center gap-2 px-3 py-1.5', isLocked ? 'cursor-default opacity-60' : 'cursor-pointer', chosen.has(item.id) && 'bg-accent-soft/40')}>
+                  <Checkbox checked={isLocked || chosen.has(item.id)} disabled={isLocked} onChange={() => toggle(item.id)} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-caption font-semibold text-text">{item.name}</span>
+                    <span className="block truncate text-micro text-text-mute">{caseMeta(item)}{item.superseded_by_activity_id ? ' · older version' : ''}{isLocked ? ` · ${lockedLabel}` : ''}</span>
+                  </span>
+                </label>
+              </li>
+            );
+          })}
           {(kind === 'all' || sourceId) && !shown.length ? <li className="px-3 py-4 text-center text-caption text-text-mute">No cases match.</li> : null}
         </ul>
       </div>

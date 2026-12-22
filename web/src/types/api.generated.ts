@@ -250,6 +250,12 @@ export interface ProjectKnowledgeSubmissionRequest {
   question_id?: string | null;
 }
 
+/** Add saved test cases to a run that has already started. ``source`` names where the cases were picked from, for example "Suite: Refunds", and is kept in the run's activity. */
+export interface RunAddCasesRequest {
+  case_ids: string[];
+  source?: string;
+}
+
 /** Pause, resume, complete, or reopen an execution run. Pausing needs a reason. Completing needs one while cases are still not executed. Resuming and reopening take an optional note. */
 export interface RunLifecycleRequest {
   action: "pause" | "resume" | "complete" | "reopen";

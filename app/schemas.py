@@ -118,6 +118,17 @@ class RunLifecycleRequest(BaseModel):
     reason: str = Field(default="", max_length=2000)
 
 
+class RunAddCasesRequest(BaseModel):
+    """Add saved test cases to a run that has already started.
+
+    ``source`` names where the cases were picked from, for example
+    "Suite: Refunds", and is kept in the run's activity.
+    """
+
+    case_ids: list[str] = Field(min_length=1, max_length=5000)
+    source: str = Field(default="", max_length=200)
+
+
 BugSeverity = Literal["Blocker", "Critical", "Major", "Minor"]
 BugPriority = Literal["Critical", "High", "Medium", "Low"]
 BugStatus = Literal["Open", "In Progress", "Fixed", "Ready for retest", "Closed", "Reopened", "Won't fix", "Duplicate"]

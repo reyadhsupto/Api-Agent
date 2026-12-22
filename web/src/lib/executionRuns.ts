@@ -110,6 +110,16 @@ export interface RunLifecycleEvent {
   not_executed?: number;
 }
 
+/** Cases added to a run after it started, kept for the Activity tab. */
+export interface RunCaseChange {
+  action: 'add';
+  count: number;
+  names?: string[];
+  source?: string;
+  by?: string;
+  at?: string;
+}
+
 /** A run as listed, or (with rows and bugs) as opened. */
 export interface RunRecord {
   id: string;
@@ -131,6 +141,7 @@ export interface RunRecord {
   legacy_paused?: boolean;
   hold?: RunHold | null;
   lifecycle?: RunLifecycleEvent[];
+  case_changes?: RunCaseChange[];
   summary: RunSummary;
   case_snapshots?: Record<string, TestCase>;
   rows?: RunCaseRow[];
@@ -217,6 +228,23 @@ export async function changeRunLifecycle(projectId: string, runId: string, actio
   return api.post<RunRecord>(
     '/api/v1/projects/' + encodeURIComponent(projectId) + '/test-execution-runs/' + encodeURIComponent(runId) + '/lifecycle',
     { action, reason: reason.trim(), category: category.trim() },
+  );
+}
+
+/**
+ * Add saved cases to a run that has started. Automated cases run in the
+ * background; manual ones wait for a tester.
+ *
+ * @param projectId - Owning project.
+ * @param runId - Run to change.
+ * @param caseIds - Cases to add; ones already in the run are skipped.
+ * @param source - Where they were picked from, for the run's activity.
+ * @returns The run as the run page shows it, with ``added`` and ``skipped`` counts.
+ */
+export async function addCasesToRun(projectId: string, runId: string, caseIds: string[], source = ''): Promise<RunRecord & { added: number; skipped: number }> {
+  return api.post<RunRecord & { added: number; skipped: number }>(
+    '/api/v1/projects/' + encodeURIComponent(projectId) + '/test-execution-runs/' + encodeURIComponent(runId) + '/cases',
+    { case_ids: caseIds, source: source.slice(0, 200) },
   );
 }
 

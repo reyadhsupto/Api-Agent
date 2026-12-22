@@ -4114,6 +4114,67 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/cases": {
+      "post": {
+        "summary": "Add Cases To Run",
+        "description": "Add saved test cases to a started run; the run keeps its earlier results.\n\nReturns the run as the run page shows it, plus ``added`` and ``skipped``.",
+        "operationId": "add_cases_to_run_api_v1_projects__project_id__test_execution_runs__run_id__cases_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunAddCasesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Add Cases To Run Api V1 Projects  Project Id  Test Execution Runs  Run Id  Cases Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/test-execution-runs/{run_id}/manual-result": {
       "post": {
         "summary": "Record Run Manual Checkpoint",
@@ -9278,6 +9339,31 @@
         ],
         "title": "ProjectKnowledgeSubmissionRequest",
         "description": "User-authored text submitted for fact extraction and review."
+      },
+      "RunAddCasesRequest": {
+        "properties": {
+          "case_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 5000,
+            "minItems": 1,
+            "title": "Case Ids"
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Source",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "case_ids"
+        ],
+        "title": "RunAddCasesRequest",
+        "description": "Add saved test cases to a run that has already started.\n\n``source`` names where the cases were picked from, for example\n\"Suite: Refunds\", and is kept in the run's activity."
       },
       "RunLifecycleRequest": {
         "properties": {

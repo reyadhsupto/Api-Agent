@@ -283,11 +283,11 @@ def test_legacy_paused_run_resumes_on_any_verdict(db):
 
 def test_client_saved_runs_keep_verdicts_and_get_a_derived_status(db):
     """Whole-record saves from the Test Cases page keep verdicts and recompute status."""
-    main.record_run_results("p-1", "run-1", RunResultRequest(case_ids=["man-1"], status="passed"), _request())
-    saved = main.save_workspace_record("p-1", "test-execution-runs", {
-        "id": "run-1", "name": "Run 1", "status": "passed", "case_ids": ["api-1", "man-1"],
-        "outcomes": [{"test_case_id": "api-1", "status": "passed"}],
-    })
+    client_run = {"id": "run-c", "name": "Run C", "status": "running", "case_ids": ["api-1", "man-1"],
+                  "outcomes": [{"test_case_id": "api-1", "status": "passed"}]}
+    main.save_workspace_record("p-1", "test-execution-runs", client_run)
+    main.record_run_results("p-1", "run-c", RunResultRequest(case_ids=["man-1"], status="passed"), _request())
+    saved = main.save_workspace_record("p-1", "test-execution-runs", {**client_run, "status": "passed"})
     assert saved["results"]["man-1"]["status"] == "passed"
     assert saved["status"] == "passed"
     in_progress = main.save_workspace_record("p-1", "test-execution-runs", {
