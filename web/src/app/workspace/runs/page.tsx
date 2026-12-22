@@ -37,6 +37,7 @@ export default function TestRunsPage() {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [view, setView] = useState<View>('all');
   const [creating, setCreating] = useState(false);
+  const [preset, setPreset] = useState<{ suiteIds: string[]; planId: string }>({ suiteIds: [], planId: '' });
   const [loading, setLoading] = useState(true);
   const [pendingDelete, setPendingDelete] = useState<RunRecord | null>(null);
   const cases = useMemo(() => project?.test_cases || [], [project?.test_cases]);
@@ -51,6 +52,16 @@ export default function TestRunsPage() {
     setRuns(Array.isArray(savedRuns) ? savedRuns : []);
     setPlans(Array.isArray(savedPlans) ? savedPlans : []);
   }, [projectId]);
+
+  // Start run links from Test Suites and Test Plans open the dialog with their choice ticked.
+  useEffect(() => {
+    if (loading) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('new') !== '1') return;
+    setPreset({ suiteIds: params.getAll('suite'), planId: params.get('plan') || '' });
+    setCreating(true);
+    window.history.replaceState(window.history.state, '', window.location.pathname);
+  }, [loading]);
 
   useEffect(() => {
     if (!projectId || isLoading || isLoadingProject || isLoadingTestCases) return;
@@ -155,7 +166,7 @@ export default function TestRunsPage() {
             onConfirm={confirmDelete}
             onClose={() => setPendingDelete(null)}
           />
-          <NewRunModal open={creating} onClose={() => setCreating(false)} projectId={projectId} suites={suites} plans={plans} cases={cases}
+          <NewRunModal open={creating} initialSuiteIds={preset.suiteIds} initialPlanId={preset.planId} onClose={() => { setCreating(false); setPreset({ suiteIds: [], planId: '' }); }} projectId={projectId} suites={suites} plans={plans} cases={cases}
             onStarted={(run) => { setCreating(false); showToast('Run started. Automated cases are running in the background.', 'success'); router.push(`/workspace/runs/${run.id}`); }} />
         </>
       )}

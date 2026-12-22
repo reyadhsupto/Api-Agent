@@ -1,17 +1,20 @@
 'use client';
 
-import React, { useLayoutEffect, useRef } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 
-import { Button, Textarea } from '@/components/ui/primitives';
+import Icon from '@/components/ui/Icon';
+import { Button, cx } from '@/components/ui/primitives';
+
+const MAX_HEIGHT = 216;
 
 /**
- * Render the composer pinned to the bottom of the conversation column.
+ * Render the message field with its Send button inside it.
  *
- * The composer is a flex sibling of the transcript, not a child of it, so it
- * never enters the scroll area. That is what keeps it reachable however long the
- * conversation grows.
+ * The field grows with the text up to about nine lines, then scrolls. Enter
+ * sends and Shift+Enter starts a new line; the hint shows while the field has
+ * focus. An archived thread shows a read-only bar with Restore instead.
  *
- * @param props - Current draft, send and draft handlers, and busy flags.
+ * @param props - Draft text, handlers, and state.
  * @returns Composer element.
  */
 export default function ChatComposer({
@@ -21,7 +24,9 @@ export default function ChatComposer({
   disabled = false,
   busy = false,
   archived = false,
+  onRestore,
   disabledReason,
+  inputRef,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -29,79 +34,82 @@ export default function ChatComposer({
   disabled?: boolean;
   busy?: boolean;
   archived?: boolean;
+  onRestore?: () => void;
   disabledReason?: string;
+  inputRef?: React.RefObject<HTMLTextAreaElement | null>;
 }) {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const ownRef = useRef<HTMLTextAreaElement>(null);
+  const textareaRef = inputRef || ownRef;
+  const [focused, setFocused] = useState(false);
 
-  // Keep an empty composer compact, then grow it with wrapped lines until the
-  // cap; longer drafts scroll within the field.
+  // Grow with wrapped lines until the cap; longer drafts scroll in the field.
   useLayoutEffect(() => {
     const input = textareaRef.current;
     if (!input) return;
     input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, 144) + 'px';
-    input.style.overflowY = input.scrollHeight > 144 ? 'auto' : 'hidden';
-  }, [value]);
+    input.style.height = Math.min(input.scrollHeight, MAX_HEIGHT) + 'px';
+    input.style.overflowY = input.scrollHeight > MAX_HEIGHT ? 'auto' : 'hidden';
+  }, [value, textareaRef]);
 
-  /**
-   * Send on Enter, keep the newline on Shift+Enter, and never send while busy.
-   *
-   * @param event - Textarea key event.
-   */
+  /** Send on Enter; Shift+Enter keeps the newline. */
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>): void {
-    if (busy || event.shiftKey) return;
-    if (event.key !== 'Enter') return;
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
     event.preventDefault();
-    if (!disabled && value.trim()) onSend();
+    if (!disabled && !busy && value.trim()) onSend();
   }
 
+  if (archived) {
+    return (
+      <div className="flex items-center gap-2 rounded-xl border border-warn/40 bg-warn-soft px-3 py-2 text-caption text-text">
+        <Icon name="lock" size={13} className="shrink-0 text-warn" />
+        <span className="min-w-0 flex-1">This thread is archived and read only.</span>
+        {onRestore ? <Button small onClick={onRestore}>Restore</Button> : null}
+      </div>
+    );
+  }
+
+  const canSend = !disabled && !busy && Boolean(value.trim());
   return (
-    <div className="shrink-0 border-t border-line bg-rail p-2.5">
-      {archived ? (
-        <p className="mb-1.5 text-caption text-warn">This thread is archived and read only.</p>
-      ) : null}
-      {disabledReason ? (
-        <p className="mb-1.5 text-caption text-text-mute">{disabledReason}</p>
-      ) : null}
-      <div className="flex items-end gap-2">
-        <Textarea
+    <div>
+      <div
+        className={cx(
+          'flex items-end gap-1.5 rounded-xl border bg-panel py-1.5 pl-3 pr-1.5 shadow-1 transition-colors',
+          focused ? 'border-accent ring-2 ring-accent/20' : 'border-line-strong',
+          disabled && 'opacity-60',
+        )}
+      >
+        <textarea
           ref={textareaRef}
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={handleKeyDown}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           rows={1}
-          placeholder="Message the project assistant"
+          placeholder={disabledReason || 'Ask about requirements, endpoints, coverage, or test ideas'}
           aria-label="Message"
-          title="Ask about product behavior, share requirements, or clarify an earlier answer in this project thread."
-          disabled={disabled || archived}
-          className="min-h-10 max-h-36 resize-none overflow-y-hidden"
-          style={{ height: '40px' }}
+          disabled={disabled}
+          className="max-h-[13.5rem] min-h-7 flex-1 resize-none bg-transparent py-1 text-body-sm leading-relaxed text-text placeholder:text-text-mute focus:outline-none focus-visible:!outline-none disabled:cursor-not-allowed"
         />
-        <Button
-          tone="primary"
-          small
-          icon="send"
-          loading={busy}
+        <button
+          type="button"
           onClick={onSend}
-          disabled={disabled || archived || busy || !value.trim()}
+          disabled={!canSend}
+          aria-label={busy ? 'Waiting for the reply' : 'Send message'}
+          title={busy ? 'Waiting for the reply' : 'Send (Enter)'}
+          className={cx(
+            'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
+            canSend ? 'bg-accent-fill text-on-accent hover:bg-accent-fill-hover' : 'bg-chip-fill text-text-mute',
+          )}
         >
-          {busy ? 'Thinking…' : 'Send'}
-        </Button>
+          {busy
+            ? <span aria-hidden="true" className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent" />
+            : <Icon name="send" size={14} />}
+        </button>
       </div>
-      {busy ? (
-        <div className="mt-1.5 flex items-center gap-1.5 text-micro text-text-mute" role="status" aria-live="polite">
-          <span>Assistant is thinking</span>
-          <span aria-hidden="true" className="inline-flex gap-0.5">
-            {[0, 1, 2].map((dot) => (
-              <span key={dot} className="animate-bounce font-bold" style={{ animationDelay: `${dot * 120}ms` }}>·</span>
-            ))}
-          </span>
-        </div>
-      ) : (
-        <p className="mt-1 text-micro text-text-mute">
-          Enter sends. Shift and Enter starts a new line.
-        </p>
-      )}
+      <p className={cx('mt-1 h-4 px-1 text-micro text-text-mute transition-opacity', focused ? 'opacity-100' : 'opacity-0')}>
+        Enter to send · Shift+Enter for a new line
+      </p>
     </div>
   );
 }

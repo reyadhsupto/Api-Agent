@@ -32,8 +32,12 @@ function requiredUploadFields(items: TestCase[]): UploadField[] {
  * @param props.onStarted - Called with the new run.
  * @returns The modal.
  */
-export default function NewRunModal({ open, onClose, onStarted, projectId, suites, plans, cases }: {
+export default function NewRunModal({ open, onClose, onStarted, projectId, suites, plans, cases, initialSuiteIds, initialPlanId }: {
   open: boolean;
+  /** Suites ticked when the dialog opens. */
+  initialSuiteIds?: string[];
+  /** Test Plan chosen when the dialog opens. */
+  initialPlanId?: string;
   onClose: () => void;
   onStarted: (run: RunRecord) => void;
   projectId: string;
@@ -47,6 +51,15 @@ export default function NewRunModal({ open, onClose, onStarted, projectId, suite
   const [fileFields, setFileFields] = useState<UploadField[]>([]);
   const [fileValues, setFileValues] = useState<Record<string, File>>({});
   const [busy, setBusy] = useState(false);
+  const [wasOpen, setWasOpen] = useState(false);
+
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open && (initialSuiteIds?.length || initialPlanId)) {
+      setSelectedSuites(initialSuiteIds || []);
+      setPlanId(initialPlanId || '');
+    }
+  }
 
   const orderedIds = [...new Set([
     ...selectedSuites.flatMap((id) => suites.find((suite) => suite.id === id)?.case_ids || []),
