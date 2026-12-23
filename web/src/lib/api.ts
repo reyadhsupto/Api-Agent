@@ -224,6 +224,46 @@ export async function apiDownload(
   return { blob: await response.blob(), filename: match ? match[1] : fallbackName };
 }
 
+/** Most pages fetchAllPages follows before it gives up. */
+export const MAX_LIST_PAGES = 1000;
+
+/**
+ * Load every row of a paged list by following its `next_cursor`.
+ *
+ * The server answers each page with `{ [key]: T[], next_cursor }`, where
+ * `next_cursor` is null on the last page. A repeated cursor, or more than
+ * MAX_LIST_PAGES pages, stops with an error so a server bug cannot loop.
+ *
+ * @param path - List path, with or without its own query string.
+ * @param key - Response field that holds the rows, such as `test_cases`.
+ * @param pageSize - Rows asked for per page; the server allows up to 5000.
+ * @param options - Request options passed to each page request.
+ * @returns All rows, in server order.
+ */
+export async function fetchAllPages<T>(
+  path: string,
+  key: string,
+  pageSize = 1000,
+  options: Omit<RequestOptions, 'method' | 'body'> = {},
+): Promise<T[]> {
+  const base = path + (path.includes('?') ? (/[?&]$/.test(path) ? '' : '&') : '?') + 'limit=' + pageSize;
+  const rows: T[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+    const endpoint: string = cursor ? base + '&cursor=' + encodeURIComponent(cursor) : base;
+    const response: Record<string, unknown> = await apiRequest<Record<string, unknown>>(endpoint, { ...options, method: 'GET' });
+    const pageRows = response?.[key];
+    if (Array.isArray(pageRows)) rows.push(...(pageRows as T[]));
+    const next = typeof response?.next_cursor === 'string' && response.next_cursor ? response.next_cursor : null;
+    if (!next) return rows;
+    if (seen.has(next)) throw new ApiError(0, 'The server repeated a page cursor while loading ' + key + '.');
+    seen.add(next);
+    cursor = next;
+  }
+  throw new ApiError(0, 'Stopped loading ' + key + ' after ' + MAX_LIST_PAGES + ' pages.');
+}
+
 /** Convenience wrappers around apiRequest. */
 export const api = {
   get: <T>(endpoint: string, options: Omit<RequestOptions, 'method' | 'body'> = {}) =>

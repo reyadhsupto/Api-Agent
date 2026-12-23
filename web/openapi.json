@@ -5204,7 +5204,7 @@
     "/api/v1/projects/{project_id}/endpoints": {
       "get": {
         "summary": "List Project Endpoints",
-        "description": "List saved endpoint payloads independently from collection metadata.",
+        "description": "List one page of saved endpoint payloads, apart from collection metadata.\n\nPass the response's ``next_cursor`` back as ``cursor`` for the next page;\nit is null on the last page. A page holds at most 5000 rows.",
         "operationId": "list_project_endpoints_api_v1_projects__project_id__endpoints_get",
         "parameters": [
           {
@@ -5266,6 +5266,22 @@
                 }
               ],
               "title": "Search"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
             }
           }
         ],
@@ -7688,7 +7704,7 @@
     "/api/v1/projects/{project_id}/test-cases": {
       "get": {
         "summary": "Get Test Cases",
-        "description": "Get paginated test cases for a project.\n\nArgs:\n    project_id (str): The project ID.\n    limit (int): Maximum number of test cases to return (default 50).\n    offset (int): Number of test cases to skip (default 0).\n\nReturns:\n    dict: {\"test_cases\": list, \"total\": int, \"limit\": int, \"offset\": int}\n\nRaises:\n    HTTPException: If project not found.",
+        "description": "Get one page of a project's test cases.\n\nArgs:\n    project_id (str): The project ID.\n    limit (int): Maximum number of test cases to return (default 50, at most 5000).\n    offset (int): Number of test cases to skip when no cursor is given (default 0).\n    include_total (bool): Whether to count every case of the project.\n    cursor (str | None): A previous page's ``next_cursor``, for the page after it.\n    view (str): ``full`` returns stored cases whole. ``list`` leaves out\n        generation provenance and the imported contract copies; saving a\n        list row keeps the stored values.\n\nReturns:\n    dict: {\"test_cases\": list, \"total\": int, \"limit\": int, \"offset\": int,\n    \"next_cursor\": str | None}\n\nRaises:\n    HTTPException: 404 if the project is not found, 422 for a malformed cursor.",
         "operationId": "get_test_cases_api_v1_projects__project_id__test_cases_get",
         "parameters": [
           {
@@ -7728,6 +7744,36 @@
               "type": "boolean",
               "default": true,
               "title": "Include Total"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "full",
+                "list"
+              ],
+              "type": "string",
+              "default": "full",
+              "title": "View"
             }
           }
         ],

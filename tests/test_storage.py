@@ -629,3 +629,82 @@ def test_import_requests_files_folders_and_adds_only_new_variables_and_auth(data
     second = database.import_requests(project_id, collection_id, [request("Later", "")],
                                       collection_auth={"mode": "basic", "username": "u", "password": "p"})
     assert second["auth_applied"] is False
+
+
+def test_keyset_pages_return_every_row_once_even_with_equal_ordinals(database):
+    """Cursor pages cover each case and endpoint exactly once, in order."""
+    import json as _json
+
+    project_id = database.create_project(f"Paging {uuid.uuid4()}")["id"]
+    database.save_test_cases(project_id, [{"id": f"case-{index:02d}", "name": str(index)} for index in range(7)])
+    for index in range(7):
+        database.add_endpoint(project_id, {"id": f"ep-{index:02d}", "method": "GET", "url": f"https://x.test/{index}"})
+    with database.session() as connection:
+        # Equal ordinals: the id breaks the tie, so no row is skipped.
+        _execute(connection, "UPDATE test_cases SET ordinal=1 WHERE project_id=? AND id IN ('case-02','case-03','case-04')", (project_id,))
+        _execute(connection, "UPDATE endpoints SET ordinal=1 WHERE project_id=? AND id IN ('ep-02','ep-03','ep-04')", (project_id,))
+
+    case_ids, cursor, pages = [], None, 0
+    while True:
+        page = _json.loads(database.list_project_test_cases_json(project_id, limit=3, include_total=False, cursor=cursor))
+        case_ids += [case["id"] for case in page["test_cases"]]
+        pages += 1
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == 3
+    assert sorted(case_ids) == [f"case-{index:02d}" for index in range(7)]
+    assert len(case_ids) == len(set(case_ids))
+
+    endpoint_ids, cursor = [], None
+    while True:
+        page = database.list_project_endpoints(project_id, limit=3, cursor=cursor)
+        endpoint_ids += [endpoint["id"] for endpoint in page["endpoints"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert sorted(endpoint_ids) == [f"ep-{index:02d}" for index in range(7)]
+    assert len(endpoint_ids) == len(set(endpoint_ids))
+    # Offset paging keeps working without a cursor.
+    assert [item["id"] for item in database.list_project_endpoints(project_id, limit=2, offset=2)["endpoints"]] == endpoint_ids[2:4]
+
+
+def test_case_list_view_trims_provenance_and_save_keeps_it(database, monkeypatch):
+    """view=list drops unread fields in SQL; saving the trimmed row keeps them."""
+    import json as _json
+
+    monkeypatch.setattr(main, "database", database)
+    project_id = database.create_project(f"List view {uuid.uuid4()}")["id"]
+    contract = {"source_id": "s", "request_fields": [{"name": "id"}]}
+    stored = {
+        "id": "flow-list", "name": "Flow", "is_flow": True,
+        "knowledge_fact_snapshot": [{"id": "f1"}], "knowledge_hub_versions": [{"id": "v1"}],
+        "project_brief_versions": [{"id": "v1"}],
+        "request": {"method": "GET", "url": "https://x.test/a", "contract": contract, "source_excerpt": "GET /a"},
+        "steps": [
+            {"step_id": "s1", "endpoint": {"url": "https://x.test/a", "contract": contract, "source_excerpt": "GET /a"}},
+            {"step_id": "s2", "endpoint": {"url": "https://x.test/b", "contract": contract}},
+            {"step_id": "s3", "endpoint": None},
+        ],
+    }
+    database.save_test_cases(project_id, [stored, {"id": "plain", "name": "No request"}])
+
+    rows = _json.loads(database.list_project_test_cases_json(project_id, view="list"))["test_cases"]
+    row = next(item for item in rows if item["id"] == "flow-list")
+    for key in ("knowledge_fact_snapshot", "knowledge_hub_versions", "project_brief_versions"):
+        assert key not in row
+    assert "contract" not in row["request"] and "source_excerpt" not in row["request"]
+    assert [step["step_id"] for step in row["steps"]] == ["s1", "s2", "s3"]
+    assert all("contract" not in step["endpoint"] for step in row["steps"][:2])
+    assert row["steps"][2]["endpoint"] is None
+    assert row["steps"][0]["endpoint"]["url"] == "https://x.test/a"
+    assert next(item for item in rows if item["id"] == "plain") == {"id": "plain", "name": "No request"}
+
+    row["name"] = "Edited"
+    main.save_test_cases(project_id, {"test_cases": [row]})
+    full = next(item for item in database.get_project(project_id)["test_cases"] if item["id"] == "flow-list")
+    assert full["name"] == "Edited"
+    assert full["knowledge_fact_snapshot"] == [{"id": "f1"}]
+    assert full["request"]["contract"] == contract
+    assert full["steps"][0]["endpoint"]["source_excerpt"] == "GET /a"
+    assert full["steps"][1]["endpoint"]["contract"] == contract

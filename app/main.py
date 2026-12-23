@@ -21,6 +21,7 @@ import time
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
+from typing import Literal
 import requests
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -108,8 +109,9 @@ from app.executor import (
 # Load environment variables from .env file
 load_dotenv()
 from app.storage import (
-    ACTIVITY_SEARCH_MAX_CHARS, GENERATION_ACTIVITY_STATUSES, KNOWLEDGE_ACTIVITY_GROUPS,
-    KNOWLEDGE_ACTIVITY_STATUSES, Database,
+    ACTIVITY_SEARCH_MAX_CHARS, CASE_LIST_OMITTED_KEYS, ENDPOINT_COPY_OMITTED_KEYS,
+    GENERATION_ACTIVITY_STATUSES, KNOWLEDGE_ACTIVITY_GROUPS, KNOWLEDGE_ACTIVITY_STATUSES,
+    Database, InvalidCursorError,
 )
 from app.outbound import OutboundBlocked, guarded_request, read_body, validate_outbound_url
 from app.quota import LLMQuotaExceeded, reset_current_user as reset_llm_quota_user, set_current_user as set_llm_quota_user
@@ -5584,11 +5586,20 @@ def list_project_endpoints(
     limit: int = 5000,
     offset: int = 0,
     search: str | None = None,
+    cursor: str | None = None,
 ) -> dict:
-    """List saved endpoint payloads independently from collection metadata."""
-    endpoints = database.list_project_endpoints(
-        project_id, collection_id=collection_id, limit=limit, offset=offset, search=search,
-    )
+    """List one page of saved endpoint payloads, apart from collection metadata.
+
+    Pass the response's ``next_cursor`` back as ``cursor`` for the next page;
+    it is null on the last page. A page holds at most 5000 rows.
+    """
+    try:
+        endpoints = database.list_project_endpoints(
+            project_id, collection_id=collection_id, limit=limit, offset=offset,
+            search=search, cursor=cursor,
+        )
+    except InvalidCursorError as error:
+        raise HTTPException(status_code=422, detail="Invalid cursor") from error
     if endpoints is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return endpoints
@@ -6833,6 +6844,52 @@ def _is_historical_revision_case(project: dict, test_case: dict) -> bool:
     return latest_revision_id != revision_id
 
 
+def _restore_omitted_fields(incoming: dict, stored: dict) -> dict:
+    """Copy back stored fields that the lighter case list leaves out.
+
+    ``GET /test-cases?view=list`` leaves generation provenance out of each
+    case, and the imported ``contract`` and ``source_excerpt`` out of its
+    request copy and each flow step's endpoint. A client that saves such a
+    row would otherwise erase them. Only keys the incoming case lacks are
+    restored: whatever the client sends wins. Flow steps are matched by
+    ``step_id``; new steps are left as they are.
+
+    Args:
+        incoming: The case the client sent; changed in place.
+        stored: The saved case with the same id.
+
+    Returns:
+        The incoming case.
+    """
+    if not isinstance(incoming, dict) or not isinstance(stored, dict):
+        return incoming
+    for key in CASE_LIST_OMITTED_KEYS:
+        if key not in incoming and key in stored:
+            incoming[key] = copy.deepcopy(stored[key])
+
+    def restore_copy(target: object, source: object) -> None:
+        """Restore the omitted keys of one endpoint copy."""
+        if not isinstance(target, dict) or not isinstance(source, dict):
+            return
+        for key in ENDPOINT_COPY_OMITTED_KEYS:
+            if key not in target and key in source:
+                target[key] = copy.deepcopy(source[key])
+
+    restore_copy(incoming.get("request"), stored.get("request"))
+    incoming_steps, stored_steps = incoming.get("steps"), stored.get("steps")
+    if isinstance(incoming_steps, list) and isinstance(stored_steps, list):
+        stored_by_step_id = {
+            str(step["step_id"]): step for step in stored_steps
+            if isinstance(step, dict) and step.get("step_id")
+        }
+        for step in incoming_steps:
+            if isinstance(step, dict) and step.get("step_id"):
+                match = stored_by_step_id.get(str(step["step_id"]))
+                if match:
+                    restore_copy(step.get("endpoint"), match.get("endpoint"))
+    return incoming
+
+
 @app.post("/api/v1/projects/{project_id}/test-cases/save")
 def save_test_cases(project_id: str, request: dict) -> dict:
     """
@@ -6863,6 +6920,9 @@ def save_test_cases(project_id: str, request: dict) -> dict:
             raise HTTPException(status_code=409, detail="Superseded test cases cannot be reactivated or edited.")
         if existing and _is_historical_revision_case(project, existing):
             raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
+        if existing:
+            # The case list leaves some stored fields out; keep them.
+            _restore_omitted_fields(tc, existing)
     if not database.save_test_cases(project_id, new_tcs):
         raise HTTPException(status_code=404, detail="Project not found")
     added = {str(tc["id"]) for tc in new_tcs} - set(stored)
@@ -7113,24 +7173,41 @@ def delete_case_collection(project_id: str, kind: str, collection_id: str) -> di
 
 
 @app.get("/api/v1/projects/{project_id}/test-cases")
-def get_test_cases(project_id: str, limit: int = 50, offset: int = 0, include_total: bool = True) -> Response:
+def get_test_cases(
+    project_id: str,
+    limit: int = 50,
+    offset: int = 0,
+    include_total: bool = True,
+    cursor: str | None = None,
+    view: Literal["full", "list"] = "full",
+) -> Response:
     """
-    Get paginated test cases for a project.
+    Get one page of a project's test cases.
 
     Args:
         project_id (str): The project ID.
-        limit (int): Maximum number of test cases to return (default 50).
-        offset (int): Number of test cases to skip (default 0).
+        limit (int): Maximum number of test cases to return (default 50, at most 5000).
+        offset (int): Number of test cases to skip when no cursor is given (default 0).
+        include_total (bool): Whether to count every case of the project.
+        cursor (str | None): A previous page's ``next_cursor``, for the page after it.
+        view (str): ``full`` returns stored cases whole. ``list`` leaves out
+            generation provenance and the imported contract copies; saving a
+            list row keeps the stored values.
 
     Returns:
-        dict: {"test_cases": list, "total": int, "limit": int, "offset": int}
+        dict: {"test_cases": list, "total": int, "limit": int, "offset": int,
+        "next_cursor": str | None}
 
     Raises:
-        HTTPException: If project not found.
+        HTTPException: 404 if the project is not found, 422 for a malformed cursor.
     """
-    cases = database.list_project_test_cases_json(
-        project_id, limit=limit, offset=offset, include_total=include_total,
-    )
+    try:
+        cases = database.list_project_test_cases_json(
+            project_id, limit=limit, offset=offset, include_total=include_total,
+            cursor=cursor, view=view,
+        )
+    except InvalidCursorError as error:
+        raise HTTPException(status_code=422, detail="Invalid cursor") from error
     if cases is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return Response(content=cases, media_type="application/json")
@@ -7614,7 +7691,8 @@ def _execute_test_case_data(request: dict, execution_files: dict, http_request: 
     if supplied_case is not None:
         if not isinstance(supplied_case, dict) or supplied_case.get("id") != test_case_id:
             raise HTTPException(status_code=422, detail="Execution test case must match the saved test-case ID.")
-        test_case = copy.deepcopy(supplied_case)
+        # A case-list row lacks some stored fields; the snapshot keeps them.
+        test_case = _restore_omitted_fields(copy.deepcopy(supplied_case), test_case)
     _validate_editable_test_case(test_case)
     execution_snapshot = copy.deepcopy(test_case)
 

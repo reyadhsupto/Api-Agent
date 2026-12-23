@@ -3,8 +3,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { usePathname } from 'next/navigation';
 
-import { api } from '@/lib/api';
-import type { CollectionAuth, Project, SavedRequest, ValueRow } from '@/types/api';
+import { api, fetchAllPages } from '@/lib/api';
+import type { CollectionAuth, Project, SavedRequest, TestCase, ValueRow } from '@/types/api';
 
 const STORAGE_KEY = 'aa-project';
 const ELIGIBILITY_STORAGE_PREFIX = 'aa-generation-eligibility:';
@@ -99,13 +99,14 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
       // API Workspace only needs these four slices. Publish them as soon as
       // they are available so a large test-case payload cannot delay request
       // editing, collections, variables, or environments.
-      const [summary, collectionRows, endpointSlice, environments] = await Promise.all([
+      // Requests and test cases load page by page, so a project is not
+      // limited to one page's worth of rows.
+      const [summary, collectionRows, endpoints, environments] = await Promise.all([
         api.get<Project>('/api/v1/projects/' + id + '/summary'),
         api.get<Project['collections']>('/api/v1/projects/' + id + '/collections?include_requests=false'),
-        api.get<{ endpoints: SavedRequest[] }>('/api/v1/projects/' + id + '/endpoints?limit=5000'),
+        fetchAllPages<SavedRequest>('/api/v1/projects/' + id + '/endpoints', 'endpoints'),
         api.get<Project['environments']>('/api/v1/projects/' + id + '/environments'),
       ]);
-      const endpoints = endpointSlice.endpoints || [];
       const storageKey = ELIGIBILITY_STORAGE_PREFIX + id;
       let stored: EligibilityStorage | null = null;
       try {
@@ -173,14 +174,16 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
       }
       setIsLoadingTestCases(true);
       void Promise.all([
-        api.get<{ test_cases: Project['test_cases'] }>('/api/v1/projects/' + id + '/test-cases?limit=5000&include_total=false'),
+        // view=list leaves out provenance the pages never read; saving a
+        // case keeps the stored values (see TestCase).
+        fetchAllPages<TestCase>('/api/v1/projects/' + id + '/test-cases?view=list&include_total=false', 'test_cases'),
         api.get<Project['test_case_revisions']>('/api/v1/projects/' + id + '/test-case-revisions'),
         api.get<Project['test_runs']>('/api/v1/projects/' + id + '/test-runs'),
         api.get<Project['general_case_collections']>('/api/v1/projects/' + id + '/general-case-collections'),
-      ]).then(([caseSlice, revisions, runs, generalCollections]) => {
+      ]).then(([caseRows, revisions, runs, generalCollections]) => {
         setProject((current) => current?.id === id ? {
           ...current,
-          test_cases: caseSlice.test_cases || [],
+          test_cases: caseRows,
           test_case_revisions: revisions || [],
           test_runs: runs || [],
           general_case_collections: generalCollections || [],

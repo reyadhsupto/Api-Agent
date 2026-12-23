@@ -189,7 +189,15 @@ export interface FlowStep {
   [key: string]: unknown;
 }
 
-/** A generated or manually authored test case. */
+/**
+ * A generated or manually authored test case.
+ *
+ * Cases loaded for the pages come from `GET /test-cases?view=list`, which
+ * leaves out generation provenance (`project_brief_versions`,
+ * `knowledge_hub_versions`, `knowledge_fact_snapshot`) and the imported
+ * `contract` and `source_excerpt` of the request copy and of each flow
+ * step's endpoint. Saving such a case keeps the stored values.
+ */
 export interface TestCase {
   id: string;
   type: string;

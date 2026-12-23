@@ -1,5 +1,7 @@
 """PostgreSQL persistence for projects, endpoints, test cases, and executions."""
 
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -96,6 +98,109 @@ def generation_job_result_retention_days() -> int:
     low, high = GENERATION_JOB_RESULT_RETENTION_DAYS_RANGE
     return _env_int("GENERATION_JOB_RESULT_RETENTION_DAYS",
                     GENERATION_JOB_RESULT_RETENTION_DAYS_DEFAULT, low, high)
+
+
+# Keys the lighter case list (``view=list``) leaves out of each case. Only the
+# backend reads them (export, revisions, provenance); the save route copies
+# them back from the stored case, so a client that saves a list row keeps them.
+CASE_LIST_OMITTED_KEYS: tuple[str, ...] = (
+    "knowledge_fact_snapshot", "knowledge_hub_versions", "project_brief_versions",
+)
+# Keys left out of the request copy inside a case and each flow step's endpoint.
+ENDPOINT_COPY_OMITTED_KEYS: tuple[str, ...] = ("contract", "source_excerpt")
+
+LIST_PAGE_MAX = 5000
+
+
+class InvalidCursorError(ValueError):
+    """Raised when a list cursor is not one this server issued."""
+
+
+def encode_list_cursor(ordinal: int, row_id: str) -> str:
+    """Return the opaque cursor that points just after one list row.
+
+    Args:
+        ordinal: The row's ordinal, the first sort key.
+        row_id: The row's id, the tie-breaking sort key.
+
+    Returns:
+        URL-safe base64 of ``"<ordinal>:<id>"`` without padding.
+    """
+    raw = f"{int(ordinal)}:{row_id}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_list_cursor(cursor: str) -> tuple[int, str]:
+    """Return the ``(ordinal, id)`` position a list cursor points after.
+
+    Args:
+        cursor: A cursor from ``encode_list_cursor``.
+
+    Returns:
+        The ordinal and id of the last row of the previous page.
+
+    Raises:
+        InvalidCursorError: When the cursor is malformed.
+    """
+    text = str(cursor or "").strip()
+    if not text or len(text) > 512:
+        raise InvalidCursorError("Invalid cursor")
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8")
+        ordinal_text, row_id = raw.split(":", 1)
+        ordinal = int(ordinal_text)
+    except (binascii.Error, UnicodeDecodeError, ValueError) as error:
+        raise InvalidCursorError("Invalid cursor") from error
+    if not row_id:
+        raise InvalidCursorError("Invalid cursor")
+    return ordinal, row_id
+
+
+def _sql_key_removal(expression: str, keys: tuple[str, ...]) -> str:
+    """Return SQL that removes constant keys from a jsonb object expression.
+
+    Args:
+        expression: A SQL expression of type jsonb.
+        keys: Constant key names (letters and underscores only).
+
+    Returns:
+        The parenthesized SQL expression.
+    """
+    for key in keys:
+        if not re.fullmatch(r"[a-z_]+", key):
+            raise ValueError(f"Unsafe key for SQL: {key}")
+    return "(" + expression + "".join(f" - '{key}'" for key in keys) + ")"
+
+
+def _case_list_projection(column: str) -> str:
+    """Return SQL that trims a stored case to what the case list sends.
+
+    The SQL holds no ``?`` or ``%``, because ``_execute`` rewrites them.
+
+    Args:
+        column: The jsonb expression holding the stored case.
+
+    Returns:
+        A SQL expression of type text.
+    """
+    endpoint = _sql_key_removal("(s.step->'endpoint')", ENDPOINT_COPY_OMITTED_KEYS)
+    request = _sql_key_removal(f"({column}->'request')", ENDPOINT_COPY_OMITTED_KEYS)
+    base = _sql_key_removal(column, CASE_LIST_OMITTED_KEYS)
+    steps = (
+        "(SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(s.step->'endpoint')='object' "
+        f"THEN jsonb_set(s.step,'{{endpoint}}',{endpoint}) ELSE s.step END ORDER BY s.n),'[]'::jsonb) "
+        f"FROM jsonb_array_elements({column}->'steps') WITH ORDINALITY AS s(step,n))"
+    )
+    return (
+        f"(CASE WHEN jsonb_typeof({column})<>'object' THEN {column} ELSE ({base}"
+        f" || (CASE WHEN jsonb_typeof({column}->'request')='object' "
+        f"THEN jsonb_build_object('request',{request}) ELSE '{{}}'::jsonb END)"
+        f" || (CASE WHEN jsonb_typeof({column}->'steps')='array' "
+        f"THEN jsonb_build_object('steps',{steps}) ELSE '{{}}'::jsonb END)) END)::text"
+    )
+
+
+_CASE_LIST_PROJECTION = _case_list_projection("c.payload")
 
 
 def _now() -> str:
@@ -507,6 +612,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_endpoints_project_order
                     ON endpoints(project_id, ordinal);
+                CREATE INDEX IF NOT EXISTS idx_endpoints_project_keyset
+                    ON endpoints(project_id, ordinal, id);
                 CREATE TABLE IF NOT EXISTS test_cases (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -524,6 +631,8 @@ class Database:
                     ON general_case_collections(project_id,LOWER(name));
                 CREATE INDEX IF NOT EXISTS idx_test_cases_project_order
                     ON test_cases(project_id, ordinal);
+                CREATE INDEX IF NOT EXISTS idx_test_cases_project_keyset
+                    ON test_cases(project_id, ordinal, id);
                 CREATE TABLE IF NOT EXISTS test_runs (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1773,11 +1882,22 @@ class Database:
 
     def list_project_endpoints(
         self, project_id: str, collection_id: str | None = None,
-        limit: int = 5000, offset: int = 0, search: str | None = None,
+        limit: int = LIST_PAGE_MAX, offset: int = 0, search: str | None = None,
+        cursor: str | None = None,
     ) -> dict | None:
-        """Return saved endpoints as an independent, paginated project slice."""
-        limit = max(1, min(int(limit), 5000))
+        """Return one page of saved endpoints, in project order.
+
+        With ``cursor`` the page starts after the row the cursor names
+        (keyset paging) and ``offset`` is ignored; without it, ``offset``
+        works as before. ``next_cursor`` names the next page, or is None on
+        the last one.
+
+        Raises:
+            InvalidCursorError: When ``cursor`` is malformed.
+        """
+        limit = max(1, min(int(limit), LIST_PAGE_MAX))
         offset = max(0, int(offset))
+        after = decode_list_cursor(cursor) if cursor else None
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
@@ -1792,17 +1912,28 @@ class Database:
                 params.append("%" + search.casefold() + "%")
             where = " AND ".join(clauses)
             total = _execute(connection, f"SELECT COUNT(*) AS count FROM endpoints e WHERE {where}", params).fetchone()["count"]
+            page_where, page_params = where, list(params)
+            if after:
+                page_where += " AND (e.ordinal,e.id) > (?,?)"
+                page_params.extend(after)
             rows = _execute(
                 connection,
-                f"SELECT e.id,e.collection_id,e.folder_id,e.payload_json FROM endpoints e WHERE {where} "
+                f"SELECT e.id,e.collection_id,e.folder_id,e.ordinal,e.payload_json FROM endpoints e WHERE {page_where} "
                 "ORDER BY e.ordinal,e.id LIMIT ? OFFSET ?",
-                [*params, limit, offset],
+                [*page_params, limit + 1, 0 if after else offset],
             ).fetchall()
+            next_cursor = None
+            if len(rows) > limit:
+                rows = rows[:limit]
+                next_cursor = encode_list_cursor(rows[-1]["ordinal"], rows[-1]["id"])
             endpoints = [
                 {**self._decode(row["payload_json"]), "id": row["id"], "collection_id": row["collection_id"], "folder_id": row["folder_id"]}
                 for row in rows
             ]
-            return {"endpoints": endpoints, "total": total, "limit": limit, "offset": offset}
+            return {
+                "endpoints": endpoints, "total": total, "limit": limit,
+                "offset": 0 if after else offset, "next_cursor": next_cursor,
+            }
 
     def list_project_test_cases(self, project_id: str, limit: int = 5000, offset: int = 0) -> dict | None:
         """Return saved test cases as an independent paginated project slice."""
@@ -1823,16 +1954,24 @@ class Database:
             }
 
     def list_project_test_cases_json(
-        self, project_id: str, limit: int = 5000, offset: int = 0, include_total: bool = True,
+        self, project_id: str, limit: int = LIST_PAGE_MAX, offset: int = 0,
+        include_total: bool = True, cursor: str | None = None, view: str = "full",
     ) -> str | None:
-        """Return the test-case envelope without decoding and re-encoding each case.
+        """Return one page of the test-case envelope as a JSON string.
 
-        Test-case payloads are already stored as JSON. The normal repository
-        method remains useful to Python callers, while this HTTP path avoids a
-        second full serialization pass for large suites.
+        Test-case payloads are already stored as JSON, so this HTTP path
+        joins them without decoding and re-encoding each case. With ``cursor``
+        the page starts after the row the cursor names (keyset paging) and
+        ``offset`` is ignored. ``next_cursor`` names the next page, or is null
+        on the last one. ``view="list"`` trims each case in SQL (see
+        ``CASE_LIST_OMITTED_KEYS`` and ``ENDPOINT_COPY_OMITTED_KEYS``).
+
+        Raises:
+            InvalidCursorError: When ``cursor`` is malformed.
         """
-        limit = max(1, min(int(limit), 5000))
+        limit = max(1, min(int(limit), LIST_PAGE_MAX))
         offset = max(0, int(offset))
+        after = decode_list_cursor(cursor) if cursor else None
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
@@ -1843,13 +1982,29 @@ class Database:
                     "SELECT COUNT(*) AS count FROM test_cases WHERE project_id=?",
                     (project_id,),
                 ).fetchone()["count"]
-            # ::text keeps this a string for both jsonb and legacy TEXT columns.
+            where = "t.project_id=?"
+            params: list[object] = [project_id]
+            if after:
+                where += " AND (t.ordinal,t.id) > (?,?)"
+                params.extend(after)
+            if view == "list":
+                # The projection reads the column as jsonb through c.payload.
+                select = (
+                    f"SELECT t.id,t.ordinal,{_CASE_LIST_PROJECTION} AS payload_json FROM test_cases t "
+                    "CROSS JOIN LATERAL (SELECT t.payload_json::jsonb AS payload) c "
+                )
+            else:
+                # ::text keeps this a string for both jsonb and legacy TEXT columns.
+                select = "SELECT t.id,t.ordinal,t.payload_json::text AS payload_json FROM test_cases t "
             rows = _execute(
                 connection,
-                "SELECT payload_json::text AS payload_json FROM test_cases WHERE project_id=? "
-                "ORDER BY ordinal,id LIMIT ? OFFSET ?",
-                (project_id, limit, offset),
+                select + f"WHERE {where} ORDER BY t.ordinal,t.id LIMIT ? OFFSET ?",
+                [*params, limit + 1, 0 if after else offset],
             ).fetchall()
+            next_cursor = None
+            if len(rows) > limit:
+                rows = rows[:limit]
+                next_cursor = encode_list_cursor(rows[-1]["ordinal"], rows[-1]["id"])
             payloads = []
             for row in rows:
                 raw = str(row["payload_json"] or "{}").strip()
@@ -1865,7 +2020,10 @@ class Database:
             fields = [f'"test_cases":[{",".join(payloads)}]']
             if include_total:
                 fields.append(f'"total":{int(total or 0)}')
-            fields.extend((f'"limit":{limit}', f'"offset":{offset}'))
+            fields.extend((
+                f'"limit":{limit}', f'"offset":{0 if after else offset}',
+                f'"next_cursor":{json.dumps(next_cursor)}',
+            ))
             return "{" + ",".join(fields) + "}"
 
     def list_project_revisions(self, project_id: str) -> list[dict] | None:
