@@ -326,6 +326,23 @@ class ContractPreviewRequest(BaseModel):
     source_id: Optional[str] = None
 
 
+class CaseExportRequest(BaseModel):
+    """Cases, columns and results source for a CSV export.
+
+    Attributes:
+        case_ids: Cases to export in this order; None exports every case.
+        columns: Column keys from ``app.case_export.COLUMNS``.
+        results: ``none`` leaves results out; ``latest`` uses each case's
+            newest result; ``run`` uses the results of ``run_id``.
+        run_id: Test run whose results are exported when ``results`` is ``run``.
+    """
+
+    case_ids: list[str] | None = Field(default=None, max_length=20000)
+    columns: list[str] = Field(default_factory=list, max_length=200)
+    results: Literal["none", "latest", "run"] = "none"
+    run_id: str | None = Field(default=None, max_length=120)
+
+
 class ContractImportRequest(BaseModel):
     """Reviewed requests and destination collection for an atomic import.
 

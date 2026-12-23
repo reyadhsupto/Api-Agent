@@ -190,17 +190,34 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
  *
  * @param endpoint - Path that streams a file, such as the CSV export.
  * @param fallbackName - Filename used when Content-Disposition is missing.
+ * @param body - Optional JSON body; when given the file is requested with POST.
  * @returns The blob and the filename to give the download anchor.
  */
 export async function apiDownload(
   endpoint: string,
   fallbackName: string,
+  body?: unknown,
 ): Promise<{ blob: Blob; filename: string }> {
-  const response = await fetch(endpoint, { cache: 'no-store' });
+  const response = await fetch(endpoint, body === undefined ? { cache: 'no-store' } : {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
   if (!response.ok) {
     const text = await response.text();
     if (response.status === 401) redirectToLogin('downloading the requested file');
-    throw new ApiError(response.status, text || 'Download failed (' + response.status + ')', text);
+    let detail: unknown = text;
+    try {
+      detail = readField(JSON.parse(text), 'detail') ?? text;
+    } catch {
+      // Plain-text error body.
+    }
+    throw new ApiError(
+      response.status,
+      messageFromDetail(detail) || text || 'Download failed (' + response.status + ')',
+      detail,
+    );
   }
   const disposition = response.headers.get('content-disposition') || '';
   const match = /filename="?([^";]+)"?/i.exec(disposition);

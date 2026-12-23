@@ -74,6 +74,8 @@ export default function CaseDetailPanel({
   const [tab, setTab] = useState('overview');
   const [name, setName] = useState(testCase.name);
   const [description, setDescription] = useState(testCase.description || '');
+  const [expectedResult, setExpectedResult] = useState(testCase.expected_result || '');
+  const [testData, setTestData] = useState(testCase.test_data || '');
   const [assertions, setAssertions] = useState<Assertions>(testCase.assertions || emptyAssertions());
   const [requestText, setRequestText] = useState(JSON.stringify(testCase.request || {}, null, 2));
   const [dirty, setDirty] = useState(false);
@@ -119,6 +121,8 @@ export default function CaseDetailPanel({
   const discard = () => {
     setName(testCase.name);
     setDescription(testCase.description || '');
+    setExpectedResult(testCase.expected_result || '');
+    setTestData(testCase.test_data || '');
     setAssertions(testCase.assertions || emptyAssertions());
     setRequestText(JSON.stringify(testCase.request || {}, null, 2));
     setError(null);
@@ -146,6 +150,7 @@ export default function CaseDetailPanel({
         ...testCase,
         name: name.trim() || 'Untitled case',
         description,
+        ...(isGeneral ? { expected_result: expectedResult.trim(), test_data: testData.trim() } : {}),
         assertions,
         request,
       }]);
@@ -329,6 +334,37 @@ export default function CaseDetailPanel({
                 onChange={(event) => { setDescription(event.target.value); touch(); }}
               />
             </label>
+
+            {isGeneral ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">Expected outcome</span>
+                  <Textarea
+                    rows={3}
+                    value={expectedResult}
+                    maxLength={4000}
+                    aria-label="Expected outcome"
+                    placeholder="What the tester should see when the case passes"
+                    readOnly={readOnly}
+                    className="text-body-sm"
+                    onChange={(event) => { setExpectedResult(event.target.value); touch(); }}
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">Test data</span>
+                  <Textarea
+                    rows={3}
+                    value={testData}
+                    maxLength={4000}
+                    aria-label="Test data"
+                    placeholder="Accounts, inputs or files the tester uses"
+                    readOnly={readOnly}
+                    className="text-body-sm"
+                    onChange={(event) => { setTestData(event.target.value); touch(); }}
+                  />
+                </label>
+              </div>
+            ) : null}
 
             {(isGeneral ? manualSteps.length : isFlow ? orderedFlowSteps.length : 0) > 0 ? (
               <section>

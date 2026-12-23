@@ -98,6 +98,12 @@ export default function CaseResultPanel({
           </p>
         ) : null}
         {row.case_kind !== 'manual' && testCase?.expected_status ? <p className="mt-2 text-micro text-text-mute">Expects HTTP {testCase.expected_status}</p> : null}
+        {row.case_kind === 'manual' && testCase?.test_data ? (
+          <p className="mt-2 whitespace-pre-wrap text-caption text-text-dim"><span className="font-semibold text-text">Test data: </span>{testCase.test_data}</p>
+        ) : null}
+        {row.case_kind === 'manual' && testCase?.expected_result ? (
+          <p className="mt-2 whitespace-pre-wrap text-caption text-text-dim"><span className="font-semibold text-text">Expected: </span>{testCase.expected_result}</p>
+        ) : null}
       </section>
 
       {row.case_kind !== 'manual' ? (

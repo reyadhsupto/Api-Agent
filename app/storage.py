@@ -1943,6 +1943,46 @@ class Database:
                 for row in rows if row["status"]
             }
 
+    def latest_case_results(self, project_id: str, case_ids: list[str]) -> dict[str, dict]:
+        """Return each case's newest execution, reading only its result fields.
+
+        Response bodies and request snapshots stay in the database; the CSV
+        export needs only the status, HTTP status, check detail, failure reason
+        and time.
+
+        Args:
+            project_id (str): Owning project.
+            case_ids (list[str]): Cases to read.
+
+        Returns:
+            dict[str, dict]: ``{case_id: {status, response_status,
+            assertion_detail, failure_reason, created_at}}`` for cases that ran.
+        """
+        wanted = list(dict.fromkeys(str(value) for value in case_ids if value))
+        if not wanted:
+            return {}
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT DISTINCT ON (test_case_id) test_case_id, created_at, "
+                "payload_json->>'status' AS status, payload_json->'response_status' AS response_status, "
+                "LEFT(payload_json->>'assertion_detail', 2000) AS assertion_detail, "
+                "LEFT(payload_json->>'failure_reason', 2000) AS failure_reason "
+                "FROM executions WHERE project_id=? AND test_case_id=ANY(?) "
+                "ORDER BY test_case_id, created_at DESC, id DESC",
+                (project_id, wanted),
+            ).fetchall()
+        return {
+            row["test_case_id"]: {
+                "status": row["status"],
+                "response_status": row["response_status"] if isinstance(row["response_status"], int) else None,
+                "assertion_detail": row["assertion_detail"] or "",
+                "failure_reason": row["failure_reason"] or "",
+                "created_at": row["created_at"],
+            }
+            for row in rows if row["status"]
+        }
+
     def get_collection(self, project_id: str, collection_id: str) -> dict | None:
         """Return one collection and its saved requests, scoped to its project."""
         return next(

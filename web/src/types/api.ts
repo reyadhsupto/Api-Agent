@@ -207,6 +207,10 @@ export interface TestCase {
   test_collection_id?: string;
   test_collection_name?: string;
   manual_steps?: string[];
+  /** Manual cases: the observable outcome that makes the scenario pass. */
+  expected_result?: string;
+  /** Manual cases: input values the tester uses. */
+  test_data?: string;
   manual_status?: string;
   manual_failure_reason?: string;
   business_requirements?: string;

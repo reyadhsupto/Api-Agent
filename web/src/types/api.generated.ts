@@ -74,6 +74,14 @@ export interface BugUpdateRequest {
   duplicate_of?: string | null;
 }
 
+/** Cases, columns and results source for a CSV export. Attributes: case_ids: Cases to export in this order; None exports every case. columns: Column keys from ``app.case_export.COLUMNS``. results: ``none`` leaves results out; ``latest`` uses each case's newest result; ``run`` uses the results of ``run_id``. run_id: Test run whose results are exported when ``results`` is ``run``. */
+export interface CaseExportRequest {
+  case_ids?: string[] | null;
+  columns?: string[];
+  results?: "none" | "latest" | "run";
+  run_id?: string | null;
+}
+
 /** Set generation eligibility for every saved request in one collection. */
 export interface CollectionGenerationEligibilityRequest {
   enabled: boolean;

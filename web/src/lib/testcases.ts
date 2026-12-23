@@ -234,20 +234,37 @@ export async function deleteCase(projectId: string, testCaseId: string): Promise
   );
 }
 
+/** Where exported execution results come from. */
+export type ExportResults = 'none' | 'latest' | 'run';
+
+/** Cases, columns and results source for a CSV export. */
+export interface CaseExportOptions {
+  /** Cases to export in this order; null exports every case. */
+  caseIds: string[] | null;
+  /** Column keys, as listed by EXPORT_COLUMNS. */
+  columns: string[];
+  results: ExportResults;
+  runId?: string | null;
+}
+
 /**
- * Download the CSV for the selected cases.
+ * Download a CSV of the chosen cases and columns, optionally with results.
  *
  * @param projectId - Owning project.
- * @param caseIds - Cases to include; empty exports every case.
+ * @param options - Cases, columns and results source.
  * @returns The CSV blob and filename.
  */
 export async function exportCasesCsv(
-  projectId: string, caseIds: string[],
+  projectId: string, options: CaseExportOptions,
 ): Promise<{ blob: Blob; filename: string }> {
-  const query = new URLSearchParams({ limit: '10000' });
-  caseIds.forEach((id) => query.append('selected_case_ids', id));
   return apiDownload(
-    '/api/v1/projects/' + projectId + '/test-cases/export?' + query.toString(),
+    '/api/v1/projects/' + encodeURIComponent(projectId) + '/test-cases/export',
     'test-cases-' + projectId + '.csv',
+    {
+      case_ids: options.caseIds,
+      columns: options.columns,
+      results: options.results,
+      run_id: options.results === 'run' ? options.runId || null : null,
+    },
   );
 }

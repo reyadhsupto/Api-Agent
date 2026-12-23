@@ -24,6 +24,27 @@ logger = logging.getLogger(__name__)
 LLM_HTTP_TIMEOUT_SECONDS = 20 * 60
 
 
+MANUAL_TEXT_FIELDS = ("expected_result", "test_data")
+
+
+def _normalize_manual_fields(case: dict) -> None:
+    """Keep a general case's expected_result and test_data as trimmed strings.
+
+    Missing values become empty strings; lists become one line per item and
+    other values are JSON-encoded, so a model's structured answer still reads.
+    """
+    for key in MANUAL_TEXT_FIELDS:
+        value = case.get(key)
+        if value is None:
+            case[key] = ""
+        elif isinstance(value, list):
+            case[key] = "\n".join(str(item).strip() for item in value if str(item).strip())
+        elif not isinstance(value, str):
+            case[key] = json.dumps(value, ensure_ascii=False)
+        else:
+            case[key] = value.strip()
+
+
 _STRICT_JSON_INSTRUCTION = (
     "Output strict JSON using only JSON values. Never use JavaScript or other executable syntax, "
     "including .repeat(), string concatenation with +, template literals, comments, undefined, or NaN. "
@@ -82,8 +103,10 @@ def generate_general_test_cases(
         "Create general software test scenarios from the business requirements only. "
         "These are manual scenarios and must not contain HTTP requests, endpoints, assertions, "
         "response mappings, or executable API data. Each case needs name, type, description, "
-        "ordered manual_steps as an array of concise human-readable strings, technique_tags, "
-        "and requirement_refs. Keep each independent scenario separate: distinct input values, "
+        "ordered manual_steps as an array of concise human-readable strings, expected_result (the "
+        "observable outcome that makes the scenario pass, as a short string), test_data (the input "
+        "values the tester uses, as a short string, or an empty string when none are needed), "
+        "technique_tags, and requirement_refs. Keep each independent scenario separate: distinct input values, "
         "boundaries, outcomes, and requirement behaviors must not be combined into one case. "
         "Return a JSON object with test_cases and clarification_questions. Ask concise questions "
         "when requirements are ambiguous; otherwise use an empty clarification_questions array. "
@@ -103,6 +126,7 @@ def generate_general_test_cases(
         if not isinstance(steps, list) or not steps or any(not isinstance(step, str) or not step.strip() for step in steps):
             raise ValueError("Each general scenario needs one or more human-readable manual_steps.")
         case["manual_steps"] = [step.strip() for step in steps]
+        _normalize_manual_fields(case)
         case.pop("steps", None)
         case.pop("request", None)
         case.pop("assertions", None)
@@ -126,7 +150,7 @@ def refine_generated_cases(
         "Return a complete refined case set in the same order. For each revised case, copy its input id into source_case_id; set source_case_id null for newly added cases. Preserve each original case kind and structure. "
         "Keep independent scenarios separate; never combine distinct input values, branches, or expected outcomes into one test case. Preserve technique_tags and requirement_refs unless the clarification changes their meaning. "
         "Ask additional clarification_questions only if important ambiguity remains; otherwise return an empty array. "
-        "For general cases, retain manual_steps and omit request/assertion/mapping data. For API cases, "
+        "For general cases, retain manual_steps, expected_result and test_data and omit request/assertion/mapping data. For API cases, "
         "retain executable request or flow structure. Return JSON with test_cases, clarification_questions, "
         "and coverage_summary (requirements and unsupported_coverage); report remaining gaps honestly. "
         f"{_STRICT_JSON_INSTRUCTION}\nOriginal cases:\n{json.dumps(cases, ensure_ascii=False)}\n"
@@ -143,6 +167,10 @@ def refine_generated_cases(
             if original.get("case_kind") == "general" or case.get("case_kind") == "general" or "manual_steps" in case:
                 case["case_kind"] = "general"
                 case["manual_steps"] = case.get("manual_steps") or case.get("steps") or original.get("manual_steps", [])
+                for key in MANUAL_TEXT_FIELDS:
+                    if key not in case and isinstance(original, dict) and key in original:
+                        case[key] = original[key]
+                _normalize_manual_fields(case)
                 case.pop("steps", None)
                 for key in ("request", "assertions", "variable_mappings", "expected_status", "expected_body_contains", "is_flow"):
                     case.pop(key, None)

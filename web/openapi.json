@@ -7868,6 +7868,52 @@
             }
           }
         }
+      },
+      "post": {
+        "summary": "Export Test Cases Report",
+        "description": "Export chosen columns of chosen cases as CSV, optionally with execution results.\n\nColumns are written in the registry order of ``app.case_export.COLUMNS``.\nResults come from each case's newest execution or run verdict\n(``latest``) or from one run (``run``); result columns are left out when\n``results`` is ``none``.\n\nArgs:\n    project_id (str): Project owning the cases.\n    request (CaseExportRequest): Cases, columns and results source.\n\nReturns:\n    StreamingResponse: UTF-8 CSV with a byte order mark, as an attachment.\n\nRaises:\n    HTTPException: 404 for an unknown project or run; 422 for unknown or\n    no columns, or ``run`` without ``run_id``.",
+        "operationId": "export_test_cases_report_api_v1_projects__project_id__test_cases_export_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaseExportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/projects/{project_id}/test-cases/bulk-delete": {
@@ -8655,6 +8701,58 @@
         "type": "object",
         "title": "BugUpdateRequest",
         "description": "Changes to a bug. Only the fields sent are changed; each change is kept in its history.\n\nClosing, Won't fix, Duplicate, and Reopened need a ``note``."
+      },
+      "CaseExportRequest": {
+        "properties": {
+          "case_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 20000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Case Ids"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Columns"
+          },
+          "results": {
+            "type": "string",
+            "enum": [
+              "none",
+              "latest",
+              "run"
+            ],
+            "title": "Results",
+            "default": "none"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          }
+        },
+        "type": "object",
+        "title": "CaseExportRequest",
+        "description": "Cases, columns and results source for a CSV export.\n\nAttributes:\n    case_ids: Cases to export in this order; None exports every case.\n    columns: Column keys from ``app.case_export.COLUMNS``.\n    results: ``none`` leaves results out; ``latest`` uses each case's\n        newest result; ``run`` uses the results of ``run_id``.\n    run_id: Test run whose results are exported when ``results`` is ``run``."
       },
       "CollectionGenerationEligibilityRequest": {
         "properties": {

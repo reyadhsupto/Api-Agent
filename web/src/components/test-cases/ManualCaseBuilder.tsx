@@ -38,6 +38,8 @@ export default function ManualCaseBuilder({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [manualSteps, setManualSteps] = useState('');
+  const [expectedResult, setExpectedResult] = useState('');
+  const [testData, setTestData] = useState('');
   const [collectionId, setCollectionId] = useState('');
   const [collectionName, setCollectionName] = useState('');
   const [createCollectionName, setCreateCollectionName] = useState('');
@@ -104,6 +106,7 @@ export default function ManualCaseBuilder({
       const testCase: TestCase = mode === 'general' ? {
         id: crypto.randomUUID(), type: 'manual', case_kind: 'general', name: name.trim() || 'General test scenario',
         description: description.trim(), manual_steps: manualSteps.split('\n').map((line) => line.trim()).filter(Boolean),
+        expected_result: expectedResult.trim(), test_data: testData.trim(),
         case_collection_id: collectionId || '__general_scenarios__', case_collection_name: collectionName || 'General scenarios',
       } : buildManualCase(chosen, name, mode === 'flow');
       if (collectionId) {
@@ -116,7 +119,7 @@ export default function ManualCaseBuilder({
         await saveCases(projectId, [testCase]);
       }
       setName('');
-      setDescription(''); setManualSteps(''); setRevisionId('');
+      setDescription(''); setManualSteps(''); setExpectedResult(''); setTestData(''); setRevisionId('');
       setFlowOrder([]);
       if (mode === 'single') setRequestId('');
       await onCreated();
@@ -166,6 +169,8 @@ export default function ManualCaseBuilder({
           <Input value={name} onChange={(event) => setName(event.target.value)} placeholder="Scenario name" aria-label="Scenario name" />
           <Input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Scenario context (optional)" aria-label="Scenario context" />
           <textarea value={manualSteps} onChange={(event) => setManualSteps(event.target.value)} rows={5} placeholder={'One manual step per line\n1. Sign in as…\n2. Verify…'} aria-label="Manual test steps" className="w-full rounded-md border border-line-strong bg-panel px-3 py-2 text-caption text-text placeholder:text-text-mute" />
+          <Input value={expectedResult} maxLength={4000} onChange={(event) => setExpectedResult(event.target.value)} placeholder="Expected outcome (optional)" aria-label="Expected outcome" />
+          <Input value={testData} maxLength={4000} onChange={(event) => setTestData(event.target.value)} placeholder="Test data (optional)" aria-label="Test data" />
           <div className="flex justify-end">
             <Button small icon="plus" disabled={busy || !manualSteps.trim()} onClick={() => void create()}>
               {busy ? 'Adding…' : 'Add general case'}

@@ -98,7 +98,7 @@ def test_test_case_csv_export_contains_only_requested_cases_and_preserves_flow_s
     rows = list(csv.DictReader(io.StringIO(payload)))
 
     assert [row["test_case_id"] for row in rows] == ["single-1", "flow-1"]
-    assert len(rows[0]) == 15
+    assert len(rows[0]) == 17
     flow_steps = json.loads(rows[1]["steps_json"])
     assert flow_steps[0]["endpoint_id"] == "endpoint-1"
     assert flow_steps[0]["endpoint"]["body"]["name"] == "A\nB"

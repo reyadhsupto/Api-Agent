@@ -14,6 +14,7 @@ import CasesToolbar from '@/components/test-cases/CasesToolbar';
 import CascadeDeleteDialog from '@/components/test-cases/CascadeDeleteDialog';
 import GenerateDrawer, { type GenerationOutcome } from '@/components/test-cases/GenerateDrawer';
 import ManualCaseBuilder from '@/components/test-cases/ManualCaseBuilder';
+import ExportCsvDialog from '@/components/test-cases/ExportCsvDialog';
 import RevisionDialog from '@/components/test-cases/RevisionDialog';
 import { useCaseFilters } from '@/components/test-cases/useCaseFilters';
 import { useTestCaseWorkspace } from '@/components/test-cases/useTestCaseWorkspace';
@@ -25,7 +26,7 @@ import { useProject } from '@/context/ProjectContext';
 import { api } from '@/lib/api';
 import { formatCount } from '@/lib/format';
 import { useAsync } from '@/lib/hooks';
-import { executeCase, exportCasesCsv, fetchCaseOutcomes } from '@/lib/testcases';
+import { executeCase, fetchCaseOutcomes } from '@/lib/testcases';
 import type { CascadeTarget } from '@/lib/cascadeDelete';
 import type { BriefScope, ChatThread, ExecutionResult, GenerationResponse, TestCase } from '@/types/api';
 
@@ -39,18 +40,6 @@ function multipartFileFields(testCase: TestCase): RuntimeFileField[] {
   return requests.flatMap((request) => (request?.body_type === 'multipart' ? request.body_fields || [] : []))
     .filter((field) => field.enabled && field.kind === 'file' && field.key.trim())
     .map((field) => ({ id: field.id, key: field.key, caseName: testCase.name }));
-}
-
-/** Download a blob without leaving the page. */
-function downloadBlob(blob: Blob, filename: string): void {
-  const href = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = href;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(href);
 }
 
 const WIDE_QUERY = '(min-width: 1280px)';
@@ -98,6 +87,8 @@ export default function TestCasesPage() {
   // The run a flash message is about, so its "Open run" link never sticks to a later message.
   const [flashRun, setFlashRun] = useState<{ id: string; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  /** Cases the export dialog exports: their IDs, or null for every case; undefined while closed. */
+  const [exportScope, setExportScope] = useState<string[] | null | undefined>(undefined);
   const [runningCases, setRunningCases] = useState(false);
   const [runProgressVisible, setRunProgressVisible] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
@@ -414,21 +405,8 @@ export default function TestCasesPage() {
     await startSelectedRun(selectedCases, {});
   };
 
-  /** Download a CSV of the checked cases, or of every case when `all` is set. */
-  const exportCsv = async (all: boolean) => {
-    if (!projectId) return;
-    setBusy(true);
-    try {
-      const ids = all ? [] : selectedCases.map((item) => item.id);
-      const { blob, filename } = await exportCasesCsv(projectId, ids);
-      downloadBlob(blob, filename);
-      showToast('Exported ' + formatCount(ids.length || cases.length, 'case') + '.', 'success');
-    } catch (caught) {
-      showToast(caught instanceof Error ? caught.message : 'Export failed', 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
+  /** Open the export dialog for the checked cases, or for every case when `all` is set. */
+  const exportCsv = (all: boolean) => setExportScope(all ? null : selectedCases.map((item) => item.id));
 
   /** Put every filter back to its default. */
   const clearFilters = () => {
@@ -437,7 +415,7 @@ export default function TestCasesPage() {
   };
 
   const moreItems: MenuItem[] = [
-    { label: 'Export all (CSV)', icon: 'download', disabled: busy || cases.length === 0, onSelect: () => void exportCsv(true) },
+    { label: 'Export all (CSV)', icon: 'download', disabled: busy || cases.length === 0, onSelect: () => exportCsv(true) },
     { label: 'Create revision…', icon: 'refresh', disabled: busy || cases.length === 0, onSelect: () => setRevisionOpen(true) },
     ...(workspace.revisionDeleteTarget ? [{
       label: 'Delete this revision…', icon: 'trash' as const, danger: true, disabled: busy,
@@ -618,7 +596,7 @@ export default function TestCasesPage() {
                   busy={busy}
                   onSelectAllMatching={() => changeSelection(visibleCases.map((item) => item.id), true)}
                   onRun={() => void runSelected()}
-                  onExport={() => void exportCsv(false)}
+                  onExport={() => exportCsv(false)}
                   onDelete={() => setDeleteSelectedOpen(true)}
                   onClear={() => setSelected(new Set())}
                 />
@@ -634,6 +612,16 @@ export default function TestCasesPage() {
             </div>
           </div>
         )}
+
+        {projectId ? (
+          <ExportCsvDialog
+            open={exportScope !== undefined}
+            onClose={() => setExportScope(undefined)}
+            projectId={projectId}
+            caseIds={exportScope ?? null}
+            totalCases={cases.length}
+          />
+        ) : null}
 
         <RevisionDialog
           open={revisionOpen}

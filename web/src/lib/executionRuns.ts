@@ -316,7 +316,7 @@ export function bugDraftFromRow(row: RunCaseRow, testCase: TestCase | undefined,
     : testCase?.is_flow
       ? (testCase.steps || []).map((step, index) => `${index + 1}. ${step.endpoint?.method || ''} ${step.endpoint?.url || step.endpoint?.name || ''}`.trim()).join('\n')
       : testCase?.request ? `${testCase.request.method} ${testCase.request.url}` : '';
-  const expected = testCase?.expected_status ? `HTTP ${testCase.expected_status}` + (testCase.expected_body_contains ? `, body contains "${testCase.expected_body_contains}"` : '') : '';
+  const expected = testCase?.case_kind === 'general' ? (testCase.expected_result || '').trim() : testCase?.expected_status ? `HTTP ${testCase.expected_status}` + (testCase.expected_body_contains ? `, body contains "${testCase.expected_body_contains}"` : '') : '';
   const actualParts = [
     reason,
     auto?.error ? String(auto.error) : '',

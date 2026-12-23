@@ -9,7 +9,6 @@ Returns:
 """
 
 import json
-import csv
 import copy
 import difflib
 import io
@@ -45,6 +44,7 @@ from app.schemas import (
     TestCaseGenerateRequest,
     ContractPreviewRequest,
     ContractImportRequest,
+    CaseExportRequest,
     FlowDiscoveryRequest,
     DiscoveredFlowGenerateRequest,
     TestCaseRevisionRequest,
@@ -85,6 +85,7 @@ from app.auth import (
     verify_credentials,
     verify_password,
 )
+from app import case_export
 from app.parser import parse_curl
 from app.generator import (
     generate_test_cases, generate_flow_test_cases, generate_discovered_flow_test_cases,
@@ -4292,6 +4293,7 @@ def _execute_run_case(project_id: str, case_id: str, test_case: dict, run_files:
             "http_status": result.get("response_status"),
             "elapsed_ms": result.get("latency_ms"),
             "assertions_passed": result.get("assertions_passed"),
+            "assertion_detail": str(result.get("assertion_detail") or "")[:2000],
             "steps": result.get("step_results", []),
             "at": _execution_timestamp(),
         }
@@ -7165,59 +7167,83 @@ def export_test_cases(
         all_cases = [case for case in all_cases if str(case.get("id", "")) in selected_ids]
     paginated = all_cases[offset:offset + limit]
 
-    output = io.StringIO()
-    writer = csv.writer(output)
-
-    writer.writerow([
-        "test_case_id", "name", "type", "description", "business_requirements",
-        "technique_tags_json", "requirement_refs_json",
-        "is_flow", "source_endpoint_id", "source_endpoint_name",
-        "request_method", "request_url", "request_headers_json",
-        "request_query_params_json", "request_body_json", "assertions_json", "steps_json",
-    ])
-
-    def json_cell(value) -> str:
-        """Serialize structured CSV cells without losing nested request data."""
-        if value is None:
-            return ""
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-    req_map = database.get_business_requirements_map(project_id)
-    for tc in paginated:
-        is_flow = bool(tc.get("is_flow") or isinstance(tc.get("steps"), list))
-        is_general = tc.get("case_kind") == "general"
-        request = (tc.get("request") or {}) if not is_flow else {}
-        req_id = tc.get("business_requirement_id")
-        biz_req_text = (
-            req_map.get(str(req_id), {}).get("content", "")
-            if req_id and str(req_id) in req_map
-            else tc.get("business_requirements", "")
-        )
-        writer.writerow([
-            tc.get("id", ""),
-            tc.get("name", ""),
-            tc.get("type", ""),
-            tc.get("description", ""),
-            biz_req_text,
-            json_cell(tc.get("technique_tags") or []),
-            json_cell(tc.get("requirement_refs") or []),
-            is_flow,
-            tc.get("source_endpoint_id", ""),
-            tc.get("source_endpoint_name", ""),
-            request.get("method", "GET") if request else "",
-            request.get("url", ""),
-            json_cell(request.get("headers")),
-            json_cell(request.get("query_params")),
-            json_cell(request.get("body")),
-            json_cell(tc.get("assertions")) if not is_general else "",
-            json_cell(tc.get("steps") if is_flow else tc.get("manual_steps")) if is_flow or is_general else "",
-        ])
-
-    output.seek(0)
+    requirements = getattr(database, "get_business_requirements_map", None)
+    ctx = case_export.ExportContext(requirements=requirements(project_id) if callable(requirements) else {})
+    data = case_export.build_csv(paginated, case_export.TECHNICAL_COLUMNS, ctx, bom=False)
     return StreamingResponse(
-        io.BytesIO(output.getvalue().encode("utf-8")),
+        io.BytesIO(data),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="test_cases_{project_id}.csv"'},
+    )
+
+
+@app.post("/api/v1/projects/{project_id}/test-cases/export")
+def export_test_cases_report(project_id: str, request: CaseExportRequest) -> StreamingResponse:
+    """Export chosen columns of chosen cases as CSV, optionally with execution results.
+
+    Columns are written in the registry order of ``app.case_export.COLUMNS``.
+    Results come from each case's newest execution or run verdict
+    (``latest``) or from one run (``run``); result columns are left out when
+    ``results`` is ``none``.
+
+    Args:
+        project_id (str): Project owning the cases.
+        request (CaseExportRequest): Cases, columns and results source.
+
+    Returns:
+        StreamingResponse: UTF-8 CSV with a byte order mark, as an attachment.
+
+    Raises:
+        HTTPException: 404 for an unknown project or run; 422 for unknown or
+        no columns, or ``run`` without ``run_id``.
+    """
+    unknown = [key for key in request.columns if key not in case_export.COLUMNS_BY_KEY]
+    if unknown:
+        raise HTTPException(status_code=422, detail="Unknown export columns: " + ", ".join(unknown[:5]))
+    columns = [key for key in request.columns if request.results != "none" or key not in case_export.RESULT_COLUMNS]
+    if not columns:
+        raise HTTPException(status_code=422, detail="Choose at least one column to export.")
+    if request.results == "run" and not request.run_id:
+        raise HTTPException(status_code=422, detail="Choose the test run whose results to export.")
+    project = _load_project(project_id, "test_cases", "collection_names")
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    cases = project.get("test_cases", [])
+    if request.case_ids is not None:
+        by_id = {str(case.get("id")): case for case in cases}
+        cases = [by_id[case_id] for case_id in dict.fromkeys(request.case_ids) if case_id in by_id]
+    case_ids = [str(case.get("id")) for case in cases]
+    results: dict[str, dict] = {}
+    if request.results == "run":
+        results = case_export.run_results(case_ids, _load_execution_run(project_id, str(request.run_id)))
+    elif request.results == "latest":
+        read_latest = getattr(database, "latest_case_results", None)
+        executions = read_latest(project_id, case_ids) if callable(read_latest) else {}
+        list_runs = getattr(database, "list_execution_run_summaries", None)
+        runs = list_runs(project_id) if callable(list_runs) else database.list_workspace_records(project_id, "test-execution-runs")
+        results = case_export.latest_results(case_ids, executions, runs or [])
+    endpoint_ids = [str(case.get("source_endpoint_id") or "") for case in cases]
+    endpoint_ids += [
+        str(step.get("endpoint_id") or (step.get("endpoint") or {}).get("id") or "")
+        for case in cases if case.get("is_flow") for step in case.get("steps") or [] if isinstance(step, dict)
+    ]
+    lookup = getattr(database, "endpoint_collection_ids", None)
+    needs_lookup = "feature" in columns
+    requirements = getattr(database, "get_business_requirements_map", None)
+    ctx = case_export.ExportContext(
+        project_name=str(project.get("name") or ""),
+        collection_names={str(item.get("id")): str(item.get("name") or "") for item in project.get("collections") or []},
+        endpoint_collections=lookup(project_id, [item for item in endpoint_ids if item]) if callable(lookup) and needs_lookup else {},
+        requirements=requirements(project_id) if callable(requirements) and "business_requirements" in columns else {},
+        results=results,
+    )
+    data = case_export.build_csv(cases, columns, ctx)
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", str(project.get("name") or "project")).strip("-").lower()[:60] or "project"
+    filename = f"{slug}-test-cases-{time.strftime('%Y-%m-%d', time.gmtime())}.csv"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -7357,6 +7383,14 @@ def _validate_editable_test_case(test_case: dict) -> None:
         steps = test_case.get("manual_steps")
         if not isinstance(steps, list) or not steps or any(not isinstance(item, str) or not item.strip() for item in steps):
             raise HTTPException(status_code=422, detail="A general test case needs ordered human-readable manual steps.")
+        for field in ("expected_result", "test_data"):
+            value = test_case.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise HTTPException(status_code=422, detail=f"{field} must be text.")
+            if len(value) > 4000:
+                raise HTTPException(status_code=422, detail=f"{field} must be 4000 characters or fewer.")
         for field in ("request", "assertions", "variable_mappings", "expected_status", "expected_body_contains", "is_flow"):
             test_case.pop(field, None)
         test_case.setdefault("case_collection_id", GENERAL_CASE_COLLECTION_ID)
