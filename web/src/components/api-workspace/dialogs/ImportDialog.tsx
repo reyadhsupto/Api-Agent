@@ -2,10 +2,14 @@
 
 import React, { useEffect, useState } from 'react';
 
+import Icon from '@/components/ui/Icon';
 import { Badge, Button, Checkbox, Field, Input, MethodBadge, Modal, Select, Textarea } from '@/components/ui/primitives';
 import { LLM_TIMEOUT_MS, api } from '@/lib/api';
-import type { Collection } from '@/types/api';
+import { formatCount } from '@/lib/format';
+import { isSensitiveVariable } from '@/lib/http-client';
+import type { Collection, CollectionAuth, ProjectEnvironment, ValueRow } from '@/types/api';
 
+import { BODY_TYPES } from '../draft';
 import NameDialog from './NameDialog';
 
 /** Endpoints read from a contract before they are saved. */
@@ -14,6 +18,79 @@ interface ImportPreview {
   source_format: string;
   endpoints: Array<Record<string, unknown>>;
   base_url_required: boolean;
+  /** Base URL most requests were built from; editable during review. */
+  base_url?: string;
+  /** Postman variable that holds the base URL, such as baseUrl; null otherwise. */
+  base_url_variable?: string | null;
+  /** Collection variables from a Postman source. */
+  variables?: ValueRow[];
+  /** Folder paths, such as "Payments / Refunds", in document order. */
+  folders?: string[];
+  collection_auth?: CollectionAuth | null;
+  warnings?: string[];
+  /** Variables that start request URLs but have no value. */
+  missing_variables?: string[];
+}
+
+/** Collection variables and auth sent with the chosen requests. */
+export interface ImportExtras {
+  variables: ValueRow[];
+  collection_auth: CollectionAuth | null;
+}
+
+const LEADING_VARIABLE = /^\{\{\s*([^{}]+?)\s*\}\}/;
+const ABSOLUTE_URL = /^https?:\/\//i;
+
+/** Base URL without trailing slashes. */
+function trimBase(base: string): string {
+  return base.trim().replace(/\/+$/, '');
+}
+
+/** Join a base URL and a documented path, as the backend's _make_url does. */
+function joinUrl(base: string, path: string): string {
+  return base ? base + '/' + path.replace(/^\/+/, '') : path;
+}
+
+/** Contract path an endpoint URL was built from, when the source recorded one. */
+function contractPath(endpoint: Record<string, unknown>): string | null {
+  const contract = endpoint.contract as Record<string, unknown> | undefined;
+  return typeof contract?.path === 'string' ? contract.path : null;
+}
+
+/** Short label and description of how an endpoint sends its body, or null without one. */
+function bodyLabel(endpoint: Record<string, unknown>): { short: string; title: string } | null {
+  const fields = Array.isArray(endpoint.body_fields) ? endpoint.body_fields.length : 0;
+  if (!endpoint.include_body && !fields) return null;
+  const type = BODY_TYPES.find((item) => item.value === (endpoint.body_type || 'json')) || BODY_TYPES[0];
+  return { short: type.short, title: 'Body: ' + type.label + (fields ? ', ' + formatCount(fields, 'field') : '') };
+}
+const PLACEHOLDER = /^\{\{[^{}]+\}\}$/;
+
+/** Show a value, hiding secret-looking ones unless they are a {{placeholder}}. */
+function shownValue(key: string, value: unknown): string {
+  const text = value === null || value === undefined ? '' : String(value);
+  if (!text) return 'No value';
+  if (isSensitiveVariable(key) && !PLACEHOLDER.test(text.trim())) return '•'.repeat(Math.min(12, Math.max(6, text.length)));
+  return text;
+}
+
+/** One-line description of collection auth, without revealing literal secrets. */
+function describeAuth(auth: CollectionAuth): string {
+  if (auth.mode === 'bearer') return 'Bearer token ' + shownValue('token', auth.token);
+  if (auth.mode === 'basic') return 'Basic auth as ' + (auth.username || 'no username');
+  if (auth.mode === 'apiKey') return 'API key in header ' + (auth.apiKeyHeader || 'X-API-Key');
+  return 'No auth';
+}
+
+/** Enabled variables with a value, from a collection and the active environment. */
+function knownValues(collection: Collection | undefined, environments: ProjectEnvironment[]): Set<string> {
+  const rows = [
+    ...(collection?.variables || []),
+    ...(environments.find((env) => env.is_active)?.variables || []),
+  ];
+  return new Set(rows
+    .filter((row) => row.enabled !== false && String(row.value ?? '') !== '')
+    .map((row) => String(row.key || '').trim()));
 }
 
 type SourceType = 'file' | 'text' | 'url';
@@ -37,6 +114,7 @@ export default function ImportDialog({
   open,
   onClose,
   collections,
+  environments = [],
   runTask,
   onCreateCollection,
   onImport,
@@ -45,11 +123,13 @@ export default function ImportDialog({
   open: boolean;
   onClose: () => void;
   collections: Collection[];
+  /** Project environments; the active one can supply a missing URL variable. */
+  environments?: ProjectEnvironment[];
   /** Run a long step behind the page's progress dialog. */
   runTask: <T>(label: string, task: () => Promise<T>) => Promise<T>;
   onCreateCollection: (name: string) => Promise<{ id: string }>;
-  /** Save endpoints into a collection; throws on failure. */
-  onImport: (collectionId: string, endpoints: Array<Record<string, unknown>>) => Promise<void>;
+  /** Save endpoints, variables and auth into a collection; throws on failure. */
+  onImport: (collectionId: string, endpoints: Array<Record<string, unknown>>, extras: ImportExtras) => Promise<void>;
   onError: (reason: unknown) => void;
 }) {
   const [sourceType, setSourceType] = useState<SourceType>('file');
@@ -58,6 +138,8 @@ export default function ImportDialog({
   const [sourceName, setSourceName] = useState('');
   const [formatHint, setFormatHint] = useState<FormatHint>('auto');
   const [baseUrl, setBaseUrl] = useState('');
+  /** Base URL edited on the review step; applied without reading the source again. */
+  const [reviewBase, setReviewBase] = useState('');
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [destination, setDestination] = useState('');
@@ -71,7 +153,7 @@ export default function ImportDialog({
   const ready = sourceType === 'file' ? Boolean(file) : Boolean(content.trim());
 
   /** Read the source and list the endpoints it describes. */
-  const runPreview = async () => {
+  const runPreview = async (base = baseUrl) => {
     if (!ready || busy) return;
     setBusy(true);
     setPreview(null);
@@ -82,7 +164,7 @@ export default function ImportDialog({
           const form = new FormData();
           form.append('file', file);
           form.append('format_hint', formatHint);
-          form.append('base_url', baseUrl);
+          form.append('base_url', base);
           return api.post<ImportPreview>('/api/v1/contracts/upload-preview', form, { timeoutMs: LLM_TIMEOUT_MS });
         }
         return api.post<ImportPreview>('/api/v1/contracts/preview', {
@@ -90,10 +172,11 @@ export default function ImportDialog({
           content,
           source_name: sourceName || undefined,
           format_hint: formatHint,
-          base_url: baseUrl || undefined,
+          base_url: base || undefined,
         }, { timeoutMs: LLM_TIMEOUT_MS });
       });
       setPreview(result);
+      setReviewBase(result.base_url || '');
       setSelected(new Set(result.endpoints.map(endpointKey)));
     } catch (reason) {
       onError(reason);
@@ -105,10 +188,13 @@ export default function ImportDialog({
   /** Save the chosen endpoints and reset the form. */
   const save = async () => {
     if (!preview || !destination || busy) return;
-    const chosen = preview.endpoints.filter((item, index) => selected.has(endpointKey(item, index)));
+    const chosen = endpoints.filter((item, index) => selected.has(endpointKey(item, index)));
     setBusy(true);
     try {
-      await runTask('Saving imported endpoints', () => onImport(destination, chosen));
+      await runTask('Saving imported endpoints', () => onImport(destination, chosen, {
+        variables,
+        collection_auth: preview.collection_auth || null,
+      }));
       setPreview(null);
       setFile(null);
       setContent('');
@@ -129,7 +215,89 @@ export default function ImportDialog({
     return next;
   });
 
+  const base = trimBase(reviewBase);
+  const baseVariable = preview?.base_url_variable || null;
+  const baseChanged = Boolean(preview) && base !== trimBase(preview?.base_url || '');
+  const canRebase = Boolean(baseVariable) || (preview?.endpoints || []).some((endpoint) => contractPath(endpoint) !== null);
+  const sourceBases = new Set((preview?.endpoints || [])
+    .map((endpoint) => String((endpoint.contract as Record<string, unknown> | undefined)?.base_url || ''))
+    .filter(Boolean));
+  // A changed base rebuilds each URL from its documented path, or for Postman
+  // becomes the value of the variable the URLs start with.
+  const endpoints = (preview?.endpoints || []).map((endpoint) => {
+    const path = contractPath(endpoint);
+    if (!baseChanged || baseVariable || !base || path === null) return endpoint;
+    const url = joinUrl(base, path);
+    return {
+      ...endpoint, url, _base_url_required: !ABSOLUTE_URL.test(url),
+      contract: { ...(endpoint.contract as Record<string, unknown>), base_url: base },
+    };
+  });
+  const sourceVariables = preview?.variables || [];
+  const variables: ValueRow[] = baseVariable && baseChanged
+    ? (sourceVariables.some((row) => row.key === baseVariable)
+      ? sourceVariables.map((row) => (row.key === baseVariable ? { ...row, value: base, enabled: true } : row))
+      : [...sourceVariables, { key: baseVariable, value: base, enabled: true }])
+    : sourceVariables;
   const allChecked = Boolean(preview?.endpoints.length) && selected.size === preview?.endpoints.length;
+  const target = collections.find((collection) => collection.id === destination);
+  const known = knownValues(target, environments);
+  const targetKeys = new Set((target?.variables || []).map((row) => String(row.key || '').trim()));
+  const imported = new Set(variables
+    .filter((row) => row.enabled !== false && String(row.value ?? '') !== '')
+    .map((row) => row.key));
+  /** Variable that starts an endpoint URL and has no value anywhere, if any. */
+  const unsetLead = (endpoint: Record<string, unknown>): string | null => {
+    const name = LEADING_VARIABLE.exec(String(endpoint.url || ''))?.[1] || null;
+    return name && !imported.has(name) && !known.has(name) ? name : null;
+  };
+  const blocking = endpoints.filter((endpoint, index) => selected.has(endpointKey(endpoint, index))
+    && endpoint._base_url_required === true
+    && (!LEADING_VARIABLE.test(String(endpoint.url || '')) || unsetLead(endpoint) !== null));
+  const missingName = blocking.map(unsetLead).find(Boolean) || null;
+  const needsBaseUrl = blocking.length > 0;
+  const groups: Array<{ path: string; items: Array<{ endpoint: Record<string, unknown>; id: string }> }> = [];
+  endpoints.forEach((endpoint, index) => {
+    const path = String(endpoint.folder_path || '');
+    let group = groups.find((item) => item.path === path);
+    if (!group) {
+      group = { path, items: [] };
+      groups.push(group);
+    }
+    group.items.push({ endpoint, id: endpointKey(endpoint, index) });
+  });
+  const grouped = groups.some((group) => group.path);
+  const auth = preview?.collection_auth || null;
+  const warnings = preview?.warnings || [];
+  const targetHasAuth = Boolean(target?.auth?.mode && target.auth.mode !== 'none');
+
+  /** Check or uncheck every endpoint in one folder group. */
+  const toggleGroup = (ids: string[], on: boolean) => setSelected((current) => {
+    const next = new Set(current);
+    ids.forEach((id) => (on ? next.add(id) : next.delete(id)));
+    return next;
+  });
+
+  /** Render one previewed endpoint row. */
+  const renderRow = ({ endpoint, id }: { endpoint: Record<string, unknown>; id: string }) => (
+    <label key={id} className={'flex cursor-pointer items-center gap-2 border-b border-line-soft py-1.5 pr-3 last:border-0 hover:bg-hover ' + (grouped ? 'pl-7' : 'pl-3')}>
+      <Checkbox
+        checked={selected.has(id)}
+        aria-label={'Import ' + String(endpoint.name || endpoint.url || 'endpoint')}
+        onChange={(event) => toggle(id, event.target.checked)}
+      />
+      <MethodBadge method={String(endpoint.method || 'GET')} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-body-sm font-semibold text-text">{String(endpoint.name || 'Untitled request')}</span>
+        <span className="block truncate font-mono text-micro text-text-mute">{String(endpoint.url || '')}</span>
+      </span>
+      {(() => {
+        const body = bodyLabel(endpoint);
+        return body ? <Badge tone="neutral" dot={false} title={body.title}>{body.short}</Badge> : null;
+      })()}
+      <span className="hidden max-w-[15rem] truncate text-micro text-text-mute md:block">{String(endpoint.description || '')}</span>
+    </label>
+  );
 
   return (
     <>
@@ -149,7 +317,7 @@ export default function ImportDialog({
               tone="primary"
               icon="save"
               loading={busy}
-              disabled={busy || preview.base_url_required || !destination || selected.size === 0}
+              disabled={busy || needsBaseUrl || !destination || selected.size === 0}
               onClick={() => void save()}
             >
               Import {String(selected.size)}
@@ -205,14 +373,39 @@ export default function ImportDialog({
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {preview.base_url_required ? (
-              <div className="grid gap-2 rounded-md border border-warn/40 bg-warn-soft p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-                <Field label="API base URL" hint="Required: the paths in this source are relative. Example: https://api.example.com">
-                  <Input type="url" value={baseUrl} placeholder="https://api.example.com" onChange={(event) => setBaseUrl(event.target.value)} />
+            {canRebase || needsBaseUrl ? (
+              <div className={'grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end ' + (needsBaseUrl ? 'rounded-md border border-warn/40 bg-warn-soft p-3' : '')}>
+                <Field
+                  label="API base URL"
+                  hint={(needsBaseUrl
+                    ? (missingName
+                      ? 'Required: request URLs start with {{' + missingName + '}}, which has no value. '
+                      : 'Required: the paths in this source are relative. ')
+                    : '')
+                    + (baseVariable
+                      ? 'Saved as the value of {{' + baseVariable + '}} in the collection; request URLs keep the placeholder.'
+                      : canRebase
+                        ? 'Request URLs are rebuilt from this base and each documented path'
+                          + (sourceBases.size > 1 ? '; the source uses ' + String(sourceBases.size) + ' bases, and a change applies to all.' : '.')
+                        : 'Example: https://api.example.com')}
+                >
+                  <Input
+                    type="url"
+                    value={canRebase ? reviewBase : baseUrl}
+                    placeholder="https://api.example.com"
+                    aria-label="API base URL for the imported requests"
+                    onChange={(event) => (canRebase ? setReviewBase : setBaseUrl)(event.target.value)}
+                  />
                 </Field>
-                <Button small icon="refresh" disabled={busy || !baseUrl.trim()} onClick={() => void runPreview()}>
-                  Apply and preview again
-                </Button>
+                {canRebase ? (
+                  baseChanged ? (
+                    <Button small icon="refresh" onClick={() => setReviewBase(preview.base_url || '')}>Reset</Button>
+                  ) : null
+                ) : (
+                  <Button small icon="refresh" disabled={busy || !baseUrl.trim()} onClick={() => void runPreview()}>
+                    Apply and preview again
+                  </Button>
+                )}
               </div>
             ) : null}
             <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
@@ -224,6 +417,58 @@ export default function ImportDialog({
               </Field>
               <Button icon="plus" onClick={() => setCreating(true)}>New collection</Button>
             </div>
+            {variables.length || auth || warnings.length ? (
+              <section aria-label="Collection settings from the source" className="rounded-md border border-line">
+                {variables.length ? (
+                  <div className="border-b border-line-soft last:border-0">
+                    <div className="flex items-center gap-2 px-3 pt-2 text-caption font-semibold text-text-dim">
+                      <Icon name="code" size={13} className="text-text-mute" />
+                      {formatCount(variables.length, 'collection variable')}
+                      <span className="font-normal text-text-mute">
+                        {target ? 'Existing keys keep their value.' : 'Choose a collection to see which are new.'}
+                      </span>
+                    </div>
+                    <div className="aa-scroll max-h-32 overflow-auto px-3 pb-2 pt-1">
+                      {variables.map((row) => {
+                        const kept = targetKeys.has(row.key);
+                        return (
+                          <div key={row.key} className="flex items-center gap-2 py-0.5 text-micro">
+                            <span className="w-40 shrink-0 truncate font-mono text-text">{row.key}</span>
+                            <span className={'min-w-0 flex-1 truncate font-mono ' + (String(row.value ?? '') ? 'text-text-dim' : 'italic text-text-mute')}>
+                              {shownValue(row.key, row.value)}
+                            </span>
+                            {row.enabled === false ? <Badge tone="neutral" dot={false}>Disabled</Badge> : null}
+                            {target ? (
+                              kept
+                                ? <Badge tone="neutral" dot={false} title="The collection already has this key, so its value is not changed.">Kept: already set</Badge>
+                                : <Badge tone="ok" dot={false}>New</Badge>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+                {auth ? (
+                  <div className="flex items-center gap-2 border-b border-line-soft px-3 py-2 text-caption last:border-0">
+                    <Icon name="lock" size={13} className="shrink-0 text-text-mute" />
+                    <span className="font-semibold text-text-dim">Collection auth</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-micro text-text-mute">{describeAuth(auth)}</span>
+                    {target ? (
+                      targetHasAuth
+                        ? <Badge tone="neutral" dot={false} title="The collection already has auth, so it is not changed.">Kept: collection has auth</Badge>
+                        : <Badge tone="ok" dot={false}>Will be set</Badge>
+                    ) : null}
+                  </div>
+                ) : null}
+                {warnings.map((text) => (
+                  <div key={text} className="flex items-start gap-2 border-b border-line-soft px-3 py-2 text-caption text-warn last:border-0">
+                    <Icon name="alert" size={13} className="mt-0.5 shrink-0" />
+                    <span>{text}</span>
+                  </div>
+                ))}
+              </section>
+            ) : null}
             <div className="flex items-center gap-2 text-caption text-text-mute">
               <label className="inline-flex items-center gap-1.5 font-semibold text-text-dim">
                 <Checkbox
@@ -234,27 +479,33 @@ export default function ImportDialog({
                 All
               </label>
               <Badge tone="neutral">{preview.source_format}</Badge>
-              <span>{String(preview.endpoints.length)} endpoints found</span>
+              <span>
+                {String(preview.endpoints.length)} endpoints found
+                {preview.folders?.length ? ' in ' + formatCount(preview.folders.length, 'folder') : ''}
+              </span>
             </div>
             <div className="aa-scroll max-h-[48vh] overflow-auto rounded-md border border-line">
-              {preview.endpoints.map((endpoint, index) => {
-                const id = endpointKey(endpoint, index);
+              {grouped ? groups.map((group) => {
+                const ids = group.items.map((item) => item.id);
+                const all = ids.every((id) => selected.has(id));
                 return (
-                  <label key={id} className="flex cursor-pointer items-center gap-2 border-b border-line-soft px-3 py-1.5 last:border-0 hover:bg-hover">
-                    <Checkbox
-                      checked={selected.has(id)}
-                      aria-label={'Import ' + String(endpoint.name || endpoint.url || 'endpoint')}
-                      onChange={(event) => toggle(id, event.target.checked)}
-                    />
-                    <MethodBadge method={String(endpoint.method || 'GET')} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-body-sm font-semibold text-text">{String(endpoint.name || 'Untitled request')}</span>
-                      <span className="block truncate font-mono text-micro text-text-mute">{String(endpoint.url || '')}</span>
-                    </span>
-                    <span className="hidden max-w-[15rem] truncate text-micro text-text-mute md:block">{String(endpoint.description || '')}</span>
-                  </label>
+                  <div key={group.path || '(root)'} role="group" aria-label={group.path || 'Collection root'}>
+                    <label className="sticky top-0 z-[1] flex cursor-pointer items-center gap-2 border-b border-line-soft bg-panel-alt px-3 py-1.5 text-caption">
+                      <Checkbox
+                        checked={all}
+                        aria-label={'Select all in ' + (group.path || 'collection root')}
+                        onChange={(event) => toggleGroup(ids, event.target.checked)}
+                      />
+                      <Icon name="layers" size={12} className="shrink-0 text-text-mute" />
+                      <span className={'min-w-0 flex-1 truncate font-semibold ' + (group.path ? 'text-text-dim' : 'italic text-text-mute')}>
+                        {group.path || 'Collection root'}
+                      </span>
+                      <span className="text-micro text-text-mute">{formatCount(ids.length, 'request')}</span>
+                    </label>
+                    {group.items.map(renderRow)}
+                  </div>
                 );
-              })}
+              }) : (endpoints.map((endpoint, index) => renderRow({ endpoint, id: endpointKey(endpoint, index) })))}
             </div>
           </div>
         )}

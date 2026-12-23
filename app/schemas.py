@@ -332,10 +332,16 @@ class ContractImportRequest(BaseModel):
     Attributes:
         collection_id: Project collection receiving the requests.
         endpoints: Reviewed endpoint records selected for persistence.
+        variables: Source collection variables; only keys the destination
+            collection lacks are added.
+        collection_auth: Source collection auth, applied only while the
+            destination collection has none.
     """
 
     collection_id: str
     endpoints: list[dict] = Field(default_factory=list)
+    variables: list[dict] = Field(default_factory=list)
+    collection_auth: dict | None = None
 
 
 class FlowDiscoveryRequest(BaseModel):

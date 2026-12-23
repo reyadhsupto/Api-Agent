@@ -2054,29 +2054,74 @@ class Database:
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
         return item
 
-    def import_requests(self, project_id: str, collection_id: str, requests_data: list[dict]) -> list[dict] | None:
-        """Persist a reviewed endpoint batch atomically.
+    def import_requests(
+        self, project_id: str, collection_id: str, requests_data: list[dict],
+        variables: list[dict] | None = None, collection_auth: dict | None = None,
+    ) -> dict | None:
+        """Persist a reviewed endpoint batch with its folders, variables and auth atomically.
+
+        Requests with a ``folder_path`` go into the destination folder of that
+        name, which is reused when it exists (case-insensitive) or created.
+        Imported variables are added only for keys the collection does not have,
+        and collection auth is set only while the collection has none.
 
         Args:
             project_id (str): Owning project identifier.
             collection_id (str): Destination collection identifier.
             requests_data (list[dict]): Reviewed normalized endpoint records.
+            variables (list[dict] | None): Collection variable rows from the source.
+            collection_auth (dict | None): Collection auth from the source.
 
         Returns:
-            list[dict] | None: Imported request records, or None if collection is missing.
+            dict | None: ``imported`` requests plus folder, variable and auth
+            counts, or None if the collection is missing.
 
         Raises:
             ValueError: If a request ID already exists in another import/destination.
         """
         saved = []
+        result = {"imported": saved, "folders_created": 0, "folders_reused": 0,
+                  "variables_added": [], "variables_kept": [], "auth_applied": False}
         with self.session() as connection:
             collection = _execute(
                 connection,
-                "SELECT id FROM collections WHERE id=? AND project_id=?",
+                "SELECT id,variables_json,auth_json FROM collections WHERE id=? AND project_id=?",
                 (collection_id, project_id),
             ).fetchone()
             if not collection:
                 return None
+            now = _now()
+            folder_ids: dict[str, str] = {}
+            existing_folders = {
+                str(row["name"]).strip().lower(): str(row["id"]) for row in _execute(
+                    connection, "SELECT id,name FROM collection_folders WHERE collection_id=? AND project_id=?",
+                    (collection_id, project_id),
+                ).fetchall()
+            }
+            for request in requests_data:
+                path = str(request.get("folder_path") or "").strip()
+                if not path or path in folder_ids:
+                    continue
+                found = existing_folders.get(path.lower())
+                if found:
+                    folder_ids[path] = found
+                    result["folders_reused"] += 1
+                    continue
+                folder_id = str(uuid.uuid4())
+                folder_ordinal = _execute(
+                    connection,
+                    "SELECT COALESCE(MAX(ordinal)+1,0) AS ordinal FROM collection_folders WHERE collection_id=?",
+                    (collection_id,),
+                ).fetchone()["ordinal"]
+                _execute(
+                    connection,
+                    "INSERT INTO collection_folders(id,project_id,collection_id,name,ordinal,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (folder_id, project_id, collection_id, path, folder_ordinal, now, now),
+                )
+                folder_ids[path] = folder_id
+                existing_folders[path.lower()] = folder_id
+                result["folders_created"] += 1
             ordinal = _execute(
                 connection,
                 "SELECT COALESCE(MAX(ordinal)+1,0) AS ordinal FROM endpoints WHERE collection_id=?",
@@ -2094,21 +2139,56 @@ class Database:
                     if existing["project_id"] != project_id or existing["collection_id"] != collection_id:
                         raise ValueError("An imported request ID already belongs to another saved collection.")
                     raise ValueError("An imported request ID already exists in the destination collection.")
+                folder_id = folder_ids.get(str(item.pop("folder_path", "") or "").strip())
                 item["collection_id"] = collection_id
+                item["folder_id"] = folder_id
                 item["include_for_generation"] = False
                 item["include"] = False
                 item["order"] = ordinal + offset
                 _execute(
                     connection,
-                    "INSERT INTO endpoints(id,project_id,collection_id,ordinal,payload_json) VALUES(?,?,?,?,?)",
-                    (item["id"], project_id, collection_id, ordinal + offset, self._encode(item)),
+                    "INSERT INTO endpoints(id,project_id,collection_id,folder_id,ordinal,payload_json) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (item["id"], project_id, collection_id, folder_id, ordinal + offset, self._encode(item)),
                 )
                 saved.append(item)
-            if saved:
-                now = _now()
+            current = [row for row in _json_value(collection["variables_json"], []) or [] if isinstance(row, dict)]
+            keys = {str(row.get("key") or "").strip() for row in current}
+            added = []
+            for row in variables or []:
+                key = str(row.get("key") or "").strip() if isinstance(row, dict) else ""
+                if not key:
+                    continue
+                if key in keys:
+                    result["variables_kept"].append(key)
+                    continue
+                keys.add(key)
+                added.append({**row, "key": key})
+                result["variables_added"].append(key)
+            if added:
+                _execute(connection, "UPDATE collections SET variables_json=? WHERE id=?",
+                         (self._encode(current + added), collection_id))
+            current_auth = _json_value(collection["auth_json"], {}) or {}
+            if (collection_auth and collection_auth.get("mode") not in {None, "", "none"}
+                    and str(current_auth.get("mode") or "none") == "none"):
+                _execute(connection, "UPDATE collections SET auth_json=? WHERE id=?",
+                         (self._encode(collection_auth), collection_id))
+                result["auth_applied"] = True
+            if saved or added or result["auth_applied"] or result["folders_created"]:
                 _execute(connection, "UPDATE collections SET updated_at=? WHERE id=?", (now, collection_id))
                 _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
-        return saved
+        return result
+
+    def endpoint_collection_ids(self, project_id: str, endpoint_ids: list[str]) -> dict[str, str]:
+        """Return the collection of each saved request, reading only those two columns."""
+        wanted = list(dict.fromkeys(str(value) for value in endpoint_ids if value))
+        if not wanted:
+            return {}
+        with self.session() as connection:
+            rows = _execute(connection,
+                "SELECT id,collection_id FROM endpoints WHERE project_id=? AND id=ANY(?)",
+                (project_id, wanted)).fetchall()
+        return {str(row["id"]): str(row["collection_id"]) for row in rows if row["collection_id"]}
 
     def update_request(self, project_id: str, request_id: str, updates: dict) -> dict | None:
         """Merge request fields while keeping the request's collection membership."""

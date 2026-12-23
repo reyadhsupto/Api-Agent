@@ -48,11 +48,14 @@ def interpolate_request(request: dict, variables: dict[str, Any]) -> dict:
     if not variables or not isinstance(request, dict):
         return request
 
-    def as_text(value: Any) -> Any:
+    def as_text(value: Any, key: Any = None) -> Any:
+        """Stringify resolved values, keeping row ``enabled`` flags boolean."""
         if isinstance(value, list):
             return [as_text(item) for item in value]
         if isinstance(value, dict):
-            return {key: as_text(item) for key, item in value.items()}
+            return {name: as_text(item, name) for name, item in value.items()}
+        if key == "enabled" and isinstance(value, bool):
+            return value
         return "" if value is None else str(value)
 
     return {
@@ -387,7 +390,13 @@ def evaluate_request_assertions(response_status: int, response_text: str, assert
     return {"results": results, "passed": all_passed}
 
 
-def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict | None = None, files: dict | None = None) -> dict:
+def execute_flow_test_case(
+    test_case: dict,
+    base_url: str = "",
+    assertions: dict | None = None,
+    files: dict | None = None,
+    step_variables: list[dict] | None = None,
+) -> dict:
     """
     Execute a flow test case by running all steps sequentially with variable substitution.
 
@@ -395,6 +404,10 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
         test_case (dict): Flow test case with steps, each containing endpoint, assertions, variable_mappings.
         base_url (str): Optional base URL to prepend to relative URLs.
         assertions (dict | None): Not used for flow execution (assertions are per-step).
+        files (dict | None): Transient multipart uploads keyed by body field ID.
+        step_variables (list[dict] | None): Collection/environment variables for
+            each step, by position. They fill ``{{name}}`` placeholders before
+            values captured from earlier responses are mapped in.
 
     Returns:
         dict: Execution result with per-step details and overall pass/fail status.
@@ -414,9 +427,13 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
     response_texts = []
     all_passed = True
 
-    for step in steps:
+    for index, step in enumerate(steps):
         step_order = step.get("step_order", len(step_results) + 1)
         endpoint = step.get("endpoint", {})
+
+        variables = step_variables[index] if step_variables and index < len(step_variables) else {}
+        if variables and isinstance(endpoint, dict):
+            step = {**step, "endpoint": interpolate_request(endpoint, variables)}
 
         # Apply variable mappings from previous responses
         step = _apply_variable_mappings(response_texts, step)

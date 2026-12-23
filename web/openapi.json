@@ -8683,6 +8683,26 @@
             },
             "type": "array",
             "title": "Endpoints"
+          },
+          "variables": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Variables"
+          },
+          "collection_auth": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Auth"
           }
         },
         "type": "object",
@@ -8690,7 +8710,7 @@
           "collection_id"
         ],
         "title": "ContractImportRequest",
-        "description": "Reviewed requests and destination collection for an atomic import.\n\nAttributes:\n    collection_id: Project collection receiving the requests.\n    endpoints: Reviewed endpoint records selected for persistence."
+        "description": "Reviewed requests and destination collection for an atomic import.\n\nAttributes:\n    collection_id: Project collection receiving the requests.\n    endpoints: Reviewed endpoint records selected for persistence.\n    variables: Source collection variables; only keys the destination\n        collection lacks are added.\n    collection_auth: Source collection auth, applied only while the\n        destination collection has none."
       },
       "ContractPreviewRequest": {
         "properties": {

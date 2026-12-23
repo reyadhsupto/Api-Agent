@@ -101,6 +101,7 @@ from app.executor import (
     execute_flow_test_case,
     evaluate_request_assertions,
     interpolate_request,
+    interpolate_value,
     http_body_kwargs,
 )
 # Load environment variables from .env file
@@ -5696,19 +5697,40 @@ def update_collection_variables(project_id: str, collection_id: str, body: dict)
     return updated
 
 
+_AUTH_FIELDS = ("token", "username", "password", "apiKeyHeader", "apiKey")
+
+
+def _normalize_auth(auth: object, scope: str) -> dict:
+    """Validate an auth object and keep only its known string fields.
+
+    Args:
+        auth (object): Raw auth value from a request body.
+        scope (str): ``collection`` (none, bearer, basic, apiKey) or ``request``
+            (the same modes plus ``inherit``).
+
+    Returns:
+        dict: ``{"mode": ...}`` plus any supplied credential fields as strings.
+
+    Raises:
+        HTTPException: If the value is not an object or the mode is unsupported.
+    """
+    if not isinstance(auth, dict):
+        raise HTTPException(status_code=422, detail="auth must be an object.")
+    modes = {"none", "bearer", "basic", "apiKey"} | ({"inherit"} if scope == "request" else set())
+    mode = str(auth.get("mode") or ("inherit" if scope == "request" else "none"))
+    if mode not in modes:
+        raise HTTPException(status_code=422, detail=f"Unsupported {scope} authentication mode.")
+    normalized = {"mode": mode}
+    for field in _AUTH_FIELDS:
+        if field in auth:
+            normalized[field] = str(auth.get(field) or "")
+    return normalized
+
+
 @app.put("/api/v1/projects/{project_id}/collections/{collection_id}/auth")
 def update_collection_auth(project_id: str, collection_id: str, body: dict) -> dict:
     """Replace the saved parent authentication for one collection."""
-    auth = body.get("auth")
-    if not isinstance(auth, dict):
-        raise HTTPException(status_code=422, detail="auth must be an object.")
-    mode = str(auth.get("mode") or "none")
-    if mode not in {"none", "bearer", "basic", "apiKey"}:
-        raise HTTPException(status_code=422, detail="Unsupported collection authentication mode.")
-    normalized = {"mode": mode}
-    for field in ("token", "username", "password", "apiKeyHeader", "apiKey"):
-        if field in auth:
-            normalized[field] = str(auth.get(field) or "")
+    normalized = _normalize_auth(body.get("auth"), "collection")
     updated = database.update_collection_auth(project_id, collection_id, normalized)
     if not updated:
         raise HTTPException(status_code=404, detail="Collection not found")
@@ -5893,14 +5915,41 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
     """
     if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
+    imported_variables = [
+        {
+            "key": str(row.get("key") or "").strip(),
+            "value": "" if row.get("value") is None else str(row.get("value")),
+            "enabled": bool(row.get("enabled", True)),
+            **({"description": str(row["description"])} if row.get("description") else {}),
+        }
+        for row in request.variables
+        if isinstance(row, dict) and str(row.get("key") or "").strip()
+    ]
+    collection_auth = _normalize_auth(request.collection_auth, "collection") if request.collection_auth else None
+    if collection_auth and collection_auth["mode"] == "none":
+        collection_auth = None
+    # Existing collection and active environment values win over imported ones,
+    # matching what the collection will resolve to after the import.
+    variables = {
+        **{row["key"]: row["value"] for row in imported_variables if row["enabled"]},
+        **_resolve_project_variables(project_id, request.collection_id),
+    }
     endpoints = []
     for raw_endpoint in request.endpoints:
         endpoint = dict(raw_endpoint)
         endpoint.pop("_base_url_required", None)
         url = str(endpoint.get("url", ""))
         method = str(endpoint.get("method", "GET")).upper()
-        if not url.startswith(("http://", "https://")):
-            raise HTTPException(status_code=422, detail=f"Endpoint {endpoint.get('name', '')!r} needs an absolute URL. Set an API base URL and preview again.")
+        resolved_url = str(interpolate_value(url, variables))
+        if not resolved_url.startswith(("http://", "https://")):
+            lead = re.match(r"^\{\{([^{}]+)\}\}", resolved_url)
+            hint = f"Set a value for {{{{{lead.group(1).strip()}}}}} or an API base URL." if lead else "Set an API base URL and preview again."
+            raise HTTPException(
+                status_code=422,
+                detail=f"Endpoint {endpoint.get('name', '')!r} needs an absolute URL once variables are filled in. {hint}",
+            )
+        if "auth" in endpoint:
+            endpoint["auth"] = _normalize_auth(endpoint.get("auth"), "request")
         if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"}:
             raise HTTPException(status_code=422, detail=f"Unsupported HTTP method: {method}")
         endpoint["method"] = method
@@ -5916,12 +5965,26 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
         endpoints.append(endpoint)
     if not endpoints:
         raise HTTPException(status_code=422, detail="Select at least one endpoint to import.")
+    extras = {}
+    if imported_variables:
+        extras["variables"] = imported_variables
+    if collection_auth:
+        extras["collection_auth"] = collection_auth
     try:
-        saved = database.import_requests(project_id, request.collection_id, endpoints)
+        stored = database.import_requests(project_id, request.collection_id, endpoints, **extras)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if saved is None:
+    if stored is None:
         raise HTTPException(status_code=404, detail="Destination collection not found")
+    summary = {
+        "folders_created": 0, "folders_reused": 0,
+        "variables_added": [], "variables_kept": [], "auth_applied": False,
+    }
+    if isinstance(stored, dict):
+        saved = list(stored.get("imported") or [])
+        summary.update({key: stored[key] for key in summary if key in stored})
+    else:
+        saved = list(stored)
     project = _load_project(project_id, "endpoints")
     source_ids = {item.get("contract", {}).get("source_id") for item in saved}
     source_id = next(iter(source_ids)) if len(source_ids) == 1 else None
@@ -5943,13 +6006,17 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
             "collection_name": collection.get("name") if collection else request.collection_id,
             "source_id": source_id,
             "imported_count": len(saved),
+            **summary,
             "endpoints": [{"id": ep.get("id"), "name": ep.get("name"), "method": ep.get("method"), "url": ep.get("url")} for ep in saved],
             "endpoint_snapshot": [{"id": ep.get("id"), "name": ep.get("name"), "method": ep.get("method"), "url": ep.get("url")} for ep in saved],
             "dependencies_count": len(dependencies),
             "candidate_flows_count": len(candidates),
             "generated_case_ids": [],
         })
-    return {"imported": saved, "source_id": source_id, "dependencies": dependencies, "candidate_flows": candidates}
+    return {
+        "imported": saved, "source_id": source_id, "dependencies": dependencies,
+        "candidate_flows": candidates, **summary,
+    }
 
 
 @app.post("/api/v1/projects/{project_id}/contracts/flow-candidates")
@@ -7403,6 +7470,80 @@ def mark_manual_test_result(
         "failure_reason": failure_reason, "assertion_detail": assertion_detail,
     }
 
+def _case_variables(project_id: str, test_case: dict) -> tuple[dict, list[dict]]:
+    """Resolve the variables a saved case runs with.
+
+    A single case uses the collection of its source request; each flow step
+    uses the collection of its own request. The active environment is laid
+    over both, as on Send.
+
+    Args:
+        project_id (str): Project owning the case.
+        test_case (dict): Saved single or flow test case.
+
+    Returns:
+        tuple[dict, list[dict]]: Variables for a single case, and one map per
+        flow step (empty for single cases).
+    """
+    steps = [step if isinstance(step, dict) else {} for step in test_case.get("steps") or []] \
+        if test_case.get("is_flow") else []
+    endpoint_ids = [str(test_case.get("source_endpoint_id") or "")]
+    for step in steps:
+        endpoint = step.get("endpoint") if isinstance(step.get("endpoint"), dict) else {}
+        if not endpoint.get("collection_id"):
+            endpoint_ids.append(str(step.get("endpoint_id") or endpoint.get("id") or ""))
+    lookup = getattr(database, "endpoint_collection_ids", None)
+    known = lookup(project_id, [value for value in endpoint_ids if value]) if callable(lookup) else {}
+    cache: dict[str, dict] = {}
+
+    def resolve(collection_id: str | None) -> dict:
+        """Return cached variables for one collection (or the environment only)."""
+        key = collection_id or ""
+        if key not in cache:
+            cache[key] = _resolve_project_variables(project_id, collection_id or None)
+        return cache[key]
+
+    single = {} if steps else resolve(known.get(endpoint_ids[0]))
+    per_step = []
+    for step in steps:
+        endpoint = step.get("endpoint") if isinstance(step.get("endpoint"), dict) else {}
+        collection_id = endpoint.get("collection_id") or known.get(str(step.get("endpoint_id") or endpoint.get("id") or ""))
+        per_step.append(resolve(collection_id))
+    return single, per_step
+
+
+def _template_values(values: object) -> dict[str, str]:
+    """Map header or query names to saved values that hold a ``{{variable}}``."""
+    if isinstance(values, dict):
+        rows = [{"key": key, "value": value} for key, value in values.items()]
+    elif isinstance(values, list):
+        rows = [row for row in values if isinstance(row, dict) and row.get("enabled", True)]
+    else:
+        rows = []
+    return {
+        str(row.get("key")): str(row.get("value"))
+        for row in rows
+        if row.get("key") and "{{" in str(row.get("value") or "")
+    }
+
+
+def _restore_templates(sent: object, template: dict | None) -> object:
+    """Put the saved ``{{variable}}`` text back over resolved header/query values.
+
+    Results are stored in run history, so variable values such as tokens are
+    replaced by the placeholder the request was saved with.
+    """
+    if not isinstance(sent, dict) or not isinstance(template, dict):
+        return sent
+    restored = dict(sent)
+    for field, saved in (("request_headers", template.get("headers")), ("request_query_params", template.get("query_params"))):
+        templates = _template_values(saved)
+        values = restored.get(field)
+        if templates and isinstance(values, dict):
+            restored[field] = {key: templates.get(key, value) for key, value in values.items()}
+    return restored
+
+
 def _execute_test_case_data(request: dict, execution_files: dict, http_request: Request | None = None) -> dict:
     """
     Execute a single test case and capture full request/response details.
@@ -7444,13 +7585,29 @@ def _execute_test_case_data(request: dict, execution_files: dict, http_request: 
     execution_snapshot = copy.deepcopy(test_case)
 
     # Detect flow test cases and execute sequentially with variable substitution
+    variables, step_variables = _case_variables(owning_project_id, test_case)
     try:
         if test_case.get("is_flow"):
-            result = execute_flow_test_case(test_case, assertions=assertions, files=execution_files)
+            if any(step_variables):
+                result = execute_flow_test_case(
+                    test_case, assertions=assertions, files=execution_files, step_variables=step_variables,
+                )
+            else:
+                result = execute_flow_test_case(test_case, assertions=assertions, files=execution_files)
+        elif variables:
+            result = execute_test_case(test_case, assertions=assertions, files=execution_files, variables=variables)
         else:
             result = execute_test_case(test_case, assertions=assertions, files=execution_files)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if test_case.get("is_flow"):
+        steps = test_case.get("steps") or []
+        result = {**result, "step_results": [
+            _restore_templates(step_result, (steps[index] if index < len(steps) and isinstance(steps[index], dict) else {}).get("endpoint"))
+            for index, step_result in enumerate(result.get("step_results") or [])
+        ]} if result.get("step_results") else result
+    else:
+        result = _restore_templates(result, test_case.get("request"))
     database.append_execution(owning_project_id, test_case_id, {
         **result, "test_case_snapshot": execution_snapshot,
         "execution_assertions": copy.deepcopy(assertions),

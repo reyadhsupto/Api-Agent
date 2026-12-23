@@ -581,3 +581,51 @@ def test_cascade_delete_cases_cleans_every_reference_in_one_transaction(database
     assert "deleted_cases" not in records["bug-reports"]["bug-2"]
     assert database.list_general_case_collections(project_id) == []
     assert database.count_case_executions(project_id, [g1]) == 0
+
+
+def test_import_requests_files_folders_and_adds_only_new_variables_and_auth(database):
+    """Import reuses or creates folders, keeps existing variables, and sets auth only once."""
+    project = database.create_project(f"Import {uuid.uuid4()}")
+    project_id = project["id"]
+    collection = database.create_collection(project_id, "Shop")
+    collection_id = collection["id"]
+    existing_folder = database.create_folder(project_id, collection_id, "payments")
+    database.update_collection_variables(project_id, collection_id, [
+        {"key": "baseUrl", "value": "https://kept.test", "enabled": True},
+    ])
+
+    def request(name, folder_path):
+        """Return one imported request preview."""
+        return {"id": str(uuid.uuid4()), "name": name, "method": "GET", "url": "{{baseUrl}}/x",
+                "folder_path": folder_path, "headers": [], "query_params": []}
+
+    result = database.import_requests(project_id, collection_id, [
+        request("List", "Payments"), request("Refund", "Payments / Refunds"),
+        request("Root", ""), request("Again", "Payments / Refunds"),
+    ], variables=[
+        {"key": "baseUrl", "value": "https://imported.test", "enabled": True},
+        {"key": "token", "value": "t", "enabled": True},
+    ], collection_auth={"mode": "bearer", "token": "{{token}}"})
+
+    assert result["folders_reused"] == 1 and result["folders_created"] == 1
+    assert result["variables_added"] == ["token"] and result["variables_kept"] == ["baseUrl"]
+    assert result["auth_applied"] is True
+    assert all("folder_path" not in item for item in result["imported"])
+    saved = next(item for item in database.get_project(project_id)["collections"] if item["id"] == collection_id)
+    by_name = {folder["name"]: folder["id"] for folder in saved["folders"]}
+    assert by_name["payments"] == existing_folder["id"]
+    endpoints = {item["name"]: item for item in database.get_project(project_id)["endpoints"]}
+    assert endpoints["List"]["folder_id"] == existing_folder["id"]
+    assert endpoints["Refund"]["folder_id"] == endpoints["Again"]["folder_id"] == by_name["Payments / Refunds"]
+    assert endpoints["Root"]["folder_id"] is None
+    assert [(row["key"], row["value"]) for row in saved["variables"]] == [
+        ("baseUrl", "https://kept.test"), ("token", "t"),
+    ]
+    assert saved["auth"] == {"mode": "bearer", "token": "{{token}}"}
+    assert database.endpoint_collection_ids(project_id, [endpoints["List"]["id"]]) == {
+        endpoints["List"]["id"]: collection_id,
+    }
+
+    second = database.import_requests(project_id, collection_id, [request("Later", "")],
+                                      collection_auth={"mode": "basic", "username": "u", "password": "p"})
+    assert second["auth_applied"] is False

@@ -442,15 +442,23 @@ def _openapi_endpoints(document: dict, source_id: str, base_url_override: str = 
                 "deprecated": bool(operation.get("deprecated", False)),
                 "source_excerpt": description,
                 "contract": {"source_id": source_id, "source_format": source_format,
-                    "operation_id": operation_id, "path": path,
+                    "operation_id": operation_id, "path": path, "base_url": operation_base,
                     "request_fields": request_fields, "response_fields": response_fields},
                 "_base_url_required": missing_base,
             })
     return endpoints, title, source_format == "openapi3" or source_format == "swagger2"
 
 
-def _postman_url(request: dict, variables: dict, base_url_override: str) -> tuple[str, list[dict], bool]:
-    """Normalize a Postman URL and query rows.
+_LEADING_VARIABLE = re.compile(r"^\{\{([^{}]+)\}\}")
+
+
+def _postman_url(
+    request: dict, variables: dict, base_url_override: str,
+) -> tuple[str, list[dict], bool, str]:
+    """Read a Postman URL and its query rows, keeping ``{{variable}}`` placeholders.
+
+    The URL is saved as written so it follows the collection variables. A copy
+    with the variables filled in decides whether a base URL is still needed.
 
     Args:
         request (dict): Postman request definition.
@@ -458,42 +466,80 @@ def _postman_url(request: dict, variables: dict, base_url_override: str) -> tupl
         base_url_override (str): Optional base URL supplied during review.
 
     Returns:
-        tuple[str, list[dict], bool]: URL, query rows, and base-URL-required flag.
+        tuple[str, list[dict], bool, str]: URL without its query string, query
+        rows, whether the URL is still not absolute, and the name of a leading
+        variable that has no value and takes the review's base URL.
     """
     url_data = request.get("url", "")
-    if isinstance(url_data, dict):
-        raw_url = url_data.get("raw", "")
-    else:
-        raw_url = str(url_data)
-    unresolved = False
-    for key, value in variables.items():
-        raw_url = raw_url.replace("{{" + key + "}}", str(value))
-    remaining = re.findall(r"\{\{([^{}]+)\}\}", raw_url)
+    raw_url = str(url_data.get("raw", "") if isinstance(url_data, dict) else url_data or "")
     query = []
     if isinstance(url_data, dict):
         query = [
             {"key": row.get("key", ""), "value": row.get("value", ""), "enabled": not row.get("disabled", False)}
-            for row in url_data.get("query", []) if row.get("key")
+            for row in url_data.get("query", []) or [] if isinstance(row, dict) and row.get("key")
         ]
-    parts = urlsplit(raw_url)
-    if parts.query and not query:
-        from urllib.parse import parse_qsl
-        query = [{"key": key, "value": value, "enabled": True} for key, value in parse_qsl(parts.query, keep_blank_values=True)]
-    if remaining:
-        if base_url_override:
-            raw_url = _make_url(base_url_override, raw_url[raw_url.find("}}") + 2:] if "}}" in raw_url else raw_url)
-        else:
-            unresolved = True
-    elif base_url_override and not parts.scheme:
+    if "?" in raw_url:
+        raw_url, query_text = raw_url.split("?", 1)
+        if not query:
+            from urllib.parse import parse_qsl
+            query = [{"key": key, "value": value, "enabled": True}
+                     for key, value in parse_qsl(query_text, keep_blank_values=True)]
+    known = {key: value for key, value in variables.items() if str(value or "").strip()}
+    leading = _LEADING_VARIABLE.match(raw_url)
+    lead_variable = ""
+    if leading and leading.group(1) not in known and base_url_override:
+        lead_variable = leading.group(1)
+        known = {**known, lead_variable: base_url_override.rstrip("/")}
+    elif not leading and base_url_override and not raw_url.startswith(("http://", "https://")):
         raw_url = _make_url(base_url_override, raw_url)
-    if parts.query:
-        raw_url = raw_url.split("?", 1)[0]
-    unresolved = unresolved or not raw_url.startswith(("http://", "https://"))
-    return raw_url, query, unresolved
+    resolved = re.sub(r"\{\{([^{}]+)\}\}",
+                      lambda match: str(known.get(match.group(1), match.group(0))), raw_url)
+    unresolved = not resolved.startswith(("http://", "https://"))
+    return raw_url, query, unresolved, lead_variable
 
 
-def _postman_endpoints(document: dict, source_id: str, base_url_override: str = "") -> tuple[list[dict], str]:
-    """Flatten nested Postman folders into request endpoint records.
+def _postman_pairs(value) -> dict:
+    """Read Postman's ``[{key, value}]`` auth attributes (or a plain object) as a dict."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        return {str(row.get("key")): row.get("value", "") for row in value if isinstance(row, dict) and row.get("key")}
+    return {}
+
+
+def _postman_auth(auth) -> tuple[dict | None, str]:
+    """Map Postman auth to Api-Agent's request auth.
+
+    Args:
+        auth: Postman ``auth`` object of a collection, folder or request.
+
+    Returns:
+        tuple[dict | None, str]: The mapped auth, or None when the item sets no
+        auth of its own (it inherits), and a warning for unsupported types.
+    """
+    if not isinstance(auth, dict) or not auth.get("type") or auth.get("type") == "inherit":
+        return None, ""
+    kind = str(auth["type"]).lower()
+    values = _postman_pairs(auth.get(kind))
+    if kind == "noauth":
+        return {"mode": "none"}, ""
+    if kind == "bearer":
+        return {"mode": "bearer", "token": str(values.get("token") or "")}, ""
+    if kind == "basic":
+        return {"mode": "basic", "username": str(values.get("username") or ""),
+                "password": str(values.get("password") or "")}, ""
+    if kind == "apikey":
+        if str(values.get("in") or "header").lower() != "header":
+            return None, "API key auth sent in the query string is not supported"
+        return {"mode": "apiKey", "apiKeyHeader": str(values.get("key") or "X-API-Key"),
+                "apiKey": str(values.get("value") or "")}, ""
+    return None, f"{kind} auth is not supported"
+
+
+def _postman_endpoints(
+    document: dict, source_id: str, base_url_override: str = "",
+) -> tuple[list[dict], str, dict]:
+    """Read Postman requests with their folder paths, variables and auth.
 
     Args:
         document (dict): Postman Collection v2.1 document.
@@ -501,20 +547,47 @@ def _postman_endpoints(document: dict, source_id: str, base_url_override: str = 
         base_url_override (str): Optional base URL supplied during review.
 
     Returns:
-        tuple[list[dict], str]: Endpoint previews and collection name.
+        tuple[list[dict], str, dict]: Endpoint previews, the collection name,
+        and ``variables``, ``folders``, ``collection_auth`` and ``warnings``.
     """
-    variables = {
-        str(item.get("key", item.get("name", ""))): item.get("value", item.get("currentValue", ""))
-        for item in document.get("variable", []) if isinstance(item, dict)
-    }
-    endpoints = []
+    variable_rows = []
+    for item in document.get("variable", []) or []:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key", item.get("name", "")) or "").strip()
+        if not key:
+            continue
+        value = item.get("value", item.get("currentValue", ""))
+        variable_rows.append({
+            "key": key, "value": "" if value is None else value, "enabled": not item.get("disabled", False),
+            **({"description": str(item["description"])} if isinstance(item.get("description"), str) else {}),
+        })
+    variables = {row["key"]: row["value"] for row in variable_rows if row["enabled"]}
+    endpoints: list[dict] = []
+    folders: list[str] = []
+    warnings: list[str] = []
+    lead_variables: list[str] = []
+    missing_variables: list[str] = []
 
-    def walk(items: list, folder: str = ""):
-        """Visit nested collection items.
+    def warn(message: str, where: str) -> None:
+        """Record one unsupported-auth warning, naming where it was found."""
+        if message:
+            text = f"{message} ({where}); the inherited auth is used instead."
+            if text not in warnings:
+                warnings.append(text)
+
+    collection_auth, problem = _postman_auth(document.get("auth"))
+    warn(problem, "collection")
+    if collection_auth and collection_auth.get("mode") == "none":
+        collection_auth = None
+
+    def walk(items: list, path: list[str], folder_auth: dict | None) -> None:
+        """Visit nested folders, carrying their path and nearest auth down.
 
         Args:
             items (list): Postman folder entries.
-            folder (str): Parent folder name prefix.
+            path (list[str]): Names of the enclosing folders.
+            folder_auth (dict | None): Auth set by the nearest folder, if any.
 
         Returns:
             None: Appends request entries to the enclosing endpoint list.
@@ -523,8 +596,14 @@ def _postman_endpoints(document: dict, source_id: str, base_url_override: str = 
             if not isinstance(item, dict):
                 continue
             request = item.get("request")
+            name = item.get("name") or "Untitled Request"
             if isinstance(request, dict):
-                url, query, unresolved = _postman_url(request, variables, base_url_override)
+                url, query, unresolved, lead = _postman_url(request, variables, base_url_override)
+                if lead and lead not in lead_variables:
+                    lead_variables.append(lead)
+                missing = _LEADING_VARIABLE.match(url)
+                if unresolved and missing and missing.group(1) not in missing_variables:
+                    missing_variables.append(missing.group(1))
                 body_data = request.get("body", {}) or {}
                 postman_mode = body_data.get("mode")
                 body_type = "urlencoded" if postman_mode == "urlencoded" else "multipart" if postman_mode == "formdata" else "json"
@@ -548,29 +627,136 @@ def _postman_endpoints(document: dict, source_id: str, base_url_override: str = 
                 headers = [
                     {"key": row.get("key"), "value": row.get("value", ""),
                      "enabled": not row.get("disabled", False), "description": row.get("description", "")}
-                    for row in request.get("header", []) if row.get("key")
+                    for row in request.get("header", []) or [] if isinstance(row, dict) and row.get("key")
                 ]
-                name = item.get("name") or "Untitled Request"
+                own_auth, problem = _postman_auth(request.get("auth"))
+                warn(problem, f"request {name!r}")
+                folder_path = " / ".join(path)
                 endpoints.append({
-                    "id": str(uuid.uuid4()), "name": f"{folder}{name}" if folder else name,
+                    "id": str(uuid.uuid4()), "name": name, "folder_path": folder_path,
                     "method": str(request.get("method", "GET")).upper(), "url": url,
                     "headers": headers, "query_params": query, "body": body,
                     "body_type": body_type, "body_fields": body_fields,
                     "include_body": (body is not None or bool(body_fields)) and not body_data.get("disabled", False),
                     "include": False, "include_for_generation": False,
+                    "auth": own_auth or folder_auth or {"mode": "inherit"},
                     "source_excerpt": "",
                     "contract": {"source_id": source_id, "source_format": "postman21"},
                     "_base_url_required": unresolved,
                 })
+                if folder_path and folder_path not in folders:
+                    folders.append(folder_path)
             elif isinstance(item.get("item"), list):
-                walk(item["item"], f"{folder}{item.get('name', 'Folder')} / ")
+                own_auth, problem = _postman_auth(item.get("auth"))
+                warn(problem, f"folder {name!r}")
+                walk(item["item"], [*path, str(name)], own_auth or folder_auth)
 
-    walk(document.get("item", []))
-    return endpoints, (document.get("info", {}) or {}).get("name", "Postman Collection")
+    walk(document.get("item", []) or [], [], None)
+    for name in lead_variables:
+        row = next((row for row in variable_rows if row["key"] == name), None)
+        if row is None:
+            variable_rows.append({"key": name, "value": base_url_override.rstrip("/"), "enabled": True})
+        else:
+            row["value"] = base_url_override.rstrip("/")
+            row["enabled"] = True
+    extras = {"variables": variable_rows, "folders": folders,
+              "collection_auth": collection_auth, "warnings": warnings,
+              "missing_variables": missing_variables}
+    return endpoints, (document.get("info", {}) or {}).get("name", "Postman Collection"), extras
+
+
+_BODY_TYPE_ALIASES = {
+    "json": "json", "application/json": "json", "raw": "json",
+    "urlencoded": "urlencoded", "x-www-form-urlencoded": "urlencoded",
+    "application/x-www-form-urlencoded": "urlencoded", "form": "urlencoded", "form-urlencoded": "urlencoded",
+    "multipart": "multipart", "multipart/form-data": "multipart", "form-data": "multipart", "formdata": "multipart",
+    "text": "text", "text/plain": "text", "plain": "text",
+    "xml": "xml", "application/xml": "xml", "text/xml": "xml",
+}
+
+
+def _prose_body_type(item: dict) -> str:
+    """Return the body type a prose endpoint proposal documents, defaulting to JSON.
+
+    Uses the proposal's ``body_type`` and falls back to a documented
+    ``Content-Type`` header.
+    """
+    candidates = [item.get("body_type"), item.get("content_type")]
+    headers = item.get("headers")
+    if isinstance(headers, dict):
+        candidates += [value for key, value in headers.items() if str(key).lower() == "content-type"]
+    elif isinstance(headers, list):
+        candidates += [row.get("value") for row in headers
+                       if isinstance(row, dict) and str(row.get("key") or "").lower() == "content-type"]
+    for candidate in candidates:
+        text = str(candidate or "").strip().lower().split(";")[0].strip()
+        if text in _BODY_TYPE_ALIASES:
+            return _BODY_TYPE_ALIASES[text]
+    return "json"
+
+
+def _prose_body(item: dict) -> tuple[str, object, list[dict]]:
+    """Normalize a prose proposal's body into ``(body_type, body, body_fields)``.
+
+    Form bodies (urlencoded and multipart) become editable field rows, taken
+    from ``body_fields`` or from the keys of an object ``body``; file fields are
+    kept only for multipart. Text and XML bodies are strings, and a JSON body
+    given as a string is parsed when it is valid JSON.
+    """
+    body_type = _prose_body_type(item)
+    body = item.get("body")
+    if body_type in {"urlencoded", "multipart"}:
+        rows = item.get("body_fields")
+        if not isinstance(rows, list) or not rows:
+            rows = [{"key": key, "value": value} for key, value in body.items()] if isinstance(body, dict) else []
+        fields = []
+        for row in rows:
+            if not isinstance(row, dict) or not str(row.get("key") or "").strip():
+                continue
+            is_file = body_type == "multipart" and str(row.get("kind") or row.get("type") or "").lower() == "file"
+            value = row.get("value")
+            fields.append({
+                "id": str(uuid.uuid4()), "key": str(row["key"]).strip(),
+                "value": "" if is_file or value is None else (value if isinstance(value, str) else json.dumps(value)),
+                "enabled": True, "kind": "file" if is_file else "text",
+            })
+        return body_type, None, fields
+    if body_type in {"text", "xml"}:
+        return body_type, None if body is None else (body if isinstance(body, str) else json.dumps(body, indent=2)), []
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except json.JSONDecodeError:
+            pass
+    return "json", body, []
+
+
+def _split_base(path: str, documented_base: str) -> tuple[str, str]:
+    """Split a proposed path into ``(base_url, relative_path)``.
+
+    A full URL is split at the documented base when it starts with it, else
+    at its origin. A relative path keeps the documented base when that base is
+    an absolute URL.
+    """
+    documented = documented_base.strip().rstrip("/")
+    if not documented.startswith(("http://", "https://")):
+        documented = ""
+    if path.startswith(("http://", "https://")):
+        if documented and (path == documented or path.startswith(documented + "/")):
+            return documented, path[len(documented):] or "/"
+        parts = urlsplit(path)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        return origin, path[len(origin):] or "/"
+    return documented, path if path.startswith("/") else "/" + path
 
 
 def normalize_prose_endpoints(items: list[dict], source_id: str, source_format: str, base_url: str = "") -> list[dict]:
     """Normalize LLM-proposed endpoints extracted from prose documentation.
+
+    Each endpoint records the relative ``contract.path`` and the
+    ``contract.base_url`` its URL was built from, so the review can swap the
+    base without extracting again. A supplied ``base_url`` replaces the
+    documented one.
 
     Args:
         items (list[dict]): LLM-proposed operation objects.
@@ -584,21 +770,54 @@ def normalize_prose_endpoints(items: list[dict], source_id: str, source_format: 
     endpoints = []
     for item in items:
         method = str(item.get("method", "GET")).upper()
-        path = str(item.get("path") or item.get("url") or "").strip()
-        if method.lower() not in HTTP_METHODS or not path:
+        raw_path = str(item.get("path") or item.get("url") or "").strip()
+        if method.lower() not in HTTP_METHODS or not raw_path:
             continue
-        url = path if path.startswith(("http://", "https://")) else _make_url(base_url, path)
+        documented_base, path = _split_base(raw_path, str(item.get("base_url") or ""))
+        effective_base = base_url.strip().rstrip("/") or documented_base
+        url = _make_url(effective_base, path)
+        body_type, body, body_fields = _prose_body(item)
+        headers = item.get("headers") or {}
+        if body_type in {"urlencoded", "multipart"}:
+            if isinstance(headers, dict):
+                headers = {key: value for key, value in headers.items() if str(key).lower() != "content-type"}
+            elif isinstance(headers, list):
+                headers = [row for row in headers
+                           if not (isinstance(row, dict) and str(row.get("key") or "").lower() == "content-type")]
+        if method in {"GET", "HEAD", "DELETE"} and not body_fields and body is None:
+            body_type = "json"
         endpoints.append({
-            "id": str(uuid.uuid4()), "name": str(item.get("name") or f"{method} {path}"),
-            "method": method, "url": url, "headers": item.get("headers") or {},
-            "query_params": item.get("query_params") or [], "body": item.get("body"),
-            "include_body": item.get("body") is not None, "include": False,
+            "id": str(uuid.uuid4()), "name": str(item.get("name") or f"{method} {raw_path}"),
+            "method": method, "url": url, "headers": headers,
+            "query_params": item.get("query_params") or [], "body": body,
+            "body_type": body_type, "body_fields": body_fields,
+            "include_body": body is not None or bool(body_fields), "include": False,
             "include_for_generation": False, "source_excerpt": str(item.get("source_excerpt") or item.get("evidence") or ""),
             "confidence": item.get("confidence"),
-            "contract": {"source_id": source_id, "source_format": source_format},
+            "contract": {"source_id": source_id, "source_format": source_format,
+                         "path": path, "base_url": effective_base},
             "_base_url_required": not url.startswith(("http://", "https://")),
         })
     return endpoints
+
+
+def _review_base(endpoints: list[dict], variables: list[dict]) -> dict:
+    """Describe the base URL the review can change.
+
+    Returns ``base_url``, the base most requests were built from, and
+    ``base_url_variable``: for Postman sources whose URLs start with a
+    ``{{variable}}``, the variable whose value is the base URL (its value is
+    then ``base_url``), otherwise null.
+    """
+    for endpoint in endpoints:
+        match = _LEADING_VARIABLE.match(str(endpoint.get("url") or ""))
+        if match:
+            name = match.group(1).strip()
+            row = next((item for item in variables if item.get("key") == name), None)
+            return {"base_url": str((row or {}).get("value") or ""), "base_url_variable": name}
+    bases = [str((endpoint.get("contract") or {}).get("base_url") or "") for endpoint in endpoints]
+    bases = [base for base in bases if base]
+    return {"base_url": max(set(bases), key=bases.count) if bases else "", "base_url_variable": None}
 
 
 def parse_contract_document(
@@ -653,6 +872,7 @@ def parse_contract_document(
         raise ValueError("The provided content is not an OpenAPI 3.x or Swagger 2.0 document.")
     if format_hint == "postman" and not is_postman:
         raise ValueError("The provided content is not a Postman collection document.")
+    extras = {"variables": [], "folders": [], "collection_auth": None, "warnings": [], "missing_variables": []}
     if is_openapi:
         if "openapi" in document and not str(document["openapi"]).startswith("3."):
             raise ValueError("Only OpenAPI 3.x and Swagger 2.0 specifications are supported.")
@@ -664,7 +884,7 @@ def parse_contract_document(
         schema_url = str((document.get("info") or {}).get("schema", ""))
         if schema_url and "v2.1.0" not in schema_url:
             raise ValueError("Only Postman Collection v2.1 is supported.")
-        endpoints, title = _postman_endpoints(document, source_id, base_url)
+        endpoints, title, extras = _postman_endpoints(document, source_id, base_url)
         source_format = "postman21"
     else:
         from app.generator import extract_endpoints_from_document
@@ -680,10 +900,12 @@ def parse_contract_document(
         "source_name": source_name or title,
         "source_format": source_format,
         "title": title,
+        **_review_base(endpoints, extras.get("variables") or []),
         "base_url_required": any(item.get("_base_url_required") for item in endpoints),
         "endpoints": endpoints,
         "dependencies": graph["dependencies"],
         "candidate_flows": graph["candidate_flows"],
+        **extras,
     }
 
 

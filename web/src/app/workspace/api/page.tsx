@@ -72,6 +72,28 @@ function isTyping(target: EventTarget | null): boolean {
  *
  * @returns API workspace page element.
  */
+/** Counts returned by the contract import route. */
+interface ImportResult {
+  imported?: unknown[];
+  folders_created?: number;
+  folders_reused?: number;
+  variables_added?: string[];
+  auth_applied?: boolean;
+}
+
+/** Sentence for the import toast, such as "Imported 4 requests into 2 folders, added 3 variables." */
+function importSummary(result: ImportResult, sent: number): string {
+  const folders = (result.folders_created || 0) + (result.folders_reused || 0);
+  const added = result.variables_added?.length || 0;
+  let text = 'Imported ' + formatCount(result.imported?.length ?? sent, 'request');
+  if (folders) text += ' into ' + formatCount(folders, 'folder');
+  const extras = [
+    added ? 'added ' + formatCount(added, 'variable') : '',
+    result.auth_applied ? 'set the collection auth' : '',
+  ].filter(Boolean);
+  return text + (extras.length ? ', ' + extras.join(', ') : '') + '.';
+}
+
 export default function ApiWorkspacePage() {
   const router = useRouter();
   const {
@@ -876,12 +898,15 @@ export default function ApiWorkspacePage() {
         open={importing}
         onClose={() => setImporting(false)}
         collections={collections}
+        environments={project.environments || []}
         runTask={runTask}
         onCreateCollection={(name) => createCollection(name, false)}
-        onImport={async (collectionId, endpoints) => {
-          await api.post('/api/v1/projects/' + project.id + '/contracts/import', { collection_id: collectionId, endpoints });
+        onImport={async (collectionId, endpoints, extras) => {
+          const result = await api.post<ImportResult>('/api/v1/projects/' + project.id + '/contracts/import', {
+            collection_id: collectionId, endpoints, ...extras,
+          });
           await refreshProject();
-          showToast('Imported ' + formatCount(endpoints.length, 'request') + '.', 'success');
+          showToast(importSummary(result, endpoints.length), 'success');
         }}
         onError={fail}
       />

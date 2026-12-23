@@ -79,10 +79,12 @@ export interface CollectionGenerationEligibilityRequest {
   enabled: boolean;
 }
 
-/** Reviewed requests and destination collection for an atomic import. Attributes: collection_id: Project collection receiving the requests. endpoints: Reviewed endpoint records selected for persistence. */
+/** Reviewed requests and destination collection for an atomic import. Attributes: collection_id: Project collection receiving the requests. endpoints: Reviewed endpoint records selected for persistence. variables: Source collection variables; only keys the destination collection lacks are added. collection_auth: Source collection auth, applied only while the destination collection has none. */
 export interface ContractImportRequest {
   collection_id: string;
   endpoints?: Record<string, unknown>[];
+  variables?: Record<string, unknown>[];
+  collection_auth?: Record<string, unknown> | null;
 }
 
 /** Source text or anonymous URL used to preview imported API requests. Attributes: source_type: Whether content is pasted/uploaded text or a public URL. content: Source document, prose, or URL. source_name: Friendly source label shown in review. format_hint: Optional parser selection; auto-detect by default. base_url: Optional override for relative operation URLs. source_id: Existing source ID used to retain identity on re-preview. */
