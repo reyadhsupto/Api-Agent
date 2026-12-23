@@ -751,7 +751,7 @@ export function Drawer({
         tabIndex={-1}
         onKeyDown={onKeyDown}
         className={cx(
-          'flex h-full w-full flex-col border-line-strong bg-elevated shadow-3 focus:outline-none',
+          'flex h-full w-full flex-col border-line-strong bg-elevated shadow-3 focus:outline-none focus-visible:!outline-none',
           side === 'left' ? 'border-r' : 'border-l',
           width,
         )}

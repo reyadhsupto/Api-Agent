@@ -104,7 +104,7 @@ export default function RevisionDialog({
     };
   }, [open, projectId]);
 
-  const sources = useMemo(
+  const candidateSources = useMemo(
     () => activities.filter((item) => (
       item.status === 'succeeded'
       && item.business_requirements !== undefined
@@ -114,8 +114,12 @@ export default function RevisionDialog({
     [activities],
   );
 
-  const source = sources.find((item) => item.id === sourceId) || null;
   const liveCases = testCases.filter((item) => !item.superseded_by_activity_id);
+  const liveCaseIds = new Set(liveCases.map((item) => String(item.id)));
+  // An action whose cases were all deleted or refined has nothing to revise.
+  const sources = candidateSources.filter((item) => [...sourceCaseIds(item)].some((id) => liveCaseIds.has(id)));
+  const hiddenSources = candidateSources.length - sources.length;
+  const source = sources.find((item) => item.id === sourceId) || null;
 
   /** Resolve the cases represented by a source, including manual General cases in its collection. */
   function sourceCaseIds(item: GenerationActivity): Set<string> {
@@ -368,6 +372,11 @@ export default function RevisionDialog({
           {source ? (
             <p className="text-micro text-text-mute">
               {truncate(String(source.business_requirements || ''), 220)}
+            </p>
+          ) : null}
+          {!loading && hiddenSources > 0 ? (
+            <p className="text-micro text-text-mute">
+              {formatCount(hiddenSources, 'earlier action') + ' not listed: their cases were deleted or replaced by a refinement.'}
             </p>
           ) : null}
         </section>

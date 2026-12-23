@@ -1,414 +1,453 @@
 'use client';
 
+import Link from 'next/link';
 import React, { useState } from 'react';
 
 import DiffView from '@/components/ui/DiffView';
 import Markdown from '@/components/ui/Markdown';
-import { Badge, Card, Notice, Tabs, cx } from '@/components/ui/primitives';
+import { Badge, Button, Menu, Notice, Skeleton, Tabs, cx, type MenuItem } from '@/components/ui/primitives';
+import { showToast } from '@/components/ui/toast';
 import { formatTimestamp, prettyPayload } from '@/lib/format';
-import type { SectionDiff } from '@/types/api';
+import type { SectionDiff, TestCase } from '@/types/api';
 
-/** Where a record came from, which decides its detail layout. */
-export type ActivityStream = 'generation' | 'knowledge';
+import { listOf, recordOf, rowStatus, rowTitle, type ActivityStream } from './activityModel';
 
-/**
- * Read a nested object without a cast.
- *
- * @param value - Candidate object.
- * @returns The object, or an empty object.
- */
-function recordOf(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+export type { ActivityStream } from './activityModel';
+
+type DetailTab = 'overview' | 'prompt' | 'response' | 'context' | 'raw';
+
+/** Describe a case count for the facts grid; empty when there are none. */
+function caseCount(count: number): string {
+  if (!count) return '';
+  return count === 1 ? '1 case' : `${count} cases`;
 }
 
 /**
- * Read true only for a populated array.
+ * Read a stored value as trimmed text.
  *
- * @param value - Candidate list.
- * @returns The list, or an empty list.
+ * @param value - Stored scalar or payload.
+ * @returns Text, or an empty string when there is nothing.
  */
-function listOf(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-/** Render a stored scalar or payload, making missing values explicit. */
-function valueOrNA(value: unknown): string {
-  if (value === null || value === undefined) return 'N/A';
-  const text = typeof value === 'string' ? value.trim() : prettyPayload(value);
-  return text || 'N/A';
+function textOf(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return typeof value === 'string' ? value.trim() : prettyPayload(value).trim();
 }
 
 /**
- * Render one read-only key/value line when a value exists.
+ * Render a titled block of the overview.
  *
- * @param props - Label and value.
- * @returns Label line, or null when the value is empty.
- */
-/**
- * Render a structured evidence section with a title and content.
- *
- * @param props - Title and content.
+ * @param props - Title, optional count, and content.
  * @returns Section element.
  */
-function SectionCard({ title, children }: { title: string; children: React.ReactNode }) {
+function Block({ title, count, children }: { title: string; count?: number; children: React.ReactNode }) {
   return (
     <section className="flex flex-col gap-1.5">
-      <h4 className="text-micro font-bold uppercase tracking-eyebrow text-text-mute">
+      <h3 className="flex items-center gap-1.5 text-micro font-bold uppercase tracking-eyebrow text-text-mute">
         {title}
-      </h4>
-      <div className="rounded-lg border border-line bg-panel p-2.5 shadow-sm">
-        {children}
-      </div>
+        {count !== undefined ? <span className="rounded-pill bg-chip-fill px-1.5 font-mono normal-case tracking-normal text-text-dim">{count}</span> : null}
+      </h3>
+      {children}
     </section>
   );
 }
 
-function Line({ label, value }: { label: string; value: unknown }) {
-  const text = valueOrNA(value);
+/**
+ * Render label and value pairs in a compact grid, skipping empty values.
+ *
+ * @param props - Pairs to show.
+ * @returns Facts grid.
+ */
+function Facts({ items }: { items: Array<[string, unknown]> }) {
+  const shown = items.filter(([, value]) => textOf(value));
+  if (!shown.length) return null;
   return (
-    <div className="flex flex-wrap items-baseline gap-1.5 text-caption">
-      <span className="font-semibold uppercase tracking-label text-text-mute">{label}</span>
-      <span className="aa-wrap-anywhere min-w-0 text-text-dim">{text}</span>
+    <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 rounded-md border border-line bg-panel-alt px-3 py-2 text-caption sm:grid-cols-[max-content_minmax(0,1fr)_max-content_minmax(0,1fr)]">
+      {shown.map(([label, value]) => (
+        <React.Fragment key={label}>
+          <dt className="text-text-mute">{label}</dt>
+          <dd className="aa-wrap-anywhere min-w-0 text-text">{textOf(value)}</dd>
+        </React.Fragment>
+      ))}
+    </dl>
+  );
+}
+
+/**
+ * Show a long prompt, response, or payload with copy and wrap controls.
+ *
+ * @param props - Text and what it is.
+ * @returns Code block element.
+ */
+function CodeBlock({ text, label }: { text: string; label: string }) {
+  const [wrap, setWrap] = useState(true);
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-2 pb-2 text-micro text-text-mute">
+        <span>{text.length.toLocaleString()} characters</span>
+        <span className="ml-auto flex items-center gap-1.5">
+          <Button small tone="ghost" onClick={() => setWrap((value) => !value)} aria-pressed={wrap}>{wrap ? 'No wrap' : 'Wrap'}</Button>
+          <Button
+            small
+            icon="copy"
+            onClick={() => void navigator.clipboard.writeText(text).then(() => showToast(`${label} copied.`, 'success'))}
+          >
+            Copy
+          </Button>
+        </span>
+      </div>
+      <pre className={cx(
+        'aa-scroll min-h-0 flex-1 overflow-auto rounded-md border border-line-soft bg-code-bg p-3 font-mono text-micro leading-relaxed text-text',
+        wrap ? 'aa-wrap-anywhere whitespace-pre-wrap' : 'whitespace-pre',
+      )}
+      >
+        {text}
+      </pre>
     </div>
   );
 }
 
 /**
- * Render one activity record with the payload behind it.
+ * Overview of a generation record: requirements, cases, endpoints, coverage, and clarifications.
  *
- * Both streams share the meta and raw sections but differ in the middle, so the
- * decision to show generation evidence or extraction evidence is made here.
+ * @param props - Full record and a case lookup.
+ * @returns Overview content.
+ */
+function GenerationOverview({ record, caseById }: { record: Record<string, unknown>; caseById: Map<string, TestCase> | null }) {
+  const business = textOf(record.business_requirements);
+  const run = textOf(record.run_business_requirements);
+  const generation = textOf(record.generation_requirements);
+  const cases = listOf(record.generated_case_ids).map(String);
+  const endpoints = listOf(record.endpoints).map(recordOf);
+  const requirements = listOf(recordOf(record.coverage_summary).requirements).map(recordOf);
+  const questions = listOf(record.clarification_questions);
+  const answers = recordOf(record.clarification_answers);
+
+  return (
+    <div className="flex flex-col gap-4">
+      {business ? <Block title="Business requirements"><div className="rounded-md border border-line px-3 py-2"><Markdown content={business} /></div></Block> : null}
+      {run && run !== business ? <Block title="Run requirements"><div className="rounded-md border border-line px-3 py-2"><Markdown content={run} /></div></Block> : null}
+      {generation && generation !== business ? <Block title="Generation requirements"><div className="rounded-md border border-line px-3 py-2"><Markdown content={generation} /></div></Block> : null}
+
+      {cases.length ? (
+        <Block title="Generated cases" count={cases.length}>
+          <ul className="divide-y divide-line-soft overflow-hidden rounded-md border border-line">
+            {cases.slice(0, 50).map((id) => {
+              const item = caseById?.get(id);
+              return (
+                <li key={id}>
+                  <Link
+                    href={'/workspace/test-cases?case=' + encodeURIComponent(id)}
+                    className="flex items-center gap-2 px-3 py-1.5 text-caption hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
+                  >
+                    <span className={cx('min-w-0 flex-1 truncate', item ? 'font-semibold text-text' : 'font-mono text-text-mute')}>{item?.name || id}</span>
+                    {item || !caseById ? null : <span className="shrink-0 text-micro text-text-mute">archived or deleted</span>}
+                  </Link>
+                </li>
+              );
+            })}
+            {cases.length > 50 ? <li className="px-3 py-1.5 text-micro text-text-mute">{cases.length - 50} more</li> : null}
+          </ul>
+        </Block>
+      ) : null}
+
+      {endpoints.length ? (
+        <Block title="Endpoints used" count={endpoints.length}>
+          <ul className="divide-y divide-line-soft overflow-hidden rounded-md border border-line">
+            {endpoints.map((endpoint, index) => (
+              <li key={String(endpoint.id || index)} className="flex items-center gap-2 px-3 py-1.5 text-caption">
+                <span className="w-14 shrink-0 font-mono text-micro font-bold text-accent">{String(endpoint.method || 'GET')}</span>
+                <span className="min-w-0 flex-1 truncate text-text">{String(endpoint.name || endpoint.url || 'Request')}</span>
+                {endpoint.url && endpoint.name ? <span className="min-w-0 max-w-[45%] truncate font-mono text-micro text-text-mute">{String(endpoint.url)}</span> : null}
+              </li>
+            ))}
+          </ul>
+        </Block>
+      ) : null}
+
+      {requirements.length ? (
+        <Block title="Requirement coverage" count={requirements.length}>
+          <ul className="divide-y divide-line-soft overflow-hidden rounded-md border border-line">
+            {requirements.map((item, index) => {
+              const statusRaw = String(item.status || (item.covered ? 'covered' : 'gap')).toLowerCase();
+              const covered = item.covered === true || statusRaw === 'covered';
+              return (
+                <li key={String(index)} className="px-3 py-2">
+                  <div className="flex items-center gap-1.5">
+                    <Badge tone={covered ? 'ok' : statusRaw === 'partial' ? 'info' : 'warn'} dot={false}>{statusRaw}</Badge>
+                    {item.ref || item.requirement_id ? <span className="font-mono text-micro text-text-mute">{String(item.ref || item.requirement_id)}</span> : null}
+                  </div>
+                  <p className="mt-1 text-caption text-text">{textOf(item.statement || item.requirement || item.description)}</p>
+                  {textOf(item.note) ? <p className="mt-0.5 text-micro text-text-dim">{covered ? 'Evidence: ' : 'Gap: '}{textOf(item.note)}</p> : null}
+                </li>
+              );
+            })}
+          </ul>
+        </Block>
+      ) : null}
+
+      {questions.length ? (
+        <Block title="Clarifications" count={questions.length}>
+          <ul className="divide-y divide-line-soft overflow-hidden rounded-md border border-line">
+            {questions.map((entry, index) => {
+              const question = typeof entry === 'string' ? { question: entry } : recordOf(entry);
+              const id = String(question.id || 'question_' + String(index));
+              const answer = typeof answers[id] === 'string' ? String(answers[id]).trim() : '';
+              return (
+                <li key={id} className="px-3 py-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-micro text-text-mute">Q{index + 1}</span>
+                    <Badge tone={answer ? 'info' : 'warn'} dot={false}>{answer ? 'Answered' : 'Open'}</Badge>
+                  </div>
+                  <p className="mt-1 text-caption font-semibold text-text">{textOf(question.question || question.text)}</p>
+                  {textOf(question.why) ? <p className="mt-0.5 text-micro text-text-dim">{textOf(question.why)}</p> : null}
+                  {answer ? <p className="mt-1 border-l-2 border-ok pl-2 text-caption text-text-dim">{answer}</p> : null}
+                </li>
+              );
+            })}
+          </ul>
+        </Block>
+      ) : null}
+
+      {!business && !cases.length && !endpoints.length && !requirements.length && !questions.length ? (
+        <p className="text-caption text-text-mute">This record has no requirements, cases, or endpoints. The prompt and response tabs show what was sent.</p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Overview of a knowledge event: source, page drafts, proposals, and submission.
  *
- * @param props - Stream and selected record.
- * @returns Detail body for the modal.
+ * @param props - Full record.
+ * @returns Overview content.
+ */
+function KnowledgeOverview({ record }: { record: Record<string, unknown> }) {
+  const payload = recordOf(record.payload);
+  const merged = Object.keys(payload).length ? payload : record;
+  const summary = recordOf(record.summary);
+  const submission = recordOf(record.submission);
+  const pages = (listOf(summary.pages).length ? listOf(summary.pages) : listOf(merged.pages)).map(recordOf);
+  const proposals = (listOf(summary.proposals).length ? listOf(summary.proposals) : listOf(merged.proposals)).map(recordOf);
+  const source = textOf(merged.source_excerpt || merged.source_text || merged.original_source);
+
+  return (
+    <div className="flex flex-col gap-4">
+      {source ? <Block title="Source"><div className="rounded-md border border-line px-3 py-2"><Markdown content={source} /></div></Block> : null}
+      {pages.length ? (
+        <Block title="Pages" count={pages.length}>
+          <div className="flex flex-col gap-2">
+            {pages.map((page, index) => {
+              const diffs = listOf(page.section_diffs) as SectionDiff[];
+              return (
+                <div key={String(index)} className="rounded-md border border-line p-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <Badge tone="neutral" dot={false}>{String(page.scope_type || 'page')}</Badge>
+                    <span className="min-w-0 flex-1 truncate text-body-sm font-semibold text-text">{String(page.scope_name || page.name || 'Untitled page')}</span>
+                    {page.error ? <Badge tone="bad" dot={false}>failed</Badge> : null}
+                  </div>
+                  {page.error ? <p className="aa-wrap-anywhere mt-1 text-caption text-bad">{String(page.error)}</p> : null}
+                  {diffs.length ? <div className="mt-2"><DiffView sections={diffs} /></div> : null}
+                  {page.draft && !diffs.length ? <div className="mt-2"><Markdown content={String(page.draft)} /></div> : null}
+                </div>
+              );
+            })}
+          </div>
+        </Block>
+      ) : null}
+      {proposals.length ? (
+        <Block title="Fact proposals" count={proposals.length}>
+          <ul className="divide-y divide-line-soft overflow-hidden rounded-md border border-line">
+            {proposals.map((proposal, index) => (
+              <li key={String(index)} className="px-3 py-2">
+                <div className="flex items-center gap-1.5">
+                  {proposal.category ? <Badge tone="info" dot={false}>{String(proposal.category)}</Badge> : null}
+                  {proposal.scope_name ? <span className="text-micro text-text-mute">{String(proposal.scope_name)}</span> : null}
+                </div>
+                <p className="mt-1 text-caption text-text">{String(proposal.statement || proposal.title || proposal.content || '')}</p>
+                {proposal.source_quote ? <p className="aa-wrap-anywhere mt-1 border-l-2 border-line-accent pl-2 text-micro text-text-mute">{String(proposal.source_quote)}</p> : null}
+              </li>
+            ))}
+          </ul>
+        </Block>
+      ) : null}
+      {Object.keys(submission).length ? (
+        <Block title="Retained submission">
+          <pre className="aa-scroll aa-wrap-anywhere max-h-80 overflow-auto whitespace-pre-wrap rounded-md border border-line-soft bg-code-bg p-3 font-mono text-micro text-text">{prettyPayload(submission)}</pre>
+        </Block>
+      ) : null}
+      {!source && !pages.length && !proposals.length && !Object.keys(submission).length ? (
+        <p className="text-caption text-text-mute">This event recorded no source text, pages, or proposals.</p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Context a generation used: Knowledge Hub page versions, the effective
+ * context text, and the endpoint snapshot.
+ *
+ * @param props - Full record.
+ * @returns Context content, or null when the record has none.
+ */
+function GenerationContext({ record }: { record: Record<string, unknown> }) {
+  const hub = recordOf(record.knowledge_hub_context || record.project_brief_context);
+  const versions = listOf(hub.versions).map(recordOf);
+  const effective = textOf(record.effective_generation_context);
+  const snapshot = record.endpoint_snapshot;
+  return (
+    <div className="flex flex-col gap-4">
+      <Block title="Knowledge Hub pages used" count={versions.length}>
+        {versions.length ? (
+          <ul className="divide-y divide-line-soft overflow-hidden rounded-md border border-line">
+            {versions.map((version, index) => (
+              <li key={String(version.version_id || index)} className="flex items-center gap-2 px-3 py-1.5 text-caption">
+                <Badge tone="neutral" dot={false}>{String(version.scope_type || 'page')}</Badge>
+                <span className="min-w-0 flex-1 truncate text-text">{String(version.scope_name || 'Page')}</span>
+                {version.version_number ? <span className="shrink-0 font-mono text-micro text-text-mute">v{String(version.version_number)}</span> : null}
+              </li>
+            ))}
+          </ul>
+        ) : <p className="text-caption text-text-mute">No Hub pages were selected for this generation.</p>}
+      </Block>
+      {effective ? (
+        <Block title="Effective generation context">
+          <pre className="aa-scroll aa-wrap-anywhere max-h-80 overflow-auto whitespace-pre-wrap rounded-md border border-line-soft bg-code-bg p-3 font-mono text-micro text-text">{effective}</pre>
+        </Block>
+      ) : null}
+      {snapshot ? (
+        <Block title="Endpoint snapshot">
+          <pre className="aa-scroll aa-wrap-anywhere max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-line-soft bg-code-bg p-3 font-mono text-micro text-text">{prettyPayload(snapshot)}</pre>
+        </Block>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Show one activity record in the detail pane: a header with its status and
+ * model, then Overview, Prompt, Response, Context, and Raw tabs. Tabs with
+ * nothing to show are left out.
+ *
+ * @param props - Stream, full record (null while loading), and case lookup.
+ * @returns Detail pane element.
  */
 export default function ActivityDetail({
   stream,
   row,
+  loading,
+  caseById,
 }: {
   stream: ActivityStream;
-  row: Record<string, unknown>;
+  row: Record<string, unknown> | null;
+  loading: boolean;
+  caseById: Map<string, TestCase> | null;
 }) {
-  const [tab, setTab] = useState<'summary' | 'evidence' | 'prompt' | 'response' | 'raw'>('summary');
-  const summary = recordOf(row.summary);
-  const payload = recordOf(row.payload);
-  const submission = recordOf(row.submission);
-  const merged = Object.keys(payload).length > 0 ? payload : row;
+  const [tab, setTab] = useState<DetailTab>('overview');
+  const [shownId, setShownId] = useState<unknown>(row?.id);
 
-  const pages = listOf(summary.pages).length > 0 ? listOf(summary.pages) : listOf(merged.pages);
-  const proposals = listOf(summary.proposals).length > 0 ? listOf(summary.proposals) : listOf(merged.proposals);
-  const questions = listOf(merged.clarification_questions);
-  const answers = recordOf(merged.clarification_answers);
-  const endpoints = listOf(merged.endpoints);
-  const coverage = recordOf(merged.coverage_summary);
-  const requirements = listOf(coverage.requirements);
-  const promptContent = valueOrNA(merged.prompt_messages ?? merged.prompt ?? merged.request_prompt);
-  const responseContent = valueOrNA(
-    merged.raw_response ?? merged.response_text ?? merged.llm_response ?? merged.response,
+  // A different record opens on its overview.
+  if (row?.id !== shownId) {
+    setShownId(row?.id);
+    setTab('overview');
+  }
+
+  if (loading || !row) {
+    return (
+      <div className="flex flex-col gap-3 p-5" role="status" aria-label="Loading record">
+        <Skeleton className="h-6 w-1/2" />
+        <Skeleton className="h-4 w-1/3" />
+        <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-40 w-full" />
+      </div>
+    );
+  }
+
+  const payload = recordOf(row.payload);
+  const merged = stream === 'knowledge' && Object.keys(payload).length ? payload : row;
+  const summary = recordOf(row.summary);
+  const provider = recordOf(merged.provider_metadata);
+  const providerName = textOf(merged.provider || provider.provider);
+  const modelName = textOf(merged.model || provider.model);
+  const finish = textOf(merged.finish_reason || provider.finish_reason);
+  const prompt = textOf(merged.prompt_messages ?? merged.prompt ?? merged.request_prompt);
+  const response = textOf(merged.raw_response ?? merged.response_text ?? merged.llm_response ?? merged.response);
+  const error = textOf(merged.error || summary.error);
+  const status = rowStatus(stream, stream === 'generation' ? merged : row);
+  const created = String(row.created_at || row.timestamp || '');
+  const hasContext = stream === 'generation' && Boolean(
+    listOf(recordOf(merged.knowledge_hub_context || merged.project_brief_context).versions).length
+    || textOf(merged.effective_generation_context) || merged.endpoint_snapshot,
   );
 
-  const tabs = [
-    { id: 'summary', label: 'Summary' },
-    { id: 'evidence', label: 'Evidence' },
-    { id: 'prompt', label: 'LLM prompt' },
-    { id: 'response', label: 'Raw LLM response' },
+  const tabs: Array<{ id: DetailTab; label: string }> = [
+    { id: 'overview', label: 'Overview' },
+    ...(prompt ? [{ id: 'prompt' as const, label: 'Prompt' }] : []),
+    ...(response ? [{ id: 'response' as const, label: 'Response' }] : []),
+    ...(hasContext ? [{ id: 'context' as const, label: 'Context' }] : []),
     { id: 'raw', label: 'Raw JSON' },
-  ] as const;
+  ];
+  const activeTab = tabs.some((item) => item.id === tab) ? tab : 'overview';
 
-  const status = String(merged.status || (summary.error ? 'failed' : 'recorded'));
+  const menuItems: MenuItem[] = [
+    { label: 'Copy record ID', icon: 'copy', onSelect: () => void navigator.clipboard.writeText(String(row.id)).then(() => showToast('Record ID copied.', 'success')) },
+    { label: 'Copy link', icon: 'copy', onSelect: () => void navigator.clipboard.writeText(window.location.href).then(() => showToast('Link copied.', 'success')) },
+  ];
 
   return (
-    <div className="flex flex-col gap-2.5">
-      <Tabs
-        value={tab}
-        onChange={(next) => setTab(
-          next === 'evidence' || next === 'prompt' || next === 'response' || next === 'raw' ? next : 'summary',
-        )}
-        className="mb-1"
-        tabs={tabs.map((item) => ({ id: item.id, label: item.label }))}
-      />
-
-      {tab === 'summary' ? (
-        <div className="flex flex-col gap-3">
-          <Card className="p-3">
-            <div className="flex flex-wrap items-center gap-2 mb-3">
-              {stream === 'generation' ? (
-                <>
-                  <Badge tone={status === 'failed' ? 'bad' : merged.superseded_by_activity_id ? 'warn' : 'ok'}>
-                    {merged.superseded_by_activity_id ? 'superseded' : status}
-                  </Badge>
-                  <Badge tone="neutral" dot={false}>
-                    {String(merged.mode || merged.action || 'generation')}
-                  </Badge>
-                </>
-              ) : (
-                <>
-                  <Badge tone={summary.error ? 'bad' : summary.status === 'succeeded' ? 'ok' : 'neutral'}>
-                    {String(summary.status || (summary.error ? 'failed' : 'recorded'))}
-                  </Badge>
-                  <Badge tone="neutral" dot={false}>
-                    {String(row.event_type || 'event').replace(/_/g, ' ')}
-                  </Badge>
-                  {row.source_type ? (
-                    <Badge tone="info" dot={false}>{String(row.source_type)}</Badge>
-                  ) : null}
-                </>
-              )}
-              <span className="ml-auto font-mono text-micro text-text-mute">
-                {formatTimestamp(String(row.created_at || row.timestamp || ''))}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-              <Line label="Project" value={merged.project_name || merged.project_id} />
-              <Line label="Provider" value={merged.provider} />
-              <Line label="Model" value={merged.model} />
-              <Line label="Finish" value={merged.finish_reason} />
-              <Line label="Source" value={row.source_name} />
-              <Line label="Revision" value={merged.revision_id} />
-            </div>
-
-            <div className="mt-3 pt-3 border-t border-line-soft flex flex-wrap gap-x-4 gap-y-2">
-              {stream === 'generation' ? (
-                <>
-                  <Line label="Generated ids" value={listOf(merged.generated_case_ids).length} />
-                  <Line label="Archived ids" value={listOf(merged.archived_case_ids).length} />
-                </>
-              ) : (
-                <>
-                  <Line label="Pages" value={summary.page_count} />
-                  <Line label="Proposals" value={summary.proposal_count} />
-                </>
-              )}
-            </div>
-          </Card>
-
-          {merged.finish_reason === 'length' && (
-            <Notice tone="warn">
-              The provider stopped at its configured output-token limit, so this response is truncated.
-            </Notice>
-          )}
-          {summary.error ? <Notice tone="bad" inline>{String(summary.error)}</Notice> : null}
-          {merged.error ? <Notice tone="bad" inline>{String(merged.error)}</Notice> : null}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <header className="shrink-0 border-b border-line bg-panel px-5 pt-3">
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-title font-bold text-text">{rowTitle(stream, merged === row ? row : { ...row, ...merged })}</h2>
+            <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-text-mute">
+              <Badge tone={status.tone}>{status.label}</Badge>
+              <span title={created}>{formatTimestamp(created)}</span>
+              {providerName || modelName ? <span className="whitespace-nowrap">{[providerName, modelName].filter(Boolean).join(' · ')}</span> : null}
+              {stream === 'knowledge' && row.source_name ? <span className="min-w-0 truncate">{String(row.source_name)}</span> : null}
+            </p>
+          </div>
+          <Menu label="Record actions" items={menuItems} />
         </div>
-      ) : null}
+        <Tabs value={activeTab} onChange={(next) => setTab(next as DetailTab)} className="-mx-5 mt-2 border-b-0 px-4" tabs={tabs} />
+      </header>
 
-      {tab === 'evidence' ? (
-        <div className="flex flex-col gap-2.5">
-          {stream === 'generation' ? (
-            <>
-              <SectionCard title="Run requirements">
-                <Markdown content={valueOrNA(merged.run_business_requirements)} />
-              </SectionCard>
-              <SectionCard title="Business requirements">
-                <Markdown content={valueOrNA(merged.business_requirements)} />
-              </SectionCard>
-              <SectionCard title="Generation requirements">
-                <Markdown content={valueOrNA(merged.generation_requirements)} />
-              </SectionCard>
-
-              {endpoints.length > 0 ? (
-                <SectionCard title="Endpoints used">
-                  <Card className="divide-y divide-line-soft p-0 border-0 bg-transparent">
-                    {endpoints.map((entry, index) => {
-                      const endpoint = recordOf(entry);
-                      return (
-                        <div key={String(index)} className="flex flex-wrap items-center gap-1.5 px-2 py-1.5">
-                          <Badge tone="accent" dot={false}>
-                            {String(endpoint.method || 'GET')}
-                          </Badge>
-                          <span className="min-w-0 flex-1 truncate text-caption text-text">
-                            {String(endpoint.name || endpoint.url || 'request')}
-                          </span>
-                          <span className="text-micro text-text-mute">
-                            {valueOrNA(endpoint.collection_name)}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </Card>
-                </SectionCard>
-              ) : null}
-
-              {requirements.length > 0 ? (
-                <SectionCard title="Requirement coverage">
-                  <Card className="divide-y divide-line-soft p-0 border-0 bg-transparent">
-                    {requirements.map((entry, index) => {
-                      const item = recordOf(entry);
-                      const statusRaw = String(item.status || (item.covered ? 'covered' : 'gap')).toLowerCase();
-                      const isCovered = item.covered === true || statusRaw === 'covered';
-                      const tone = isCovered ? 'ok' : statusRaw === 'partial' ? 'info' : 'warn';
-                      const refLabel = item.ref || item.requirement_id;
-                      const reqText = item.statement || item.requirement || item.description;
-                      const detail = item.note;
-                      return (
-                        <div key={String(index)} className="border-b border-line-soft px-3 py-2.5 last:border-b-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge tone={tone} dot={false}>
-                              {statusRaw}
-                            </Badge>
-                            {refLabel ? (
-                              <span className="font-mono text-micro text-text-mute">
-                                {valueOrNA(refLabel)}
-                              </span>
-                            ) : null}
-                          </div>
-                          <p className="mt-1.5 text-caption font-medium leading-relaxed text-text">
-                            {valueOrNA(reqText)}
-                          </p>
-                          <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-micro leading-relaxed">
-                            <span className="font-semibold uppercase tracking-wide text-text-mute">
-                              {isCovered ? 'Evidence' : 'Gap detail'}
-                            </span>
-                            <span className="aa-wrap-anywhere text-text-dim">{valueOrNA(detail)}</span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </Card>
-                </SectionCard>
-              ) : null}
-
-              {questions.length > 0 ? (
-                <SectionCard title="Clarifications">
-                  <Card className="divide-y divide-line-soft p-0 border-0 bg-transparent">
-                    {questions.map((entry, index) => {
-                      const isText = typeof entry === 'string';
-                      const question = isText ? {} : recordOf(entry);
-                      const id = String((!isText && question.id) || 'question_' + String(index));
-                      const questionText = isText ? entry : (question.question || question.text);
-                      const answer = typeof answers[id] === 'string' ? String(answers[id]) : '';
-                      return (
-                        <div key={id} className="border-b border-line-soft px-3 py-2.5 last:border-b-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono text-micro font-semibold uppercase tracking-wide text-text-mute">
-                              {'Question ' + String(index + 1)}
-                            </span>
-                            <Badge tone={answer.trim() ? 'info' : 'warn'} dot={false}>
-                              {answer.trim() ? 'Answered' : 'Open'}
-                            </Badge>
-                          </div>
-                          <p className="mt-1.5 text-caption font-semibold leading-relaxed text-text">
-                            {valueOrNA(questionText)}
-                          </p>
-                          <div className="mt-1 grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 text-micro leading-relaxed">
-                            {!isText && question.why ? (
-                              <>
-                                <span className="font-semibold uppercase tracking-wide text-text-mute">Context</span>
-                                <span className="aa-wrap-anywhere text-text-dim">{valueOrNA(question.why)}</span>
-                              </>
-                            ) : null}
-                            <span className="font-semibold uppercase tracking-wide text-text-mute">Answer</span>
-                            <span className={cx('aa-wrap-anywhere', answer.trim() ? 'text-ok' : 'text-text-mute')}>
-                              {valueOrNA(answer)}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </Card>
-                </SectionCard>
-              ) : null}
-
-            </>
-          ) : (
-            <>
-              <SectionCard title="Source">
-                <Markdown content={valueOrNA(merged.source_excerpt || merged.source_text || merged.original_source)} />
-              </SectionCard>
-
-              {pages.length > 0 ? (
-                <SectionCard title="Page drafts">
-                  {pages.map((entry, index) => {
-                    const page = recordOf(entry);
-                    const diffs = listOf(page.section_diffs) as SectionDiff[];
-                    return (
-                      <div key={String(index)} className="rounded border border-line bg-panel-alt p-2 mb-2 last:mb-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge tone="neutral" dot={false}>{String(page.scope_type || 'page')}</Badge>
-                          <span className="min-w-0 flex-1 truncate text-body-sm font-semibold text-text">
-                            {String(page.scope_name || page.name || 'Untitled page')}
-                          </span>
-                          {page.error ? <Badge tone="bad" dot={false}>failed</Badge> : null}
-                        </div>
-                        {page.error ? (
-                          <p className="aa-wrap-anywhere mt-1 text-caption text-bad">{String(page.error)}</p>
-                        ) : null}
-                        {diffs.length > 0 ? (
-                          <div className="mt-1.5"><DiffView sections={diffs} /></div>
-                        ) : null}
-                        {page.draft ? (
-                          <div className="mt-1.5"><Markdown content={String(page.draft)} /></div>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </SectionCard>
-              ) : null}
-
-              {proposals.length > 0 ? (
-                <SectionCard title="Fact proposals">
-                  {proposals.map((entry, index) => {
-                    const proposal = recordOf(entry);
-                    const evidence = listOf(proposal.evidence).length;
-                    return (
-                      <div key={String(index)} className="rounded border border-line-soft bg-panel-alt px-2 py-1.5 mb-2 last:mb-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {proposal.category ? (
-                            <Badge tone="info" dot={false}>{String(proposal.category)}</Badge>
-                          ) : null}
-                          {proposal.scope_name ? (
-                            <span className="text-micro text-text-mute">{String(proposal.scope_name)}</span>
-                          ) : null}
-                          {evidence > 0 ? (
-                            <span className="ml-auto text-micro text-text-mute">
-                              {String(evidence) + ' evidence'}{evidence === 1 ? '' : 's'}
-                            </span>
-                          ) : null}
-                        </div>
-                        <p className="mt-1 text-body-sm text-text">
-                          {String(proposal.statement || proposal.title || proposal.content || '')}
-                        </p>
-                        {proposal.source_quote ? (
-                          <p className="aa-wrap-anywhere mt-1 border-l-2 border-line-accent pl-2 text-caption text-text-mute">
-                            {String(proposal.source_quote)}
-                          </p>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </SectionCard>
-              ) : null}
-
-              {Object.keys(submission).length > 0 ? (
-                <SectionCard title="Retained submission">
-                  <Markdown content={prettyPayload(submission)} />
-                </SectionCard>
-              ) : null}
-            </>
-          )}
-        </div>
-      ) : null}
-
-      {tab === 'prompt' ? (
-        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-3 font-mono text-micro leading-relaxed text-text">
-          {promptContent}
-        </pre>
-      ) : null}
-
-      {tab === 'response' ? (
-        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-3 font-mono text-micro leading-relaxed text-text">
-          {responseContent}
-        </pre>
-      ) : null}
-
-      {tab === 'raw' ? (
-        <pre className="aa-scroll aa-wrap-anywhere max-h-[60vh] overflow-auto rounded border border-line-soft bg-code-bg p-2.5 font-mono text-micro text-text">
-          {prettyPayload(row)}
-        </pre>
-      ) : null}
+      <div className={cx('aa-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4', (activeTab === 'prompt' || activeTab === 'response' || activeTab === 'raw') && 'flex flex-col')}>
+        {activeTab === 'overview' ? (
+          <div className="flex flex-col gap-4">
+            {error ? <Notice tone="bad" inline>{error}</Notice> : null}
+            {finish === 'length' || finish === 'max_tokens' ? (
+              <Notice tone="warn" inline>The provider stopped at its output-token limit, so the response is truncated.</Notice>
+            ) : null}
+            {stream === 'generation' ? (
+              <Facts items={[
+                ['Mode', merged.mode || merged.action],
+                ['Project', merged.project_name],
+                ['Release', merged.release_label || merged.revision_label],
+                ['Finish', finish],
+                ['Generated', caseCount(listOf(merged.generated_case_ids).length)],
+                ['Archived', caseCount(listOf(merged.archived_case_ids).length)],
+                ['Replaced by', merged.superseded_by_activity_id],
+              ]}
+              />
+            ) : (
+              <Facts items={[
+                ['Event', String(row.event_type || '').replace(/_/g, ' ')],
+                ['Source', row.source_name],
+                ['Source type', row.source_type],
+                ['Pages', summary.page_count],
+                ['Proposals', summary.proposal_count],
+                ['Finish', finish],
+              ]}
+              />
+            )}
+            {stream === 'generation' ? <GenerationOverview record={merged} caseById={caseById} /> : <KnowledgeOverview record={row} />}
+          </div>
+        ) : null}
+        {activeTab === 'prompt' ? <CodeBlock text={prompt} label="Prompt" /> : null}
+        {activeTab === 'response' ? <CodeBlock text={response} label="Response" /> : null}
+        {activeTab === 'context' ? <GenerationContext record={merged} /> : null}
+        {activeTab === 'raw' ? <CodeBlock text={prettyPayload(row)} label="Record" /> : null}
+      </div>
     </div>
   );
 }

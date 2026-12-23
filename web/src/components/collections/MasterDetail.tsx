@@ -40,7 +40,7 @@ export function useSplitLayout(): boolean {
  * @param onMove - Called with each pointer move.
  * @returns Pointer-down handler to spread on the drag handle.
  */
-function useDrag(onMove: (event: PointerEvent) => void) {
+export function useDrag(onMove: (event: PointerEvent) => void) {
   const moveRef = useRef(onMove);
   useEffect(() => {
     moveRef.current = onMove;

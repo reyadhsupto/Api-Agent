@@ -91,6 +91,7 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
       '/workspace/bugs',
       '/workspace/rtm',
       '/workspace/runs',
+      '/workspace/activity',
     ].some((route) => pathname === route || pathname.startsWith(route + '/'));
     setIsLoadingTestCases(needsQualityData);
     setIsLoadingProject(true);

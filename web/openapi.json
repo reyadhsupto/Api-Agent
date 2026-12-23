@@ -855,7 +855,7 @@
     "/api/v1/projects/{project_id}/generation-activity": {
       "get": {
         "summary": "Get Generation Activity",
-        "description": "List recent generation actions for a project with pagination.\n\nArgs:\n    project_id (str): The project ID.\n    limit (int): Maximum number of records to return (default 100).\n    offset (int): Number of records to skip (default 0).\n    view (str): ``full`` (default) returns complete records with prompts,\n        responses, and context snapshots. ``summary`` returns only the\n        fields needed to list and choose actions, which is far smaller.\n\nReturns:\n    dict: {\"activities\": list, \"total\": int, \"limit\": int, \"offset\": int}\n\nRaises:\n    HTTPException: 404 for an unknown project; 422 for an unknown view.",
+        "description": "List recent generation actions for a project with pagination and filters.\n\nArgs:\n    project_id (str): The project ID.\n    limit (int): Maximum number of records to return (default 100).\n    offset (int): Number of records to skip (default 0).\n    view (str): ``full`` (default) returns complete records with prompts,\n        responses, and context snapshots. ``summary`` returns only the\n        fields needed to list and choose actions, which is far smaller.\n    status (str | None): Optional ``succeeded``, ``failed`` or ``superseded``.\n    mode (str | None): Optional generation mode, such as ``flow``.\n    q (str | None): Optional case-insensitive search over requirements,\n        release and revision labels, mode, and error (first 200 characters).\n\nReturns:\n    dict: {\"activities\": list, \"total\": int, \"limit\": int, \"offset\": int,\n    \"modes\": list}. ``total`` counts the filtered records; ``modes`` lists\n    every mode the project has recorded, for a filter menu.\n\nRaises:\n    HTTPException: 404 for an unknown project; 422 for an unknown view or status.",
         "operationId": "get_generation_activity_api_v1_projects__project_id__generation_activity_get",
         "parameters": [
           {
@@ -895,6 +895,54 @@
               "type": "string",
               "default": "full",
               "title": "View"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mode"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
             }
           }
         ],
@@ -2479,7 +2527,7 @@
     "/api/v1/projects/{project_id}/knowledge/activity": {
       "get": {
         "summary": "List Project Knowledge Activity",
-        "description": "Return a paged summary of extraction and Knowledge Hub events.",
+        "description": "Return a paged summary of extraction and Knowledge Hub events.\n\nArgs:\n    project_id: The project ID.\n    limit: Page size, 1 to 100.\n    offset: Number of events to skip.\n    group: Optional event group: drafts, saves, pages, or extraction.\n    status: Optional completed, draft_ready, or failed.\n    q: Optional search over source and page names (first 200 characters).\n\nReturns:\n    ``{\"events\", \"total\", \"limit\", \"offset\"}``; ``total`` counts the filtered events.\n\nRaises:\n    HTTPException: 404 for an unknown project; 422 for an unknown group or status.",
         "operationId": "list_project_knowledge_activity_api_v1_projects__project_id__knowledge_activity_get",
         "parameters": [
           {
@@ -2512,6 +2560,54 @@
               "minimum": 0,
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
             }
           }
         ],
@@ -7658,7 +7754,7 @@
       },
       "delete": {
         "summary": "Clear Test Cases",
-        "description": "Clear saved test cases and their execution history from a project.",
+        "description": "Clear saved test cases and their execution history from a project.\n\nSuites, Test Plans and requirements are emptied of the deleted cases, and\nbugs keep a note of them, so no record points at a missing case.",
         "operationId": "clear_test_cases_api_v1_projects__project_id__test_cases_delete",
         "parameters": [
           {

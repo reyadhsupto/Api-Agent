@@ -772,7 +772,7 @@ export default function TestCasesPage() {
             </section>
           </div>
         </div>
-        <p className="mt-2 text-caption text-text-mute">Revision and collection records remain; only these cases and their execution history are deleted.</p>
+        <p className="mt-2 text-caption text-text-mute">Revision and collection records remain. The cases are also removed from suites, Test Plans and requirements; bugs keep a note of them.</p>
       </Modal>
 
       <CascadeDeleteDialog projectId={projectId} target={cascadeTarget} onClose={() => setCascadeTarget(null)} onDeleted={afterCascadeDelete} />
@@ -780,7 +780,7 @@ export default function TestCasesPage() {
       <Modal
         open={deleteAllOpen}
         title="Delete all test cases?"
-        description="This permanently removes the project’s test cases and execution history. Revision and test collection records remain, but their associated cases will be removed."
+        description="This permanently removes the project’s test cases and execution history, and empties suites, Test Plans and requirement links. Revision and test collection records remain, and bugs keep a note of the deleted cases."
         onClose={() => { if (!busy) setDeleteAllOpen(false); }}
         footer={(
           <>

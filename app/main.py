@@ -105,7 +105,10 @@ from app.executor import (
 )
 # Load environment variables from .env file
 load_dotenv()
-from app.storage import Database
+from app.storage import (
+    ACTIVITY_SEARCH_MAX_CHARS, GENERATION_ACTIVITY_STATUSES, KNOWLEDGE_ACTIVITY_GROUPS,
+    KNOWLEDGE_ACTIVITY_STATUSES, Database,
+)
 from app.outbound import OutboundBlocked, guarded_request, read_body, validate_outbound_url
 from app.quota import LLMQuotaExceeded, reset_current_user as reset_llm_quota_user, set_current_user as set_llm_quota_user
 
@@ -1946,8 +1949,11 @@ def api_health() -> dict:
 
 
 @app.get("/api/v1/projects/{project_id}/generation-activity")
-def get_generation_activity(project_id: str, limit: int = 100, offset: int = 0, view: str = "full") -> dict:
-    """List recent generation actions for a project with pagination.
+def get_generation_activity(
+    project_id: str, limit: int = 100, offset: int = 0, view: str = "full",
+    status: str | None = None, mode: str | None = None, q: str | None = None,
+) -> dict:
+    """List recent generation actions for a project with pagination and filters.
 
     Args:
         project_id (str): The project ID.
@@ -1956,30 +1962,46 @@ def get_generation_activity(project_id: str, limit: int = 100, offset: int = 0, 
         view (str): ``full`` (default) returns complete records with prompts,
             responses, and context snapshots. ``summary`` returns only the
             fields needed to list and choose actions, which is far smaller.
+        status (str | None): Optional ``succeeded``, ``failed`` or ``superseded``.
+        mode (str | None): Optional generation mode, such as ``flow``.
+        q (str | None): Optional case-insensitive search over requirements,
+            release and revision labels, mode, and error (first 200 characters).
 
     Returns:
-        dict: {"activities": list, "total": int, "limit": int, "offset": int}
+        dict: {"activities": list, "total": int, "limit": int, "offset": int,
+        "modes": list}. ``total`` counts the filtered records; ``modes`` lists
+        every mode the project has recorded, for a filter menu.
 
     Raises:
-        HTTPException: 404 for an unknown project; 422 for an unknown view.
+        HTTPException: 404 for an unknown project; 422 for an unknown view or status.
     """
     if view not in {"full", "summary"}:
         raise HTTPException(status_code=422, detail="view must be full or summary")
+    if status and status not in GENERATION_ACTIVITY_STATUSES:
+        raise HTTPException(status_code=422, detail="status must be succeeded, failed, or superseded")
+    filters = {key: value for key, value in {
+        "status": status, "mode": (mode or "").strip(),
+        "q": (q or "").strip()[:ACTIVITY_SEARCH_MAX_CHARS],
+    }.items() if value}
+    # Doubles in older tests take no filter argument, so it is passed only when set.
+    extra = {"filters": filters} if filters else {}
     if view == "summary":
-        all_records = database.list_generation_activity_summaries(project_id, limit, offset)
+        all_records = database.list_generation_activity_summaries(project_id, limit, offset, **extra)
     else:
-        all_records = database.list_generation_activity(project_id, limit, offset)
+        all_records = database.list_generation_activity(project_id, limit, offset, **extra)
     if all_records is None:
         raise HTTPException(status_code=404, detail="Project not found")
     # The list route is paged; its length describes the page, not the history.
-    total_records = database.count_generation_activity(project_id)
+    total_records = database.count_generation_activity(project_id, **extra)
     if total_records is None:
         total_records = len(all_records)
+    list_modes = getattr(database, "list_generation_activity_modes", None)
     return {
         "activities": all_records,
         "total": total_records,
         "limit": limit,
         "offset": offset,
+        "modes": list_modes(project_id) if callable(list_modes) else [],
     }
 
 
@@ -2875,9 +2897,35 @@ def get_project_knowledge_ledger(project_id: str) -> dict:
 def list_project_knowledge_activity(
     project_id: str, limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    group: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    q: str | None = Query(default=None),
 ) -> dict:
-    """Return a paged summary of extraction and Knowledge Hub events."""
-    result = database.list_knowledge_activity(project_id, limit, offset)
+    """Return a paged summary of extraction and Knowledge Hub events.
+
+    Args:
+        project_id: The project ID.
+        limit: Page size, 1 to 100.
+        offset: Number of events to skip.
+        group: Optional event group: drafts, saves, pages, or extraction.
+        status: Optional completed, draft_ready, or failed.
+        q: Optional search over source and page names (first 200 characters).
+
+    Returns:
+        ``{"events", "total", "limit", "offset"}``; ``total`` counts the filtered events.
+
+    Raises:
+        HTTPException: 404 for an unknown project; 422 for an unknown group or status.
+    """
+    if group and group not in KNOWLEDGE_ACTIVITY_GROUPS:
+        raise HTTPException(status_code=422, detail="group must be drafts, saves, pages, or extraction")
+    if status and status not in KNOWLEDGE_ACTIVITY_STATUSES:
+        raise HTTPException(status_code=422, detail="status must be completed, draft_ready, or failed")
+    filters = {key: value for key, value in {
+        "group": group, "status": status, "q": (q or "").strip()[:ACTIVITY_SEARCH_MAX_CHARS],
+    }.items() if value}
+    extra = {"filters": filters} if filters else {}
+    result = database.list_knowledge_activity(project_id, limit, offset, **extra)
     if result is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return result
@@ -4836,6 +4884,8 @@ def save_workspace_record(project_id: str, record_type: str, request: dict, http
     field = name_fields[record_type]
     if not str(request.get(field) or "").strip():
         raise HTTPException(status_code=422, detail=f"{field} is required")
+    if record_type in {"requirements", "test-plans"}:
+        _require_saved_cases(project_id, request.get("case_ids"))
     if record_type == "requirements":
         request = {**request, "status": request.get("status") or "active"}
     elif record_type == "bug-reports":
@@ -4872,6 +4922,27 @@ def save_workspace_record(project_id: str, record_type: str, request: dict, http
     if saved is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return saved
+
+
+def _require_saved_cases(project_id: str, case_ids) -> None:
+    """Reject a Test Plan or requirement that lists cases the project no longer has.
+
+    A page left open while someone deletes a case would otherwise save the
+    deleted ID back, and a run started from that plan would then fail.
+    """
+    if case_ids is None:
+        return
+    if not isinstance(case_ids, list) or not all(isinstance(item, str) for item in case_ids):
+        raise HTTPException(status_code=422, detail="case_ids must be a list of test-case ID strings.")
+    existing = getattr(database, "existing_test_case_ids", None)
+    if not case_ids or not callable(existing):
+        return
+    missing = set(case_ids) - existing(project_id, case_ids)
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{len(missing)} linked test case(s) no longer exist. Reload the page and save again.",
+        )
 
 
 @app.delete("/api/v1/projects/{project_id}/workspace-records/{record_type}/{record_id}")
@@ -7087,10 +7158,36 @@ def export_test_cases(
 
 @app.delete("/api/v1/projects/{project_id}/test-cases")
 def clear_test_cases(project_id: str) -> dict:
-    """Clear saved test cases and their execution history from a project."""
-    if not database.clear_test_cases(project_id):
+    """Clear saved test cases and their execution history from a project.
+
+    Suites, Test Plans and requirements are emptied of the deleted cases, and
+    bugs keep a note of them, so no record points at a missing case.
+    """
+    project = _load_project(project_id, "test_cases")
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    cases = project.get("test_cases", [])
+    if _delete_cases_with_references(project_id, cases) is None and not database.clear_test_cases(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     return {"message": "Test cases cleared"}
+
+
+def _delete_cases_with_references(project_id: str, cases: list[dict]) -> int | None:
+    """Delete cases and trim them from suites, Test Plans, requirements and bugs.
+
+    Revisions keep their records, as the delete dialogs promise. Returns the
+    number of deleted cases, or None when the storage has no cascade delete
+    (older test doubles), so the caller can fall back to a plain delete.
+    """
+    cascade = getattr(database, "cascade_delete_cases", None)
+    if not callable(cascade):
+        return None
+    ids = [str(item.get("id")) for item in cases if item.get("id")]
+    names = {str(item.get("id")): str(item.get("name") or "Untitled case") for item in cases if item.get("id")}
+    result = cascade(project_id, ids, case_names=names, drop_empty_revisions=False)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return int(result.get("cases", 0))
 
 
 @app.post("/api/v1/projects/{project_id}/test-cases/bulk-delete")
@@ -7110,7 +7207,9 @@ def delete_selected_test_cases(project_id: str, request: TestCaseBulkDeleteReque
             detail="Historical revision cases are read-only. Deselect them before deleting selected cases.",
         )
     try:
-        deleted_count = database.delete_test_cases(project_id, selected_ids)
+        deleted_count = _delete_cases_with_references(project_id, [cases_by_id[case_id] for case_id in selected_ids])
+        if deleted_count is None:
+            deleted_count = database.delete_test_cases(project_id, selected_ids)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if deleted_count is None:
@@ -7141,7 +7240,8 @@ def delete_test_case(project_id: str, test_case_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Test case not found")
     if _is_historical_revision_case(project, test_case):
         raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
-    database.delete_test_case(project_id, test_case_id)
+    if _delete_cases_with_references(project_id, [test_case]) is None:
+        database.delete_test_case(project_id, test_case_id)
     return {"message": "Test case deleted"}
 
 
