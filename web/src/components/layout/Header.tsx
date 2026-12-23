@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 
 import Icon from '@/components/ui/Icon';
 import { Badge, cx } from '@/components/ui/primitives';
@@ -10,6 +10,7 @@ import { useProject } from '@/context/ProjectContext';
 import { useSession } from '@/context/AuthContext';
 import ThemeToggle from './ThemeToggle';
 import { WORKSPACE_MODULES } from '@/lib/navigation';
+import { signOut } from '@/lib/session';
 
 const LINKS = WORKSPACE_MODULES;
 
@@ -34,7 +35,6 @@ function userInitials(username: string): string {
  */
 export default function Header() {
   const pathname = usePathname();
-  const router = useRouter();
   const { project } = useProject();
   const { identity } = useSession();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -76,10 +76,9 @@ export default function Header() {
                 ? 'Requirements Traceability'
           : 'Workspace';
 
-  const signOut = async () => {
+  const handleSignOut = async () => {
     setMenuOpen(false);
-    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
-    router.replace('/login');
+    await signOut();
   };
 
   return (
@@ -159,7 +158,7 @@ export default function Header() {
                     <button
                       type="button"
                       role="menuitem"
-                      onClick={() => void signOut()}
+                      onClick={() => void handleSignOut()}
                       className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-body-sm text-bad hover:bg-hover"
                     >
                       <Icon name="close" size={13} />

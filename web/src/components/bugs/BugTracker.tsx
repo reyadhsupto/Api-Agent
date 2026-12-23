@@ -14,6 +14,7 @@ import { showToast } from '@/components/ui/toast';
 import { useSession } from '@/context/AuthContext';
 import { useProject } from '@/context/ProjectContext';
 import { api } from '@/lib/api';
+import { fetchCaseStatuses } from '@/lib/testcases';
 import {
   BUG_PRIORITIES, BUG_SEVERITIES, STATUS_GROUPS, STATUSES_NEEDING_NOTE, bugLastActivity, bugStatusTone, commentOnBug,
   createBug, deleteBug, isBugClosed, listBugs, listMembers, priorityTone, severityTone, shortAge, updateBug,
@@ -100,15 +101,9 @@ export default function BugTracker() {
       .catch(() => undefined);
     api.get<Array<{ id: string; name: string }>>(`/api/v1/projects/${projectId}/workspace-records/test-case-collections`)
       .then((items) => { if (live) setTestCollections(Array.isArray(items) ? items : []); }).catch(() => undefined);
-    api.get<{ executions: Array<Record<string, unknown>> }>(`/api/v1/projects/${projectId}/executions?limit=5000`)
-      .then((result) => {
-        if (!live) return;
-        const latest: Record<string, string> = {};
-        (Array.isArray(result.executions) ? result.executions : []).forEach((item) => {
-          if (typeof item.test_case_id === 'string' && typeof item.status === 'string') latest[item.test_case_id] = item.status;
-        });
-        setLatestStatus(latest);
-      }).catch(() => undefined);
+    fetchCaseStatuses(projectId)
+      .then((latest) => { if (live) setLatestStatus(latest); })
+      .catch(() => undefined);
     return () => { live = false; };
   }, [projectId, isLoading, isLoadingProject, refresh]);
 

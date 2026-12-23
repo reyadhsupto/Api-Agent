@@ -103,6 +103,195 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+GENERATION_ACTIVITY_STATUSES = ("succeeded", "failed", "superseded")
+KNOWLEDGE_ACTIVITY_TYPES = (
+    "extracted", "extraction_failed", "hub_page_created",
+    "hub_feature_services_updated", "hub_draft_prepared",
+    "hub_draft_failed", "hub_rollup_draft_prepared", "hub_rollup_draft_failed",
+    "hub_update_saved", "hub_version_restored",
+)
+# Knowledge Activity filter groups; each is a fixed subset of the allowlist above.
+KNOWLEDGE_ACTIVITY_GROUPS = {
+    "drafts": ("hub_draft_prepared", "hub_draft_failed", "hub_rollup_draft_prepared", "hub_rollup_draft_failed"),
+    "saves": ("hub_update_saved", "hub_version_restored"),
+    "pages": ("hub_page_created", "hub_feature_services_updated"),
+    "extraction": ("extracted", "extraction_failed"),
+}
+KNOWLEDGE_ACTIVITY_STATUSES = ("completed", "draft_ready", "failed")
+ACTIVITY_SEARCH_MAX_CHARS = 200
+
+
+def _like_pattern(text: str) -> str:
+    """Return a contains-pattern for ILIKE with the LIKE wildcards escaped.
+
+    Args:
+        text: The user's search text.
+
+    Returns:
+        ``%text%`` with backslash, percent and underscore escaped by a backslash,
+        for use with ``ESCAPE '\\'``.
+    """
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def generation_activity_filter_sql(filters: dict | None, column: str = "payload_json") -> tuple[str, list]:
+    """Build the optional WHERE conditions for listing generation activity.
+
+    Every value is passed as a parameter; only fixed SQL text is concatenated.
+
+    Args:
+        filters: Optional ``status`` (succeeded, failed, superseded), ``mode`` and
+            ``q`` (case-insensitive search over requirements, labels, mode and error).
+        column: The generation_activity JSON column expression.
+
+    Returns:
+        A string of `` AND ...`` conditions (empty when nothing is filtered) and
+        its parameters in order.
+    """
+    filters = filters or {}
+    payload = f"({column})::jsonb"
+    superseded = f"COALESCE({payload}->>'superseded_by_activity_id', '') <> ''"
+    clauses: list[str] = []
+    params: list = []
+    status = str(filters.get("status") or "").strip()
+    if status == "superseded":
+        clauses.append(superseded)
+    elif status in ("succeeded", "failed"):
+        clauses.append(f"{payload}->>'status' = ?")
+        params.append(status)
+        if status == "succeeded":
+            clauses.append(f"NOT ({superseded})")
+    mode = str(filters.get("mode") or "").strip()
+    if mode:
+        clauses.append(f"{payload}->>'mode' = ?")
+        params.append(mode)
+    query = str(filters.get("q") or "").strip()[:ACTIVITY_SEARCH_MAX_CHARS]
+    if query:
+        clauses.append(
+            f"concat_ws(' ', {payload}->>'business_requirements', {payload}->>'release_label', "
+            f"{payload}->>'revision_label', {payload}->>'mode', {payload}->>'error') ILIKE ? ESCAPE '\\'"
+        )
+        params.append(_like_pattern(query))
+    return "".join(f" AND {clause}" for clause in clauses), params
+
+
+def knowledge_activity_filter_sql(filters: dict | None) -> tuple[str, list]:
+    """Build the event-type list and optional conditions for Knowledge Activity.
+
+    Args:
+        filters: Optional ``group`` (a key of KNOWLEDGE_ACTIVITY_GROUPS),
+            ``status`` (completed, draft_ready, failed) and ``q`` (source name,
+            source type, and page, scope or feature names).
+
+    Returns:
+        A string of `` AND ...`` conditions for alias ``e`` (events) and ``s``
+        (submissions), always including the event-type allowlist, and its
+        parameters in order.
+    """
+    filters = filters or {}
+    group = str(filters.get("group") or "").strip()
+    types = KNOWLEDGE_ACTIVITY_GROUPS.get(group, KNOWLEDGE_ACTIVITY_TYPES)
+    clauses = [f"e.event_type IN ({','.join('?' for _ in types)})"]
+    params: list = list(types)
+    payload = "(CASE WHEN jsonb_typeof(e.payload_json::jsonb)='object' THEN e.payload_json::jsonb ELSE '{}'::jsonb END)"
+    failed = f"(e.event_type LIKE ? OR COALESCE({payload}->>'error', '') <> '')"
+    status = str(filters.get("status") or "").strip()
+    if status == "failed":
+        clauses.append(failed)
+        params.append("%\\_failed")
+    elif status == "draft_ready":
+        clauses.append(f"e.event_type IN (?, ?) AND NOT {failed}")
+        params.extend(["hub_draft_prepared", "hub_rollup_draft_prepared", "%\\_failed"])
+    elif status == "completed":
+        clauses.append(f"e.event_type NOT IN (?, ?) AND NOT {failed}")
+        params.extend(["hub_draft_prepared", "hub_rollup_draft_prepared", "%\\_failed"])
+    query = str(filters.get("q") or "").strip()[:ACTIVITY_SEARCH_MAX_CHARS]
+    if query:
+        clauses.append(
+            "concat_ws(' ', s.source_name, s.source_type, e.event_type, "
+            f"{payload}->>'scope_name', {payload}->>'feature_name', "
+            f"(SELECT string_agg(concat_ws(' ', page->>'scope_name', page->>'name'), ' ') "
+            f"FROM jsonb_array_elements(CASE WHEN jsonb_typeof({payload}->'pages')='array' "
+            f"THEN {payload}->'pages' ELSE '[]'::jsonb END) AS page)) ILIKE ? ESCAPE '\\'"
+        )
+        params.append(_like_pattern(query))
+    return "".join(f" AND {clause}" for clause in clauses), params
+
+
+def remap_case_ids(members: list[str], mapping: dict[str, list[str]]) -> list[str]:
+    """Replace case IDs in an ordered list, keeping each ID once.
+
+    Args:
+        members: Ordered case IDs of a suite, Test Plan or requirement.
+        mapping: Old ID to the IDs that take its place, in order; an empty list drops it.
+
+    Returns:
+        list[str]: The new ordered list. Each replacement sits where its old ID was.
+    """
+    updated: list[str] = []
+    for case_id in members:
+        for value in mapping.get(case_id, [case_id]):
+            if value not in updated:
+                updated.append(value)
+    return updated
+
+
+def refinement_case_mapping(superseded_case_ids: list[str], refined_cases: list[dict]) -> dict[str, list[str]]:
+    """Map each refined source case to the new cases made from it.
+
+    A source case the model dropped maps to an empty list. New cases with no
+    source are not added anywhere: people choose where they belong.
+    """
+    mapping: dict[str, list[str]] = {str(case_id): [] for case_id in superseded_case_ids}
+    for case in refined_cases:
+        source_id = str(case.get("source_case_id") or "")
+        if source_id in mapping and case.get("id"):
+            mapping[source_id].append(str(case["id"]))
+    return mapping
+
+
+def case_repair_mapping(
+    referenced: set[str], cases: dict[str, dict], outputs: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """Decide what each referenced case ID should become.
+
+    Args:
+        referenced: Case IDs that suites, Test Plans or requirements list.
+        cases: Saved cases by ID, each with ``superseded_by`` (the refinement
+            action ID, or empty) and ``source_case_id``.
+        outputs: Case IDs generated by each refinement action.
+
+    Returns:
+        dict[str, list[str]]: Only IDs that change. A deleted case maps to an
+        empty list; a refined case maps to its newest versions, following
+        refinements of refinements.
+    """
+    def resolve(case_id: str, seen: frozenset) -> list[str]:
+        """Return the live IDs that stand for one case ID."""
+        case = cases.get(case_id)
+        if case is None or case_id in seen:
+            return []
+        action_id = case.get("superseded_by") or ""
+        if not action_id:
+            return [case_id]
+        successors = [value for value in outputs.get(action_id, [])
+                      if (cases.get(value) or {}).get("source_case_id") == case_id]
+        resolved: list[str] = []
+        for value in successors:
+            for item in resolve(value, seen | {case_id}):
+                if item not in resolved:
+                    resolved.append(item)
+        return resolved
+
+    mapping: dict[str, list[str]] = {}
+    for case_id in referenced:
+        target = resolve(case_id, frozenset())
+        if target != [case_id]:
+            mapping[case_id] = target
+    return mapping
+
+
 def _execute(connection, query: str, params=()):
     """Run existing repository SQL using psycopg's positional placeholders."""
     return connection.execute(query.replace("?", "%s"), params)
@@ -367,6 +556,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_executions_project
                     ON executions(project_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_executions_case
+                    ON executions(project_id, test_case_id, created_at DESC);
                 CREATE TABLE IF NOT EXISTS generation_activity (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -687,6 +878,7 @@ class Database:
         self.migrate_general_case_collections()
         self.migrate_inline_business_requirements()
         self.migrate_inline_generation_requirements()
+        self.repair_case_references()
         self.prune_generation_job_results()
 
     def json_column_types(self, connection) -> dict[tuple[str, str], str]:
@@ -1509,21 +1701,23 @@ class Database:
             except (TypeError, json.JSONDecodeError):
                 summary["generation_order_ids"] = []
                 summary.pop("generation_order_json", None)
-            counts = {}
-            for key, table in (
+            tables = (
                 ("collections", "collections"),
                 ("endpoints", "endpoints"),
                 ("test_cases", "test_cases"),
                 ("revisions", "test_case_revisions"),
                 ("suites", "test_runs"),
                 ("executions", "executions"),
-            ):
-                counts[key] = _execute(
-                    connection,
-                    f"SELECT COUNT(*) AS count FROM {table} WHERE project_id=?",
-                    (project_id,),
-                ).fetchone()["count"]
-            summary["counts"] = counts
+            )
+            # One round trip for all six counts.
+            row = _execute(
+                connection,
+                "SELECT " + ",".join(
+                    f"(SELECT COUNT(*) FROM {table} WHERE project_id=?) AS {key}" for key, table in tables
+                ),
+                tuple(project_id for _ in tables),
+            ).fetchone()
+            summary["counts"] = {key: int(row[key] or 0) for key, _ in tables}
             return summary
 
     def list_collections(self, project_id: str, include_requests: bool = True) -> list[dict]:
@@ -1593,7 +1787,8 @@ class Database:
                 clauses.append("e.collection_id=?")
                 params.append(collection_id)
             if search:
-                clauses.append("LOWER(e.payload_json) LIKE ?")
+                # payload_json is jsonb; lower() needs text.
+                clauses.append("LOWER(e.payload_json::text) LIKE ?")
                 params.append("%" + search.casefold() + "%")
             where = " AND ".join(clauses)
             total = _execute(connection, f"SELECT COUNT(*) AS count FROM endpoints e WHERE {where}", params).fetchone()["count"]
@@ -1704,6 +1899,48 @@ class Database:
                     for row in rows
                 ],
                 "total": total, "limit": limit, "offset": offset,
+            }
+
+    def latest_case_statuses(self, project_id: str) -> dict[str, str] | None:
+        """Return each test case's most recent execution status.
+
+        Args:
+            project_id (str): Project whose executions are read.
+
+        Returns:
+            dict[str, str] | None: ``{test_case_id: status}``, or None when the
+            project does not exist.
+        """
+        outcomes = self.latest_case_outcomes(project_id)
+        if outcomes is None:
+            return None
+        return {case_id: item["status"] for case_id, item in outcomes.items()}
+
+    def latest_case_outcomes(self, project_id: str) -> dict[str, dict[str, str]] | None:
+        """Return each test case's most recent execution status and time.
+
+        Uses idx_executions_case, so it reads one row per case instead of every
+        execution with its stored case and response body.
+
+        Args:
+            project_id (str): Project whose executions are read.
+
+        Returns:
+            dict[str, dict[str, str]] | None: ``{test_case_id: {"status": ...,
+            "created_at": ...}}``, or None when the project does not exist.
+        """
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(
+                connection,
+                "SELECT DISTINCT ON (test_case_id) test_case_id, created_at, payload_json->>'status' AS status "
+                "FROM executions WHERE project_id=? ORDER BY test_case_id, created_at DESC, id DESC",
+                (project_id,),
+            ).fetchall()
+            return {
+                row["test_case_id"]: {"status": row["status"], "created_at": row["created_at"]}
+                for row in rows if row["status"]
             }
 
     def get_collection(self, project_id: str, collection_id: str) -> dict | None:
@@ -2051,8 +2288,13 @@ class Database:
             )
             return collection_id
 
+    PROJECT_SECTIONS = frozenset({
+        "endpoints", "collections", "collection_names", "environments", "test_cases",
+        "general_case_collections", "test_runs", "test_case_revisions", "executions",
+    })
+
     def get_project(self, project_id: str) -> dict | None:
-        """Fetch the project and its ordered child data from PostgreSQL.
+        """Fetch the project and all of its ordered child data from PostgreSQL.
 
         Args:
             project_id (str): Project identifier to load.
@@ -2060,13 +2302,32 @@ class Database:
         Returns:
             dict | None: Project aggregate with canonical generation order, or None if absent.
         """
+        return self.get_project_parts(project_id, None)
+
+    def get_project_parts(self, project_id: str, sections: set[str] | None) -> dict | None:
+        """Fetch project metadata plus only the named child sections.
+
+        ``get_project`` reads every endpoint, case, revision and execution
+        (with full payloads); most routes need one or two of those. Sections
+        are the keys of the full aggregate, plus ``collection_names``, which
+        returns ``collections`` as ``{id, name}`` rows without their requests.
+
+        Args:
+            project_id (str): Project identifier to load.
+            sections (set[str] | None): Sections to include; None means all
+                (``collection_names`` is then ignored in favour of full collections).
+
+        Returns:
+            dict | None: The partial aggregate, or None if the project is absent.
+        """
+        wanted = set(self.PROJECT_SECTIONS - {"collection_names"}) if sections is None else set(sections)
         with self.session() as connection:
             project = _execute(connection, "SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
             if not project:
                 return None
             result = dict(project)
             result.pop("is_default", None)
-            result["endpoints"] = [
+            result["endpoints"] = [] if "endpoints" not in wanted else [
                 {
                     **self._decode(row["payload_json"]),
                     "folder_id": row["folder_id"],
@@ -2098,7 +2359,11 @@ class Database:
             )
             result["generation_order_ids"] = generation_order
             result["collections"] = []
-            for collection_row in _execute(
+            if "collection_names" in wanted and "collections" not in wanted:
+                result["collections"] = [dict(row) for row in _execute(
+                    connection, "SELECT id,name FROM collections WHERE project_id=? ORDER BY ordinal,id", (project_id,),
+                ).fetchall()]
+            for collection_row in [] if "collections" not in wanted else _execute(
                 connection,
                 "SELECT * FROM collections WHERE project_id=? ORDER BY ordinal,id",
                 (project_id,),
@@ -2134,7 +2399,7 @@ class Database:
                     )
                 ]
                 result["collections"].append(collection)
-            result["environments"] = [
+            result["environments"] = [] if "environments" not in wanted else [
                 {
                     "id": row["id"],
                     "project_id": row["project_id"],
@@ -2150,19 +2415,19 @@ class Database:
                     (project_id,),
                 )
             ]
-            result["test_cases"] = [
+            result["test_cases"] = [] if "test_cases" not in wanted else [
                 self._decode(row["payload_json"])
                 for row in _execute(connection,
                     "SELECT payload_json FROM test_cases WHERE project_id = ? ORDER BY ordinal, id",
                     (project_id,),
                 )
             ]
-            result["general_case_collections"] = [dict(row) for row in _execute(
+            result["general_case_collections"] = [] if "general_case_collections" not in wanted else [dict(row) for row in _execute(
                 connection,
                 "SELECT id,name,created_at FROM general_case_collections WHERE project_id=? ORDER BY LOWER(name),id",
                 (project_id,),
             ).fetchall()]
-            result["test_runs"] = [
+            result["test_runs"] = [] if "test_runs" not in wanted else [
                 self._decode_test_run(row)
                 for row in _execute(
                     connection,
@@ -2170,14 +2435,14 @@ class Database:
                     (project_id,),
                 )
             ]
-            result["test_case_revisions"] = [
+            result["test_case_revisions"] = [] if "test_case_revisions" not in wanted else [
                 self._decode_revision(row) for row in _execute(
                     connection,
                     "SELECT * FROM test_case_revisions WHERE project_id=? ORDER BY ordinal,id",
                     (project_id,),
                 )
             ]
-            result["executions"] = [
+            result["executions"] = [] if "executions" not in wanted else [
                 {**self._decode(row["payload_json"]), "execution_id": row["id"], "created_at": row["created_at"]}
                 for row in _execute(connection,
                     "SELECT id,created_at,payload_json FROM executions WHERE project_id = ? ORDER BY created_at, id",
@@ -2565,6 +2830,60 @@ class Database:
             ).fetchall()
         return [self._decode(row["payload_json"]) for row in rows]
 
+    def get_workspace_record(self, project_id: str, record_type: str, record_id: str) -> dict | None:
+        """Return one workflow record by primary key.
+
+        Args:
+            project_id (str): Owning project.
+            record_type (str): Workspace record type, such as ``test-execution-runs``.
+            record_id (str): Record ID.
+
+        Returns:
+            dict | None: The record, or None when it does not exist.
+        """
+        with self.session() as connection:
+            row = _execute(connection,
+                "SELECT payload_json FROM project_workspace_records WHERE project_id=? AND record_type=? AND id=?",
+                (project_id, record_type, record_id),
+            ).fetchone()
+        return self._decode(row["payload_json"]) if row else None
+
+    def list_execution_run_summaries(self, project_id: str) -> list[dict] | None:
+        """List test runs without the heavy parts, newest first.
+
+        Case snapshots and automation outcomes (with step results and response
+        bodies) are reduced in PostgreSQL to the fields run summaries need:
+        each snapshot's name, kind and flow flag, and each outcome's case,
+        status and manual flag.
+
+        Args:
+            project_id (str): Owning project.
+
+        Returns:
+            list[dict] | None: Slim run records, or None for an unknown project.
+        """
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            rows = _execute(connection,
+                "SELECT (payload_json::jsonb - 'case_snapshots' - 'outcomes') "
+                "|| jsonb_build_object("
+                "  'case_snapshots', COALESCE((SELECT jsonb_object_agg(key, jsonb_strip_nulls(jsonb_build_object("
+                "      'name', value->'name', 'case_kind', value->'case_kind', 'is_flow', value->'is_flow')))"
+                "    FROM jsonb_each(CASE WHEN jsonb_typeof(payload_json::jsonb->'case_snapshots')='object' "
+                "      THEN payload_json::jsonb->'case_snapshots' ELSE '{}'::jsonb END)), '{}'::jsonb),"
+                "  'outcomes', COALESCE((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object("
+                "      'test_case_id', value->'test_case_id', 'status', value->'status',"
+                "      'manual_result', value->'manual_result', 'failure_reason', value->'failure_reason')))"
+                "    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(payload_json::jsonb->'outcomes')='array' "
+                "      THEN payload_json::jsonb->'outcomes' ELSE '[]'::jsonb END)), '[]'::jsonb)"
+                ") AS payload_json "
+                "FROM project_workspace_records WHERE project_id=? AND record_type='test-execution-runs' "
+                "ORDER BY updated_at DESC,id",
+                (project_id,),
+            ).fetchall()
+        return [self._decode(row["payload_json"]) for row in rows]
+
     def list_workspace_records_matching(
         self, project_id: str, record_type: str, field: str, value: str,
     ) -> list[dict] | None:
@@ -2671,24 +2990,157 @@ class Database:
                     "UPDATE test_cases SET payload_json=? WHERE id=? AND project_id=?",
                     (self._encode(source_case), case_id, project_id),
                 )
-            superseded_ids = {str(case_id) for case_id in superseded_case_ids}
-            if superseded_ids:
-                for run in _execute(
-                    connection, "SELECT id,case_ids_json FROM test_runs WHERE project_id=?", (project_id,),
-                ).fetchall():
-                    case_ids = self._decode(run["case_ids_json"])
-                    retained_ids = [str(case_id) for case_id in case_ids if str(case_id) not in superseded_ids]
-                    if retained_ids != case_ids:
-                        _execute(connection,
-                            "UPDATE test_runs SET case_ids_json=?,updated_at=? WHERE id=? AND project_id=?",
-                            (self._encode(retained_ids), now, run["id"], project_id),
-                        )
+            # Suites, Test Plans and requirements follow each refined case to its
+            # new version, so they keep the same coverage instead of losing it.
+            self._rewrite_case_references(
+                connection, project_id, refinement_case_mapping(superseded_case_ids, test_cases), now,
+            )
             _execute(connection,
                 "INSERT INTO generation_activity(id,project_id,created_at,payload_json) VALUES(?,?,?,?)",
                 (activity_id, project_id, now, self._encode(payload)),
             )
+            source_activity_id = str(activity.get("supersedes_activity_id") or "")
+            if source_activity_id:
+                _execute(connection,
+                    "UPDATE generation_activity SET payload_json=jsonb_set(payload_json::jsonb,"
+                    "'{superseded_by_activity_id}',to_jsonb(?::text)) WHERE project_id=? AND id=?",
+                    (activity_id, project_id, source_activity_id),
+                )
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
         return payload
+
+    def _rewrite_case_references(
+        self, connection, project_id: str, mapping: dict[str, list[str]], now: str,
+    ) -> dict[str, int]:
+        """Replace or drop case IDs in suites, Test Plans and requirements.
+
+        Args:
+            connection: Open transaction to write in.
+            project_id: Owning project.
+            mapping: Old case ID to the IDs that take its place; an empty list drops it.
+            now: Timestamp written on every changed record.
+
+        Returns:
+            dict[str, int]: How many suites, plans and requirements changed.
+        """
+        counts = {"suites": 0, "plans": 0, "requirements": 0}
+        if not mapping:
+            return counts
+        for row in _execute(connection,
+                "SELECT id,case_ids_json FROM test_runs WHERE project_id=?", (project_id,)).fetchall():
+            members = [str(value) for value in _json_value(row["case_ids_json"], [])]
+            updated = remap_case_ids(members, mapping)
+            if updated != members:
+                _execute(connection,
+                    "UPDATE test_runs SET case_ids_json=?,updated_at=? WHERE project_id=? AND id=?",
+                    (self._encode(updated), now, project_id, row["id"]))
+                counts["suites"] += 1
+        kinds = {"test-plans": "plans", "requirements": "requirements"}
+        for row in _execute(connection,
+                "SELECT record_type,id,payload_json FROM project_workspace_records "
+                "WHERE project_id=? AND record_type=ANY(?)", (project_id, list(kinds))).fetchall():
+            payload = _json_value(row["payload_json"], {})
+            if not isinstance(payload, dict):
+                continue
+            members = [str(value) for value in payload.get("case_ids") or []]
+            updated = remap_case_ids(members, mapping)
+            if updated == members:
+                continue
+            payload["case_ids"] = updated
+            payload["updated_at"] = now
+            _execute(connection,
+                "UPDATE project_workspace_records SET payload_json=?,updated_at=? "
+                "WHERE project_id=? AND record_type=? AND id=?",
+                (self._encode(payload), now, project_id, row["record_type"], row["id"]))
+            counts[kinds[row["record_type"]]] += 1
+        return counts
+
+    def existing_test_case_ids(self, project_id: str, test_case_ids: list[str]) -> set[str]:
+        """Return which of the given IDs are saved cases of the project."""
+        wanted = list(dict.fromkeys(str(value) for value in test_case_ids))
+        if not wanted:
+            return set()
+        with self.session() as connection:
+            rows = _execute(connection,
+                "SELECT id FROM test_cases WHERE project_id=? AND id=ANY(?)", (project_id, wanted)).fetchall()
+        return {str(row["id"]) for row in rows}
+
+    def repair_case_references(self) -> dict[str, int]:
+        """Repair references left by older versions, once per database.
+
+        Older versions did not mark a refined generation action as superseded,
+        and single, bulk and delete-all case deletes left the deleted IDs in
+        suites, Test Plans and requirements. This marks each refined action,
+        points every reference to a refined case at its newest version, and
+        drops references to deleted cases. Run snapshots and bugs are left as
+        they are, because they record history.
+
+        Returns:
+            dict[str, int]: Counts of actions marked and records changed.
+        """
+        marker = "repair:case_references:v1"
+        counts = {"actions": 0, "suites": 0, "plans": 0, "requirements": 0}
+        with self.session() as connection:
+            if _execute(connection, "SELECT 1 FROM app_state WHERE key=?", (marker,)).fetchone():
+                return counts
+            counts["actions"] = _execute(connection, """
+                UPDATE generation_activity AS source
+                SET payload_json = jsonb_set(source.payload_json::jsonb, '{superseded_by_activity_id}',
+                                             to_jsonb(follow.id))
+                FROM (
+                    SELECT DISTINCT ON (project_id, payload_json::jsonb->>'supersedes_activity_id')
+                           id, project_id, payload_json::jsonb->>'supersedes_activity_id' AS source_id
+                    FROM generation_activity
+                    WHERE COALESCE(payload_json::jsonb->>'supersedes_activity_id', '') <> ''
+                    ORDER BY project_id, payload_json::jsonb->>'supersedes_activity_id', created_at DESC, id DESC
+                ) AS follow
+                WHERE source.project_id = follow.project_id AND source.id = follow.source_id
+                  AND COALESCE(source.payload_json::jsonb->>'superseded_by_activity_id', '') = ''
+            """).rowcount
+            cases: dict[str, dict[str, dict]] = {}
+            for row in _execute(connection,
+                    "SELECT project_id,id,payload_json::jsonb->>'superseded_by_activity_id' AS superseded_by,"
+                    "payload_json::jsonb->>'source_case_id' AS source_case_id FROM test_cases").fetchall():
+                cases.setdefault(str(row["project_id"]), {})[str(row["id"])] = {
+                    "superseded_by": str(row["superseded_by"] or ""),
+                    "source_case_id": str(row["source_case_id"] or ""),
+                }
+            outputs: dict[str, list[str]] = {}
+            for row in _execute(connection,
+                    "SELECT id,payload_json::jsonb->'generated_case_ids' AS generated FROM generation_activity "
+                    "WHERE COALESCE(payload_json::jsonb->>'supersedes_activity_id', '') <> ''").fetchall():
+                outputs[str(row["id"])] = [str(value) for value in _json_value(row["generated"], []) or []]
+            project_ids = {str(row["project_id"]) for row in _execute(connection,
+                "SELECT project_id FROM test_runs UNION SELECT project_id FROM project_workspace_records "
+                "WHERE record_type IN ('test-plans','requirements')").fetchall()}
+            now = _now()
+            for project_id in sorted(project_ids):
+                project_cases = cases.get(project_id, {})
+                referenced = self._referenced_case_ids(connection, project_id)
+                mapping = case_repair_mapping(referenced, project_cases, outputs)
+                changed = self._rewrite_case_references(connection, project_id, mapping, now)
+                for key, value in changed.items():
+                    counts[key] += value
+            _execute(connection, "INSERT INTO app_state(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                     (marker, now))
+        if any(counts.values()):
+            logger.info("Repaired case references: %s", counts)
+        return counts
+
+    @staticmethod
+    def _referenced_case_ids(connection, project_id: str) -> set[str]:
+        """Collect every case ID that a suite, Test Plan or requirement of the project lists."""
+        referenced: set[str] = set()
+        for row in _execute(connection,
+                "SELECT case_ids_json FROM test_runs WHERE project_id=?", (project_id,)).fetchall():
+            referenced.update(str(value) for value in _json_value(row["case_ids_json"], []) or [])
+        for row in _execute(connection,
+                "SELECT payload_json FROM project_workspace_records WHERE project_id=? "
+                "AND record_type IN ('test-plans','requirements')", (project_id,)).fetchall():
+            payload = _json_value(row["payload_json"], {})
+            if isinstance(payload, dict):
+                referenced.update(str(value) for value in payload.get("case_ids") or [])
+        return referenced
 
     def delete_test_case(self, project_id: str, test_case_id: str) -> bool:
         """Delete a test case by project and ID."""
@@ -2741,6 +3193,7 @@ class Database:
         general_collection_id: str | None = None,
         test_collection_id: str | None = None,
         case_names: dict[str, str] | None = None,
+        drop_empty_revisions: bool = True,
     ) -> dict | None:
         """Delete cases with everything that points at them, in one transaction.
 
@@ -2758,6 +3211,8 @@ class Database:
             general_collection_id: General collection row to delete, if any.
             test_collection_id: ``test-case-collections`` record to delete, if any.
             case_names: Case names by ID, recorded on unlinked bugs.
+            drop_empty_revisions: Delete revisions left without cases. Plain case
+                deletes pass False, so revision records stay as the UI promises.
 
         Returns:
             dict | None: Counts of what changed, or None for an unknown project.
@@ -2787,7 +3242,7 @@ class Database:
                     "SELECT id,case_ids_json FROM test_case_revisions WHERE project_id=?", (project_id,)).fetchall():
                 members = [str(value) for value in _json_value(row["case_ids_json"], [])]
                 kept = [value for value in members if value not in deleted]
-                if str(row["id"]) in drop_revisions or (members and not kept):
+                if str(row["id"]) in drop_revisions or (drop_empty_revisions and members and not kept):
                     _execute(connection, "DELETE FROM test_case_revisions WHERE project_id=? AND id=?",
                              (project_id, row["id"]))
                     counts["revisions_deleted"] += 1
@@ -2896,6 +3351,31 @@ class Database:
             return None
         testcase = self._decode(row["payload_json"])
         return (str(row["project_id"]), testcase) if isinstance(testcase, dict) else None
+
+    def find_test_cases(self, project_id: str, test_case_ids: list[str]) -> dict[str, dict]:
+        """Load many test cases of one project in a single query.
+
+        Args:
+            project_id (str): Owning project.
+            test_case_ids (list[str]): Case IDs to load.
+
+        Returns:
+            dict[str, dict]: ``{case_id: case}`` for the IDs that exist.
+        """
+        ids = [str(item) for item in dict.fromkeys(test_case_ids or [])]
+        if not ids:
+            return {}
+        with self.session() as connection:
+            rows = _execute(connection,
+                "SELECT id,payload_json FROM test_cases WHERE project_id=? AND id = ANY(?)",
+                (project_id, ids),
+            ).fetchall()
+        found = {}
+        for row in rows:
+            case = self._decode(row["payload_json"])
+            if isinstance(case, dict):
+                found[str(row["id"])] = case
+        return found
 
     def append_execution(self, project_id: str, test_case_id: str, result: dict) -> None:
         """Persist an execution result with a creation timestamp."""
@@ -3512,33 +3992,39 @@ class Database:
         "THEN e.payload_json::jsonb ELSE '{}'::jsonb END AS p) AS event_payload)"
     )
 
-    def list_knowledge_activity(self, project_id: str, limit: int = 25, offset: int = 0) -> dict | None:
-        """Return a paged event summary without large prompt and response bodies."""
+    def list_knowledge_activity(self, project_id: str, limit: int = 25, offset: int = 0,
+                                filters: dict | None = None) -> dict | None:
+        """Return a paged event summary without large prompt and response bodies.
+
+        Args:
+            project_id: The project ID.
+            limit: Page size, 1 to 100.
+            offset: Number of events to skip.
+            filters: Optional ``group``, ``status`` and ``q``; see
+                knowledge_activity_filter_sql. The total counts the filtered events.
+
+        Returns:
+            ``{"events", "total", "limit", "offset"}``, or None for an unknown project.
+        """
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
-        activity_types = (
-            "extracted", "extraction_failed", "hub_page_created",
-            "hub_feature_services_updated", "hub_draft_prepared",
-            "hub_draft_failed", "hub_rollup_draft_prepared", "hub_rollup_draft_failed",
-            "hub_update_saved", "hub_version_restored",
-        )
-        placeholders = ",".join("?" for _ in activity_types)
+        conditions, params = knowledge_activity_filter_sql(filters)
+        source = ("FROM project_knowledge_events e "
+                  "LEFT JOIN project_knowledge_submissions s ON s.id=e.submission_id "
+                  f"WHERE e.project_id=?{conditions}")
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
             total = _execute(connection,
-                f"SELECT COUNT(*) AS total FROM project_knowledge_events "
-                f"WHERE project_id=? AND event_type IN ({placeholders})",
-                (project_id, *activity_types),
+                f"SELECT COUNT(*) AS total {source}",
+                (project_id, *params),
             ).fetchone()["total"]
             rows = _execute(connection,
                 "SELECT e.id,e.submission_id,e.event_type,e.created_at,"
                 f"{self._KNOWLEDGE_ACTIVITY_SUMMARY_SQL} AS payload_json,"
-                "s.source_name,s.source_type FROM project_knowledge_events e "
-                "LEFT JOIN project_knowledge_submissions s ON s.id=e.submission_id "
-                f"WHERE e.project_id=? AND e.event_type IN ({placeholders}) "
+                f"s.source_name,s.source_type {source} "
                 "ORDER BY e.created_at DESC,e.id DESC LIMIT ? OFFSET ?",
-                (project_id, *activity_types, limit, offset),
+                (project_id, *params, limit, offset),
             ).fetchall()
         events = []
         for row in rows:
@@ -3719,25 +4205,29 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def list_generation_activity(self, project_id: str, limit: int = 100, offset: int = 0) -> list[dict] | None:
+    def list_generation_activity(self, project_id: str, limit: int = 100, offset: int = 0,
+                                 filters: dict | None = None) -> list[dict] | None:
         """Return the newest generation records for one project.
 
         Args:
             project_id: The project ID.
             limit: Maximum number of records to return.
             offset: Number of records to skip.
+            filters: Optional ``status``, ``mode`` and ``q``; see
+                generation_activity_filter_sql.
 
         Returns:
             List of generation activity records, or None if project not found.
         """
+        conditions, params = generation_activity_filter_sql(filters)
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
             rows = _execute(
                 connection,
-                "SELECT payload_json FROM generation_activity WHERE project_id=? "
+                f"SELECT payload_json FROM generation_activity WHERE project_id=?{conditions} "
                 "ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
-                (project_id, max(1, min(int(limit), 500)), max(0, int(offset))),
+                (project_id, *params, max(1, min(int(limit), 500)), max(0, int(offset))),
             ).fetchall()
         return [self._decode(row["payload_json"]) for row in rows]
 
@@ -3765,6 +4255,8 @@ class Database:
             'revision_label', p->'revision_label',
             'release_label', p->'release_label',
             'superseded_by_activity_id', p->'superseded_by_activity_id',
+            'provider', p->'provider_metadata'->'provider',
+            'model', p->'provider_metadata'->'model',
             'timestamp', p->'timestamp',
             'created_at', p->'created_at',
             'endpoints', COALESCE((
@@ -3776,14 +4268,15 @@ class Database:
         FROM (
             SELECT created_at, id, payload_json::jsonb AS p
             FROM generation_activity
-            WHERE project_id=?
+            WHERE project_id=?{conditions}
             ORDER BY created_at DESC, id DESC
             LIMIT ? OFFSET ?
         ) AS page
         ORDER BY page.created_at DESC, page.id DESC
     """
 
-    def list_generation_activity_summaries(self, project_id: str, limit: int = 100, offset: int = 0) -> list[dict] | None:
+    def list_generation_activity_summaries(self, project_id: str, limit: int = 100, offset: int = 0,
+                                           filters: dict | None = None) -> list[dict] | None:
         """Return the newest generation records with only their listing fields.
 
         Keeps id, status, mode, action, business requirements (first 1,000
@@ -3794,16 +4287,19 @@ class Database:
             project_id: The project ID.
             limit: Maximum number of records to return (1 to 500).
             offset: Number of records to skip.
+            filters: Optional ``status``, ``mode`` and ``q``; see
+                generation_activity_filter_sql.
 
         Returns:
             List of summary records, or None if the project does not exist.
         """
+        conditions, params = generation_activity_filter_sql(filters)
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
             rows = _execute(
-                connection, self._ACTIVITY_SUMMARY_SQL,
-                (project_id, max(1, min(int(limit), 500)), max(0, int(offset))),
+                connection, self._ACTIVITY_SUMMARY_SQL.replace("{conditions}", conditions),
+                (project_id, *params, max(1, min(int(limit), 500)), max(0, int(offset))),
             ).fetchall()
         summaries = []
         for row in rows:
@@ -3813,7 +4309,7 @@ class Database:
                               if value is not None or key == "business_requirements"})
         return summaries
 
-    def count_generation_activity(self, project_id: str) -> int | None:
+    def count_generation_activity(self, project_id: str, filters: dict | None = None) -> int | None:
         """Return how many generation records a project holds.
 
         The list route is paged, so the page length cannot stand in for the total
@@ -3821,19 +4317,39 @@ class Database:
 
         Args:
             project_id: The project ID.
+            filters: Optional ``status``, ``mode`` and ``q``, the same as the list.
 
         Returns:
             int | None: Record count, or None when the project does not exist.
         """
+        conditions, params = generation_activity_filter_sql(filters)
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
             row = _execute(
                 connection,
-                "SELECT COUNT(*) AS total FROM generation_activity WHERE project_id=?",
-                (project_id,),
+                f"SELECT COUNT(*) AS total FROM generation_activity WHERE project_id=?{conditions}",
+                (project_id, *params),
             ).fetchone()
         return int(row["total"]) if row else 0
+
+    def list_generation_activity_modes(self, project_id: str) -> list[str]:
+        """Return the distinct generation modes a project has recorded, sorted.
+
+        Args:
+            project_id: The project ID.
+
+        Returns:
+            Mode names, without blanks; empty for an unknown project.
+        """
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT DISTINCT payload_json::jsonb->>'mode' AS mode FROM generation_activity "
+                "WHERE project_id=? AND COALESCE(payload_json::jsonb->>'mode', '') <> '' ORDER BY 1",
+                (project_id,),
+            ).fetchall()
+        return [str(row["mode"]) for row in rows]
 
     def store_refresh_token(self, token_hash: str, username: str, expires_at: int) -> None:
         """Persist only the hash of a refresh credential."""
@@ -4008,10 +4524,28 @@ class Database:
             }
 
     def delete_user(self, user_id: str) -> bool:
-        """Delete a user account by ID."""
+        """Delete a user account by ID and revoke its refresh tokens in the same transaction."""
         with self.session() as connection:
+            _execute(connection,
+                "UPDATE auth_refresh_tokens SET revoked=TRUE WHERE revoked=FALSE "
+                "AND username=(SELECT username FROM users WHERE id=?)",
+                (user_id,),
+            )
             cur = _execute(connection, "DELETE FROM users WHERE id=?", (user_id,))
             return cur.rowcount > 0
+
+    def revoke_user_refresh_tokens(self, username: str) -> int:
+        """Revoke every live refresh token of one account, ending its sessions at next refresh.
+
+        Returns:
+            int: Number of tokens revoked.
+        """
+        with self.session() as connection:
+            cur = _execute(connection,
+                "UPDATE auth_refresh_tokens SET revoked=TRUE WHERE username=? AND revoked=FALSE",
+                (username,),
+            )
+            return cur.rowcount or 0
 
     def get_user_project_role(self, project_id: str, user_id: str) -> str | None:
         """Return a user's ACL role ('owner', 'editor', 'viewer') on a project, or None."""

@@ -28,7 +28,7 @@ function endpointIds(testCase: TestCase): string[] {
 }
 
 /** One line about where a case comes from. */
-function caseMeta(testCase: TestCase): string {
+export function caseMeta(testCase: TestCase): string {
   if (testCase.case_kind === 'general') return `Manual · ${testCase.case_collection_name || 'General scenarios'}`;
   if (testCase.is_flow) return `Flow · ${(testCase.steps || []).length} steps`;
   return `${testCase.request?.method || 'API'} · ${testCase.source_endpoint_name || testCase.request?.url || 'Saved case'}`;

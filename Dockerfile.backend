@@ -7,5 +7,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --disable-pip-version-check -r requirements.txt
 COPY app ./app
 
+# Run as an unprivileged user; the backend writes no files inside the image.
+RUN groupadd --system --gid 1001 apiagent \
+    && useradd --system --uid 1001 --gid apiagent --no-create-home apiagent
+USER apiagent
+
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

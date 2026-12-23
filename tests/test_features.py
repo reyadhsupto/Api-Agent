@@ -127,6 +127,11 @@ def test_change_password_and_profile_routes(monkeypatch):
         def list_projects_for_user(self, user_id, is_super):
             return [{"id": "p-1", "name": "Hybrid Dispatch", "member_role": "editor"}]
 
+        def revoke_user_refresh_tokens(self, username):
+            revoked.append(username)
+            return 1
+
+    revoked = []
     monkeypatch.setattr(main, "database", FakeDatabase())
     fake_request = SimpleNamespace(
         state=SimpleNamespace(
@@ -157,7 +162,9 @@ def test_change_password_and_profile_routes(monkeypatch):
         fake_request,
         {"current_password": "oldpass123", "new_password": "newpass123", "confirm_password": "newpass123"},
     )
-    assert ok == {"changed": True}
+    # Changing the password signs the account out everywhere.
+    assert ok == {"changed": True, "signed_out": True}
+    assert revoked == ["alice"]
     assert auth.verify_password("newpass123", stored["password_hash"])
 
 

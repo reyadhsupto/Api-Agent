@@ -121,6 +121,37 @@ export function resolveVariableDetails(
   };
 }
 
+/** One scope's definition of a variable. */
+export interface VariableLayer {
+  scopeId: string;
+  scopeName: string;
+  value: string;
+}
+
+/**
+ * Return where a variable is defined: in the active environment, the
+ * collection, or both. The environment value wins when both exist.
+ */
+export function variableLayers(
+  project: Project | null | undefined,
+  collectionId: string | undefined,
+  key: string,
+): { environment?: VariableLayer; collection?: VariableLayer } {
+  const layers: { environment?: VariableLayer; collection?: VariableLayer } = {};
+  const activeEnv = (project?.environments || []).find((env) => env.is_active);
+  const envRow = (activeEnv?.variables || []).find((row) => row && row.enabled !== false && String(row.key || '').trim() === key);
+  if (activeEnv && envRow) layers.environment = { scopeId: activeEnv.id, scopeName: activeEnv.name, value: String(envRow.value ?? '') };
+  const col = collectionId ? (project?.collections || []).find((item) => item.id === collectionId) : undefined;
+  const colRow = (col?.variables || []).find((row) => row && row.enabled !== false && String(row.key || '').trim() === key);
+  if (col && colRow) layers.collection = { scopeId: col.id, scopeName: col.name, value: String(colRow.value ?? '') };
+  return layers;
+}
+
+/** Whether a variable name suggests a credential whose value should be masked on screen. */
+export function isSensitiveVariable(key: string): boolean {
+  return /(token|secret|passw|pwd|api[_-]?key|apikey|auth|credential|private|session|cookie)/i.test(key);
+}
+
 /**
  * Merge enabled collection variables and active environment variables from the loaded project.
  */

@@ -227,3 +227,5 @@ __marimo__/
 *.dump
 *.sql
 *.sqlite3
+
+*AUDIT.md

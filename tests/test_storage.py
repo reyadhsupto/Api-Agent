@@ -74,29 +74,90 @@ def test_database_upserts_endpoint_and_test_case_instead_of_duplicating(database
     assert project["test_cases"][0]["name"] == "After"
 
 
-def test_successful_follow_up_archives_cases_and_prunes_suites_atomically(database):
-    """Superseded cases leave suites while their payload and execution history remain."""
+def test_successful_follow_up_archives_cases_and_moves_references_atomically(database):
+    """Refined cases replace their sources in suites, plans and requirements; the source action is marked."""
     project_id = database.create_project(f"Refinement {uuid.uuid4()}")["id"]
-    source = {"id": "source-case", "name": "Old scenario"}
-    database.save_test_cases(project_id, [source])
-    database.append_execution(project_id, source["id"], {"status": "passed"})
-    run = database.save_test_run(project_id, "Regression", [source["id"]])
+    source_id, dropped_id, kept_id = (f"{name}-{uuid.uuid4()}" for name in ("source", "dropped", "kept"))
+    refined_id = f"refined-{uuid.uuid4()}"
+    database.save_test_cases(project_id, [
+        {"id": source_id, "name": "Old scenario"}, {"id": dropped_id, "name": "Dropped"},
+        {"id": kept_id, "name": "Unrelated"},
+    ])
+    database.append_execution(project_id, source_id, {"status": "passed"})
+    run = database.save_test_run(project_id, "Regression", [source_id, kept_id, dropped_id])
+    database.save_workspace_record(project_id, "test-plans", {"id": "plan-1", "name": "Plan",
+                                                              "case_ids": [dropped_id, source_id]})
+    database.save_workspace_record(project_id, "requirements", {"id": "req-1", "title": "Req",
+                                                                "case_ids": [source_id]})
+    origin = database.record_generation_activity(project_id, {
+        "mode": "General", "status": "succeeded", "generated_case_ids": [source_id, dropped_id]})
 
     activity = database.save_follow_up_generation(
         project_id,
-        [{"id": "refined-case", "source_case_id": source["id"], "name": "Updated scenario"}],
-        {"mode": "General", "status": "succeeded", "generated_case_ids": ["refined-case"]},
-        [source["id"]],
+        [{"id": refined_id, "source_case_id": source_id, "name": "Updated scenario"}],
+        {"mode": "General", "status": "succeeded", "generated_case_ids": [refined_id],
+         "supersedes_activity_id": origin["id"], "archived_case_ids": [source_id, dropped_id]},
+        [source_id, dropped_id],
     )
 
     project = database.get_project(project_id)
     cases = {item["id"]: item for item in project["test_cases"]}
-    assert cases[source["id"]]["superseded_by_activity_id"] == activity["id"]
-    assert cases["refined-case"]["source_case_id"] == source["id"]
-    assert database.list_test_case_executions(project_id, source["id"], 10)[0]["status"] == "passed"
+    assert cases[source_id]["superseded_by_activity_id"] == activity["id"]
+    assert cases[refined_id]["source_case_id"] == source_id
+    assert database.list_test_case_executions(project_id, source_id, 10)[0]["status"] == "passed"
     saved_run = next(item for item in project["test_runs"] if item["id"] == run["id"])
-    assert saved_run["case_ids"] == []
-    assert database.get_generation_activity(project_id, activity["id"])["archived_case_ids"] == [source["id"]]
+    assert saved_run["case_ids"] == [refined_id, kept_id]
+    plan = database.get_workspace_record(project_id, "test-plans", "plan-1")
+    assert plan["case_ids"] == [refined_id]
+    assert database.get_workspace_record(project_id, "requirements", "req-1")["case_ids"] == [refined_id]
+    assert database.get_generation_activity(project_id, origin["id"])["superseded_by_activity_id"] == activity["id"]
+    assert database.get_generation_activity(project_id, activity["id"])["archived_case_ids"] == [source_id, dropped_id]
+
+
+def test_case_reference_repair_fixes_data_left_by_older_versions(database):
+    """The startup repair marks refined actions, follows refinements and drops deleted cases once."""
+    project_id = database.create_project(f"Repair {uuid.uuid4()}")["id"]
+    old_id, new_id, live_id = (f"{name}-{uuid.uuid4()}" for name in ("old", "new", "live"))
+    origin = database.record_generation_activity(project_id, {
+        "mode": "Single", "status": "succeeded", "generated_case_ids": [old_id]})
+    follow = database.record_generation_activity(project_id, {
+        "mode": "Single", "status": "succeeded", "generated_case_ids": [new_id],
+        "supersedes_activity_id": origin["id"]})
+    database.save_test_cases(project_id, [
+        {"id": old_id, "superseded_by_activity_id": follow["id"]},
+        {"id": new_id, "source_case_id": old_id}, {"id": live_id},
+    ])
+    run = database.save_test_run(project_id, "Old suite", [old_id, live_id])
+    database.save_workspace_record(project_id, "test-plans", {"id": "plan-r", "name": "Plan",
+                                                              "case_ids": ["deleted-case", old_id]})
+    with database.session() as connection:
+        _execute(connection, "DELETE FROM app_state WHERE key=?", ("repair:case_references:v1",))
+
+    counts = database.repair_case_references()
+
+    assert counts["actions"] >= 1 and counts["suites"] >= 1 and counts["plans"] >= 1
+    suite = next(item for item in database.list_test_runs(project_id) if item["id"] == run["id"])
+    assert suite["case_ids"] == [new_id, live_id]
+    assert database.get_workspace_record(project_id, "test-plans", "plan-r")["case_ids"] == [new_id]
+    assert database.get_generation_activity(project_id, origin["id"])["superseded_by_activity_id"] == follow["id"]
+    assert database.repair_case_references() == {"actions": 0, "suites": 0, "plans": 0, "requirements": 0}
+
+
+def test_plain_case_delete_trims_references_but_keeps_revisions(database):
+    """With drop_empty_revisions off, a revision left without cases keeps its record."""
+    project_id = database.create_project(f"Keep revision {uuid.uuid4()}")["id"]
+    case_id = f"case-{uuid.uuid4()}"
+    revision = database.save_test_case_revision(
+        project_id, {"id": f"rev-{uuid.uuid4()}", "label": "R1", "source_activity_id": "act-r1"}, [{"id": case_id, "name": "Only case"}])
+    run = database.save_test_run(project_id, "Suite", [case_id])
+
+    result = database.cascade_delete_cases(project_id, [case_id], case_names={case_id: "Only case"},
+                                           drop_empty_revisions=False)
+
+    assert result["cases"] == 1 and result["revisions_deleted"] == 0
+    assert next(item for item in database.list_test_runs(project_id) if item["id"] == run["id"])["case_ids"] == []
+    revisions = {item["id"]: item for item in database.get_project(project_id)["test_case_revisions"]}
+    assert revisions[revision["id"]]["case_ids"] == []
 
 
 def test_legacy_endpoint_migration_is_repeatable_and_preserves_payload(database):

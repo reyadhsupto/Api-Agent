@@ -5,7 +5,9 @@ import PageShell, { PageHeader } from '@/components/layout/PageShell';
 import { Button, Card, Field, Input, Notice } from '@/components/ui/primitives';
 import { showToast } from '@/components/ui/toast';
 import { api } from '@/lib/api';
+import { signOut } from '@/lib/session';
 
+/** Change the signed-in user's password; the backend then signs every session out. */
 export default function ChangePasswordPage() {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -23,8 +25,8 @@ export default function ChangePasswordPage() {
       setError('All password fields are required.');
       return;
     }
-    if (newPassword.length < 6) {
-      setError('New password must be at least 6 characters.');
+    if (newPassword.length < 8) {
+      setError('New password must be at least 8 characters.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -43,7 +45,8 @@ export default function ChangePasswordPage() {
       setNewPassword('');
       setConfirmPassword('');
       setSaved(true);
-      showToast('Password updated successfully.', 'success');
+      // Changing the password ends every session, this one included.
+      await signOut('Password changed. Sign in with your new password.');
     } catch (caught) {
       const msg = caught instanceof Error ? caught.message : 'Could not change password.';
       setError(msg);
@@ -57,7 +60,7 @@ export default function ChangePasswordPage() {
     <PageShell>
       <PageHeader
         title="Change Password"
-        description="Update your account password. You will use the new password on your next sign-in."
+        description="Update your account password. You will be signed out everywhere and asked to sign in again."
       />
       <Card className="max-w-md p-4">
         <form onSubmit={(e) => void submit(e)} className="flex flex-col gap-3">
@@ -76,7 +79,7 @@ export default function ChangePasswordPage() {
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               autoComplete="new-password"
-              placeholder="Minimum 6 characters"
+              placeholder="Minimum 8 characters"
             />
           </Field>
           <Field label="Confirm new password">
@@ -89,7 +92,7 @@ export default function ChangePasswordPage() {
             />
           </Field>
           {error ? <Notice tone="bad">{error}</Notice> : null}
-          {saved ? <Notice tone="ok">Your password has been changed.</Notice> : null}
+          {saved ? <Notice tone="ok">Your password has been changed. Signing you out…</Notice> : null}
           <div className="flex justify-end pt-1">
             <Button type="submit" tone="primary" icon="save" disabled={busy}>
               {busy ? 'Updating…' : 'Update password'}

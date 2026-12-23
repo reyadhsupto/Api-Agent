@@ -15,6 +15,8 @@ import os
 import re
 import json
 import requests
+
+from app.quota import consume_llm_call
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 
@@ -747,7 +749,12 @@ def _call_provider(provider: str, messages: list[dict], api_key: str, max_tokens
 def _chat_completion(
     messages: list[dict], max_tokens: int | None = None, trace: dict | None = None,
 ) -> dict:
-    """Try configured providers in order and return text plus provider metadata."""
+    """Try configured providers in order and return text plus provider metadata.
+
+    Counts once against the signed-in user's hourly LLM limit (app.quota)
+    before any provider is contacted.
+    """
+    consume_llm_call()
     output_limit = min(max_tokens or _output_token_limit(), _output_token_limit())
     errors = []
     attempts = []

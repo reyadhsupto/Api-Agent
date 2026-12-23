@@ -92,7 +92,9 @@ export async function proxyApiRequest(request: Request): Promise<Response> {
   }
 
   const headers = new Headers();
-  ['content-type', 'content-disposition', 'cache-control'].forEach((name) => {
+  // content-security-policy carries the sandbox for admin-written static pages;
+  // retry-after tells the browser how long a 429 lasts.
+  ['content-type', 'content-disposition', 'cache-control', 'content-security-policy', 'retry-after'].forEach((name) => {
     const value = upstream.headers.get(name);
     if (value) headers.set(name, value);
   });

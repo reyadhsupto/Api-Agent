@@ -246,6 +246,25 @@ export interface ProjectRequirement {
   [key: string]: unknown;
 }
 
+/** A test plan: release scope, requirements, and the cases planned for it. */
+export interface TestPlan {
+  id: string;
+  name: string;
+  /** Draft, Active, or Completed. Older plans may have none. */
+  status?: string;
+  environment?: string;
+  /** ISO date (YYYY-MM-DD) the plan should finish by. */
+  target_date?: string;
+  /** Scope and strategy; Release Sign-off reads it as the in-scope text. */
+  description?: string;
+  exit_criteria?: string;
+  requirement_ids?: string[];
+  case_ids?: string[];
+  created_at?: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
 /** One named release revision. */
 export interface TestCaseRevision {
   id: string;

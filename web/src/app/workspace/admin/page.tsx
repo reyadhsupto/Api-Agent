@@ -117,8 +117,8 @@ export default function AdminPage() {
   }
 
   const createUser = async () => {
-    if (!newUsername.trim() || newPassword.length < 6) {
-      showToast('Username and a password of at least 6 characters are required.', 'error');
+    if (!newUsername.trim() || newPassword.length < 8) {
+      showToast('Username and a password of at least 8 characters are required.', 'error');
       return;
     }
     setBusy(true);
@@ -219,7 +219,7 @@ export default function AdminPage() {
                 <Input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="qa_engineer" />
               </Field>
               <Field label="Password">
-                <Input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Min 6 chars" />
+                <Input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Min 8 chars" />
               </Field>
               <Field label="Role">
                 <Select value={newRole} onChange={(e) => setNewRole(e.target.value as 'user' | 'super_admin')}>
