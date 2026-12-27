@@ -199,3 +199,34 @@ def test_invalid_effort_is_a_configuration_error(anthropic_env, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_EFFORT", "extreme")
     with pytest.raises(RuntimeError, match="ANTHROPIC_EFFORT"):
         generator._anthropic_effort()
+
+
+def test_provider_errors_carry_the_api_reason_without_the_key(anthropic_env, monkeypatch):
+    """A 400 names Anthropic's own reason, and an echoed key is redacted."""
+    monkeypatch.setenv("LLM_PROVIDER_ORDER", "anthropic,amd")
+    monkeypatch.setenv("AMD_API_KEY", "amd-secret-key")
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        if "anthropic" in url:
+            return FakeResponse({"type": "error", "error": {"type": "invalid_request_error",
+                                 "message": "max_tokens: too small"}}, status_code=400)
+        return FakeResponse({"error": "Invalid key amd-secret-key"}, status_code=401)
+
+    monkeypatch.setattr(generator.requests, "post", fake_post)
+    trace = {}
+    with pytest.raises(RuntimeError) as error:
+        generator._chat_completion([{"role": "user", "content": "Hi"}], trace=trace)
+    text = str(error.value)
+    assert "anthropic: anthropic HTTP 400: max_tokens: too small" in text
+    assert "amd HTTP 401: Invalid key [redacted]" in text
+    assert "amd-secret-key" not in text
+    assert [item["http_status"] for item in trace["provider_attempts"]] == [400, 401]
+
+
+def test_empty_reasoning_reply_says_the_limit_was_spent_thinking(monkeypatch):
+    """An empty OpenRouter reply reports finish_reason and the reasoning cause."""
+    monkeypatch.setenv("OPENROUTER_MODEL", "router/reasoner:free")
+    reply = {"choices": [{"finish_reason": "length", "message": {"content": None, "reasoning": "Let me think"}}]}
+    monkeypatch.setattr(generator.requests, "post", lambda *args, **kwargs: FakeResponse(reply))
+    with pytest.raises(ValueError, match=r"finish_reason=length, max_tokens=1200; the model spent the output limit on reasoning"):
+        generator._openai_compatible_call("openrouter", [{"role": "user", "content": "Hi"}], "key", 1200)

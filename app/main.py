@@ -2091,6 +2091,26 @@ def delete_project_chat_thread(project_id: str, thread_id: str) -> dict:
     return {"deleted": True, "thread_id": thread_id}
 
 
+def _chat_summary_limits(budget_chars: int) -> tuple[int, int]:
+    """Return the chat memory summary's length target and its output-token limit.
+
+    Both follow ``PROJECT_CHAT_CONTEXT_CHAR_BUDGET``. The summary shares the
+    prompt with project knowledge, endpoints and recent turns, so it may use
+    half the budget. The token limit is the whole budget at about four
+    characters a token: twice what the summary itself needs, so a reasoning
+    model has room to think before it answers. The shared output ceiling
+    (``API_AGENT_LLM_MAX_OUTPUT_TOKENS``) still applies.
+
+    Args:
+        budget_chars: The chat context character budget.
+
+    Returns:
+        tuple[int, int]: Maximum summary characters, and ``max_tokens`` for the call.
+    """
+    summary_chars = max(1000, budget_chars // 2)
+    return summary_chars, max(1500, budget_chars // 4)
+
+
 @app.post("/api/v1/projects/{project_id}/chat/threads/{thread_id}/messages")
 def send_project_chat_message(project_id: str, thread_id: str, request: ProjectChatMessageRequest) -> dict:
     """Retrieve bounded context, call the configured provider order, and persist the exchange."""
@@ -2119,17 +2139,27 @@ def send_project_chat_message(project_id: str, thread_id: str, request: ProjectC
     # Summarize each batch as it leaves the recent-message window so no turns
     # disappear from future prompts merely because they were individually short.
     if old_messages:
+        summary_chars, summary_tokens = _chat_summary_limits(budget_chars)
         try:
-            summary = openrouter_chat([
-                {"role": "system", "content": "Update a concise, factual memory summary of this project discussion. Preserve decisions, terminology, constraints, unresolved questions, and user corrections. Do not invent facts. Return only the summary."},
+            updated_summary = str(openrouter_chat([
+                {"role": "system", "content": (
+                    "Update a concise, factual memory summary of this project discussion. Preserve decisions, "
+                    "terminology, constraints, unresolved questions, and user corrections. Do not invent facts. "
+                    f"Keep the summary under {summary_chars} characters. Return only the summary."
+                )},
                 {"role": "user", "content": f"Existing summary:\n{summary}\n\nOlder messages to incorporate:\n{old_text[:budget_chars]}"},
-            ], thread.get("model"), max_tokens=1200)
+            ], thread.get("model"), max_tokens=summary_tokens) or "").strip()
+            if not updated_summary:
+                raise ValueError("the summary was empty")
+            summary = updated_summary[:summary_chars]
             database.update_chat_thread(project_id, thread_id, {
                 "context_summary": summary,
                 "summary_through_ordinal": max(int(item.get("ordinal", -1)) for item in old_messages),
             })
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Could not compact chat history: {exc}") from exc
+            # Answer with the previous summary. summary_through_ordinal is not
+            # advanced, so the next message retries these turns.
+            logger.warning("Chat history summary failed for thread %s; answering with the previous summary: %s", thread_id, exc)
 
     context_blocks = []
     if knowledge:

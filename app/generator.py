@@ -579,6 +579,49 @@ def _provider_model(provider: str) -> str:
     return ((os.getenv(variable) or defaults[provider]).strip() if variable else "")
 
 
+def _raise_for_provider_status(response: requests.Response, provider: str, api_key: str) -> None:
+    """Raise for a non-2xx provider response, keeping the provider's own reason.
+
+    ``response.raise_for_status()`` reports only the status and URL. The
+    provider's JSON error message (``error.message``, ``error`` or ``message``)
+    says what was wrong, so it is added, shortened to 300 characters, with the
+    API key removed in case the provider echoed it.
+
+    Args:
+        response: The provider's HTTP response.
+        provider: Provider name, for the message.
+        api_key: The key sent, removed from the message if present.
+
+    Raises:
+        requests.HTTPError: When the status is 4xx or 5xx; ``response`` is kept.
+    """
+    if response.status_code < 400:
+        return
+    reason = ""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            reason = str(error.get("message") or error.get("type") or "")
+        elif error:
+            reason = str(error)
+        reason = reason or str(body.get("message") or body.get("detail") or "")
+    if not reason:
+        reason = (response.text or "").strip()
+    reason = " ".join(reason.split())
+    if api_key:
+        reason = reason.replace(api_key, "[redacted]")
+    if len(reason) > 300:
+        reason = reason[:297] + "..."
+    message = f"{provider} HTTP {response.status_code}"
+    if reason:
+        message += f": {reason}"
+    raise requests.HTTPError(message, response=response)
+
+
 def _openai_compatible_call(
     provider: str, messages: list[dict], api_key: str, max_tokens: int,
 ) -> dict:
@@ -604,12 +647,17 @@ def _openai_compatible_call(
         },
         timeout=LLM_HTTP_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    _raise_for_provider_status(response, provider, api_key)
     payload = response.json()
     choice = payload["choices"][0]
-    content = choice.get("message", {}).get("content")
+    message = choice.get("message") or {}
+    content = message.get("content")
     if not isinstance(content, str) or not content.strip():
-        raise ValueError(f"{provider} returned an empty assistant message.")
+        finish_reason = choice.get("finish_reason")
+        detail = f"finish_reason={finish_reason or 'none'}, max_tokens={max_tokens}"
+        if message.get("reasoning") and finish_reason == "length":
+            detail += "; the model spent the output limit on reasoning"
+        raise ValueError(f"{provider} returned an empty assistant message ({detail}).")
     reported_model = payload.get("model")
     return {
         "content": content.strip(),
@@ -701,7 +749,7 @@ def _anthropic_call(messages: list[dict], api_key: str, max_tokens: int) -> dict
     response = requests.post(
         ANTHROPIC_MESSAGES_URL, headers=headers, json=payload, timeout=LLM_HTTP_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    _raise_for_provider_status(response, "anthropic", api_key)
     body = response.json()
     stop_reason = body.get("stop_reason")
     if stop_reason == "refusal":
@@ -714,7 +762,7 @@ def _anthropic_call(messages: list[dict], api_key: str, max_tokens: int) -> dict
         if isinstance(block, dict) and block.get("type") == "text"
     )
     if not content.strip():
-        raise ValueError("anthropic returned no text content.")
+        raise ValueError(f"anthropic returned no text content (stop_reason={stop_reason or 'none'}, max_tokens={max_tokens}).")
     return {
         "content": content.strip(),
         "provider_metadata": {
@@ -746,7 +794,7 @@ def _call_provider(provider: str, messages: list[dict], api_key: str, max_tokens
             json={"model": model, "prompt": prompt, "temperature": 0.3, "max_tokens": max_tokens},
             timeout=LLM_HTTP_TIMEOUT_SECONDS,
         )
-        response.raise_for_status()
+        _raise_for_provider_status(response, provider, api_key)
         payload = response.json()
         content = payload["generations"][0]["text"] if payload.get("generations") else payload["text"]
     else:
@@ -757,7 +805,7 @@ def _call_provider(provider: str, messages: list[dict], api_key: str, max_tokens
             json={"inputs": prompt, "parameters": {"max_new_tokens": max_tokens, "temperature": 0.3}},
             timeout=LLM_HTTP_TIMEOUT_SECONDS,
         )
-        response.raise_for_status()
+        _raise_for_provider_status(response, provider, api_key)
         payload = response.json()
         content = payload[0]["generated_text"] if isinstance(payload, list) and payload else ""
 
@@ -806,18 +854,18 @@ def _chat_completion(
             raw_response = getattr(response, "text", "") if response is not None else ""
             status = f", HTTP {status_code}" if status_code else ""
             logger.warning(
-                "LLM provider %s failed%s (%s); checking configured fallbacks",
-                provider, status, type(exc).__name__,
+                "LLM provider %s failed%s (%s: %s); checking configured fallbacks",
+                provider, status, type(exc).__name__, str(exc).replace(api_key, "[redacted]")[:400],
             )
             attempts.append({
                 "provider": provider,
                 "model": _provider_model(provider) or None,
                 "status": "failed",
                 "http_status": status_code,
-                "error": str(exc),
+                "error": str(exc).replace(api_key, "[redacted]"),
                 "raw_response": raw_response,
             })
-            errors.append(f"{provider}: {exc}")
+            errors.append(f"{provider}: " + str(exc).replace(api_key, "[redacted]"))
     if errors:
         raise RuntimeError("All configured LLM providers failed. " + " | ".join(errors))
     raise RuntimeError("No LLM providers are configured. Set at least one provider API key in .env.")
