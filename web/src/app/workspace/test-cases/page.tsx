@@ -56,6 +56,46 @@ function useWideLayout(): boolean {
   return useSyncExternalStore(subscribeWide, () => window.matchMedia(WIDE_QUERY).matches, () => false);
 }
 
+const EXPANDED_KEY = 'aa-case-panel-expanded';
+const EXPANDED_EVENT = 'aa-case-panel-expanded-change';
+
+/** Subscribe to the stored expanded-panel choice, in this tab and others. */
+function subscribeExpanded(listener: () => void): () => void {
+  window.addEventListener('storage', listener);
+  window.addEventListener(EXPANDED_EVENT, listener);
+  return () => {
+    window.removeEventListener('storage', listener);
+    window.removeEventListener(EXPANDED_EVENT, listener);
+  };
+}
+
+/** Read the stored expanded-panel choice; storage may be unavailable. */
+function readExpanded(): boolean {
+  try {
+    return window.localStorage.getItem(EXPANDED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the case panel is widened for editing, remembered between visits.
+ *
+ * @returns The current choice and a setter that stores it.
+ */
+function usePanelExpanded(): [boolean, (next: boolean) => void] {
+  const expanded = useSyncExternalStore(subscribeExpanded, readExpanded, () => false);
+  const setExpanded = useCallback((next: boolean) => {
+    try {
+      window.localStorage.setItem(EXPANDED_KEY, next ? '1' : '0');
+    } catch {
+      // Keep working without storage; the choice then lasts until reload only via the event below.
+    }
+    window.dispatchEvent(new Event(EXPANDED_EVENT));
+  }, []);
+  return [expanded, setExpanded];
+}
+
 type ExecutionRun = {
   id: string; name: string; targets: TestCase[]; index: number;
   outcomes: Array<Record<string, unknown>>; files: Record<string, File>;
@@ -72,6 +112,7 @@ export default function TestCasesPage() {
   const projectId = project?.id || '';
   const { filters, setFilters, density, setDensity } = useCaseFilters();
   const wide = useWideLayout();
+  const [panelExpanded, setPanelExpanded] = usePanelExpanded();
 
   const [generated, setGenerated] = useState<TestCase[]>([]);
   const [outcome, setOutcome] = useState<GenerationOutcome | null>(null);
@@ -174,7 +215,13 @@ export default function TestCasesPage() {
 
   // Rows in list order, for Previous and Next in the panel.
   const listOrder = visibleGroups.flatMap((group) => group.cases);
-  const openCase = filters.caseId ? cases.find((item) => item.id === filters.caseId) || null : null;
+  const foundCase = filters.caseId ? cases.find((item) => item.id === filters.caseId) || null : null;
+  // A save reloads the project, which empties the case list until it arrives.
+  // Keep showing the open case meanwhile, so the panel keeps its tab and open steps.
+  const [heldCase, setHeldCase] = useState<TestCase | null>(null);
+  if (foundCase && foundCase !== heldCase) setHeldCase(foundCase);
+  const openCase = foundCase
+    || (filters.caseId && isLoadingTestCases && heldCase?.id === filters.caseId ? heldCase : null);
   const openIndex = openCase ? listOrder.findIndex((item) => item.id === openCase.id) : -1;
 
   /** Open a case, or close the panel, asking first when the panel has unsaved edits. */
@@ -429,6 +476,11 @@ export default function TestCasesPage() {
   ];
 
   const loadingCases = !project || isLoadingTestCases;
+  const collectionNames = useMemo(
+    () => Object.fromEntries(collections.map((item) => [String(item.id), String(item.name || '')])),
+    [collections],
+  );
+  const listHidden = Boolean(openCase && wide && panelExpanded);
   const panel = openCase ? (
     <CaseDetailPanel
       key={openCase.id}
@@ -440,7 +492,12 @@ export default function TestCasesPage() {
       result={results[openCase.id]}
       running={runningIds.has(openCase.id)}
       position={openIndex >= 0 ? String(openIndex + 1) + ' of ' + String(listOrder.length) : 'Hidden by filters'}
-      onRun={() => void runOne(openCase)}
+      endpoints={endpoints}
+      project={project}
+      collectionNames={collectionNames}
+      expanded={panelExpanded}
+      onToggleExpand={() => setPanelExpanded(!panelExpanded)}
+      onRun={(edited) => void runOne(edited || openCase)}
       onResult={recordResult}
       onDeleted={(id) => { forgetCases(new Set([id])); void refreshProject(); }}
       onSaved={() => void refreshProject()}
@@ -541,8 +598,8 @@ export default function TestCasesPage() {
               </div>
             ) : null}
 
-            <div className={openCase && wide ? 'grid items-start gap-4 grid-cols-[minmax(0,1fr)_30rem]' : ''}>
-              <div className="min-w-0">
+            <div className={openCase && wide && !panelExpanded ? 'grid items-start gap-4 grid-cols-[minmax(0,1fr)_30rem]' : ''}>
+              <div className={listHidden ? 'hidden' : 'min-w-0'}>
                 {loadingCases ? (
                   <div className="overflow-hidden rounded-lg border border-line bg-panel" role="status" aria-label="Loading test cases">
                     {Array.from({ length: 10 }, (_, index) => (
@@ -639,7 +696,7 @@ export default function TestCasesPage() {
       </PageShell>
 
       {openCase && !wide ? (
-        <Drawer open onClose={() => requestOpen(null)} title={openCase.name || 'Case details'} hideHeader width="max-w-[36rem]">
+        <Drawer open onClose={() => requestOpen(null)} title={openCase.name || 'Case details'} hideHeader width={panelExpanded ? 'max-w-[72rem]' : 'max-w-[36rem]'}>
           {panel}
         </Drawer>
       ) : null}
@@ -657,6 +714,10 @@ export default function TestCasesPage() {
         newCount={generated.length}
         onResponse={mergeResponse}
         refreshProject={refreshProject}
+        testCollections={testCollections}
+        onTestCollectionCreated={loadTestCollections}
+        revisions={project?.test_case_revisions || []}
+        generalCollections={project?.general_case_collections || []}
         onViewNew={() => {
           setGenerateOpen(false);
           setOnlyNew(true);

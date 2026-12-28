@@ -46,6 +46,9 @@ class TestCaseGenerateRequest(BaseModel):
     mode: Literal["Single", "General"] = "Single"
     case_collection_id: Optional[str] = None
     case_collection_name: Optional[str] = None
+    # Test case collection (a ``test-case-collections`` record) that receives
+    # generated Single cases. General cases use ``case_collection_*`` instead.
+    test_collection_id: Optional[str] = Field(default=None, max_length=200)
     project_chat_thread_id: Optional[str] = None
     project_chat_brief: Optional[str] = None
     project_brief_scope_ids: list[str] = Field(default_factory=list)
@@ -271,6 +274,8 @@ class FlowGenerateRequest(BaseModel):
     example_test_case_ids: list[str] = Field(default_factory=list)
     # Accepted for older clients; flow generation now lets the model determine output size.
     scenario_count: Optional[int] = None
+    # Test case collection (a ``test-case-collections`` record) that receives the flows.
+    test_collection_id: Optional[str] = Field(default=None, max_length=200)
     project_chat_thread_id: Optional[str] = None
     project_chat_brief: Optional[str] = None
     project_brief_scope_ids: list[str] = Field(default_factory=list)
@@ -397,11 +402,13 @@ class DiscoveredFlowGenerateRequest(BaseModel):
         source_id: Stable identifier shared by imported contract requests.
         candidate_ids: Ranked dependency paths selected by the user.
         business_requirements: Optional domain context for scenario generation.
+        test_collection_id: Optional test case collection that receives the flows.
     """
 
     source_id: str
     candidate_ids: list[str] = Field(default_factory=list)
     business_requirements: Optional[str] = None
+    test_collection_id: Optional[str] = Field(default=None, max_length=200)
     project_brief_scope_ids: list[str] = Field(default_factory=list)
     project_chat_thread_id: Optional[str] = None
     knowledge_coverage: Literal["changed", "full"] = "changed"

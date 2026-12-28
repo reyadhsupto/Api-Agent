@@ -1,4 +1,4 @@
-import { emptyAssertions } from '@/components/ui/AssertionsEditor';
+import { normalizeAssertionGroups } from '@/components/ui/AssertionsEditor';
 import { interpolateValue, resolveProjectVariables } from '@/lib/http-client';
 import type {
   ApiRequest, Assertions, CollectionAuth, HttpMethod, HttpResult, Project, RequestAuth, RequestBodyField,
@@ -179,18 +179,7 @@ export function bodyText(body: unknown): string {
 
 /** Normalise assertions read from storage into the repeatable editor shape. */
 export function normalizeAssertions(source: Assertions | undefined): Assertions {
-  const base = emptyAssertions();
-  if (!source) return base;
-  (Object.keys(base) as Array<keyof Assertions>).forEach((type) => {
-    const group = source[type];
-    if (!Array.isArray(group)) return;
-    base[type] = group.map((item) => ({
-      ...item,
-      id: item.id || newId(),
-      enabled: item.enabled !== false,
-    }));
-  });
-  return base;
+  return normalizeAssertionGroups(source);
 }
 
 /**

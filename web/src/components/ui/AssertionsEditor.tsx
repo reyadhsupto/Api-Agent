@@ -4,11 +4,14 @@ import React from 'react';
 
 import Icon from './Icon';
 import { Button, Checkbox, IconButton, Input, Textarea, cx } from './primitives';
+import {
+  ASSERTION_ORDER as ORDER, emptyAssertions, groupOf, newAssertionId as newId, normalizeAssertionGroups,
+} from '@/lib/assertions';
 import type { AssertionConfig, Assertions } from '@/types/api';
 
-type AssertionType = keyof Assertions;
+export { emptyAssertions, normalizeAssertionGroups };
 
-const ORDER: AssertionType[] = ['status', 'body_contains', 'jsonpath', 'response_schema'];
+type AssertionType = keyof Assertions;
 
 const LABELS: Record<AssertionType, string> = {
   status: 'Status code',
@@ -16,12 +19,6 @@ const LABELS: Record<AssertionType, string> = {
   jsonpath: 'Field value',
   response_schema: 'Response schema',
 };
-
-/** Return a unique identifier for a new assertion instance. */
-function newId(): string {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID();
-  return Math.random().toString(36).slice(2);
-}
 
 /**
  * Create one assertion with the defaults for its type.
@@ -37,25 +34,13 @@ export function makeAssertion(type: AssertionType): AssertionConfig {
 }
 
 /**
- * Build the empty assertion set used by a new case.
- *
- * @returns Every group present with no instances.
- */
-export function emptyAssertions(): Assertions {
-  return { status: [], body_contains: [], jsonpath: [], response_schema: [] };
-}
-
-/**
  * Count enabled instances across every group.
  *
  * @param assertions - Assertion groups to inspect.
  * @returns Number of assertions that will run.
  */
 export function countEnabled(assertions: Assertions): number {
-  return ORDER.reduce(
-    (total, type) => total + (assertions[type] || []).filter((item) => item.enabled).length,
-    0,
-  );
+  return ORDER.reduce((total, type) => total + groupOf(assertions, type).filter((item) => item.enabled).length, 0);
 }
 
 /**
@@ -65,7 +50,7 @@ export function countEnabled(assertions: Assertions): number {
  * @returns One record per enabled assertion, each tagged with its type.
  */
 export function flattenAssertions(assertions: Assertions): Array<Record<string, unknown>> {
-  return ORDER.flatMap((type) => (assertions[type] || [])
+  return ORDER.flatMap((type) => groupOf(assertions, type)
     .filter((item) => item.enabled)
     .map((item) => ({ ...item, type })));
 }

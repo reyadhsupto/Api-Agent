@@ -125,11 +125,12 @@ export interface CurlParseRequest {
   curl: string;
 }
 
-/** Selected dependency paths and optional business context for LLM generation. Attributes: source_id: Stable identifier shared by imported contract requests. candidate_ids: Ranked dependency paths selected by the user. business_requirements: Optional domain context for scenario generation. */
+/** Selected dependency paths and optional business context for LLM generation. Attributes: source_id: Stable identifier shared by imported contract requests. candidate_ids: Ranked dependency paths selected by the user. business_requirements: Optional domain context for scenario generation. test_collection_id: Optional test case collection that receives the flows. */
 export interface DiscoveredFlowGenerateRequest {
   source_id: string;
   candidate_ids?: string[];
   business_requirements?: string | null;
+  test_collection_id?: string | null;
   project_brief_scope_ids?: string[];
   project_chat_thread_id?: string | null;
   knowledge_coverage?: "changed" | "full";
@@ -147,6 +148,7 @@ export interface FlowGenerateRequest {
   project_id?: string | null;
   example_test_case_ids?: string[];
   scenario_count?: number | null;
+  test_collection_id?: string | null;
   project_chat_thread_id?: string | null;
   project_chat_brief?: string | null;
   project_brief_scope_ids?: string[];
@@ -313,6 +315,7 @@ export interface TestCaseGenerateRequest {
   mode?: "Single" | "General";
   case_collection_id?: string | null;
   case_collection_name?: string | null;
+  test_collection_id?: string | null;
   project_chat_thread_id?: string | null;
   project_chat_brief?: string | null;
   project_brief_scope_ids?: string[];

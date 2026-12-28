@@ -990,10 +990,10 @@ export default function ApiWorkspacePage() {
         requests={requests}
         runTask={runTask}
         onError={fail}
-        onGenerated={async (count) => {
+        onGenerated={async (count, collection) => {
           await refreshProject();
           setDiscovering(false);
-          showToast('Generated ' + formatCount(count, 'dependency flow') + '.', 'success');
+          showToast('Generated ' + formatCount(count, 'dependency flow') + (collection ? ' in ' + collection.name : '') + '.', 'success');
           router.push('/workspace/test-cases');
         }}
       />

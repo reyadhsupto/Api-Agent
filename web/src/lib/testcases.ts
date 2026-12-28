@@ -49,6 +49,8 @@ export interface GenerationInput {
   coverage: 'changed' | 'full';
   generalCollectionId?: string | null;
   generalCollectionName?: string | null;
+  /** Test case collection that receives Single and Flow cases; empty for none. */
+  testCollectionId?: string | null;
 }
 
 /**
@@ -101,6 +103,7 @@ export async function generateCases(input: GenerationInput): Promise<GenerationR
         ...context,
         endpoint_ids: input.endpoints.map((item) => item.id),
         ...(input.projectId ? {} : { endpoints: input.endpoints }),
+        test_collection_id: input.testCollectionId || null,
       }
     : {
       ...context,
@@ -112,6 +115,7 @@ export async function generateCases(input: GenerationInput): Promise<GenerationR
       source_endpoint_id: input.mode === 'Single' ? input.endpoints[0]?.id : null,
       case_collection_id: input.generalCollectionId || null,
       case_collection_name: input.generalCollectionName || null,
+      test_collection_id: input.mode === 'Single' ? input.testCollectionId || null : null,
     };
 
   // Project jobs return immediately; polling avoids keeping the browser, Next.js

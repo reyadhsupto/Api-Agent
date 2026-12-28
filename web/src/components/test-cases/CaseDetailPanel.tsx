@@ -2,7 +2,7 @@
 
 import React, { useRef, useState } from 'react';
 
-import AssertionsEditor, { countEnabled, emptyAssertions } from '@/components/ui/AssertionsEditor';
+import AssertionsEditor, { countEnabled, normalizeAssertionGroups } from '@/components/ui/AssertionsEditor';
 import {
   Badge, Button, IconButton, Menu, MethodBadge, Modal, Notice, Spinner, StatusPill, Tabs, Textarea, cx,
 } from '@/components/ui/primitives';
@@ -10,8 +10,16 @@ import { formatLatency, prettyPayload, relativeTime, truncate } from '@/lib/form
 import { api } from '@/lib/api';
 import { deleteCase, outcomeTone, recordManualOutcome, saveCases } from '@/lib/testcases';
 import { showToast } from '@/components/ui/toast';
-import type { Assertions, ExecutionResult, TestCase } from '@/types/api';
+import type { Assertions, ExecutionResult, FlowStep, Project, SavedRequest, TestCase } from '@/types/api';
 
+import FlowStepsEditor from './flow/FlowStepsEditor';
+import RequestForm from './flow/RequestForm';
+import ResolvedText from './flow/ResolvedText';
+import { caseCollectionId, runtimeValues, stepCollectionId } from './flow/resolve';
+import StepResults, { AssertionLines } from './flow/StepResults';
+import {
+  endpointOf, orderSteps, requestCopyOf, stepName, stepsForSave, validateSteps, type RequestCopy,
+} from './flow/stepModel';
 import { caseKind, splitCaseName } from './useTestCaseWorkspace';
 
 /**
@@ -41,7 +49,17 @@ export interface CaseDetailPanelProps {
   running: boolean;
   /** Position label such as "3 of 48". */
   position?: string;
-  onRun: () => void;
+  /** Saved requests, for adding flow steps and refreshing them. */
+  endpoints: SavedRequest[];
+  /** Project, for showing `{{variables}}` with their current values. */
+  project?: Project | null;
+  /** Request collection names by id. */
+  collectionNames: Record<string, string>;
+  /** Whether the panel is widened for editing. */
+  expanded: boolean;
+  onToggleExpand: () => void;
+  /** Run the case; `edited` is the just-saved version when Save and run was used. */
+  onRun: (edited?: TestCase) => void;
   onResult: (id: string, result: ExecutionResult) => void;
   onDeleted: (id: string) => void;
   onSaved: () => void;
@@ -52,19 +70,22 @@ export interface CaseDetailPanelProps {
 }
 
 /**
- * Show one case with its overview, assertions, request, result, and history.
+ * Show one case with its overview, request or steps, checks, result, and history.
  *
  * The header holds the one primary action: Run for API and Flow cases, Pass or
  * Fail for manual ones. Edits in any tab raise a footer with Save and Discard,
- * so changes are never hidden behind a menu. Mount it with `key={case.id}` so
- * switching cases starts from the stored values.
+ * so changes are never hidden behind a menu, and Run becomes Save and run so a
+ * run never uses unsaved edits. Flows are edited step by step, each with its
+ * own request copy, checks and values from earlier steps; case-level checks do
+ * not run for flows, so flows have no Assertions tab. Mount it with
+ * `key={case.id}` so switching cases starts from the stored values.
  *
  * @param props - Case, its state, and handlers.
  * @returns Panel element.
  */
 export default function CaseDetailPanel({
-  testCase, projectId, readOnly, status, lastRunAt, result, running, position,
-  onRun, onResult, onDeleted, onSaved, onDirtyChange, onPrev, onNext, onClose,
+  testCase, projectId, readOnly, status, lastRunAt, result, running, position, endpoints, project, collectionNames,
+  expanded, onToggleExpand, onRun, onResult, onDeleted, onSaved, onDirtyChange, onPrev, onNext, onClose,
 }: CaseDetailPanelProps) {
   const kind = caseKind(testCase);
   const isGeneral = kind === 'manual';
@@ -76,8 +97,15 @@ export default function CaseDetailPanel({
   const [description, setDescription] = useState(testCase.description || '');
   const [expectedResult, setExpectedResult] = useState(testCase.expected_result || '');
   const [testData, setTestData] = useState(testCase.test_data || '');
-  const [assertions, setAssertions] = useState<Assertions>(testCase.assertions || emptyAssertions());
-  const [requestText, setRequestText] = useState(JSON.stringify(testCase.request || {}, null, 2));
+  // Stored cases may hold either assertion shape; the editor needs lists.
+  const [assertions, setAssertions] = useState<Assertions>(() => normalizeAssertionGroups(testCase.assertions));
+  const [steps, setSteps] = useState<FlowStep[]>(() => orderSteps(testCase.steps));
+  const [request, setRequest] = useState<RequestCopy>(() => requestCopyOf(testCase.request));
+  // Blocking request errors (invalid JSON bodies) by step id, or "request" for a single case.
+  const [requestErrors, setRequestErrors] = useState<Record<string, string>>({});
+  const [attempted, setAttempted] = useState(false);
+  // Bumped on discard so the request and step editors start again from the stored case.
+  const [editorVersion, setEditorVersion] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [history, setHistory] = useState<ExecutionResult[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -88,16 +116,13 @@ export default function CaseDetailPanel({
   const [deleteOpen, setDeleteOpen] = useState(false);
 
   const flag = isFlaky(history || undefined);
-  const orderedFlowSteps = [...(testCase.steps || [])]
-    .map((step, sourceIndex) => ({ step, sourceIndex }))
-    .sort((left, right) => {
-      const leftOrder = Number(left.step.step_order);
-      const rightOrder = Number(right.step.step_order);
-      const safeLeft = Number.isFinite(leftOrder) ? leftOrder : left.sourceIndex;
-      const safeRight = Number.isFinite(rightOrder) ? rightOrder : right.sourceIndex;
-      return safeLeft - safeRight || left.sourceIndex - right.sourceIndex;
-    })
-    .map(({ step }) => step);
+  const orderedFlowSteps = steps;
+  // Incomplete mapping rows are only reported after a save attempt, so typing is not interrupted.
+  const stepIssues = isFlow
+    ? validateSteps(steps).filter((issue) => attempted || !issue.message.endsWith('needs a source and a destination.'))
+    : [];
+  const blockingRequestError = Object.values(requestErrors)[0] || null;
+  const singleScope = { project, collectionId: caseCollectionId(testCase, endpoints) };
   const manualSteps = (testCase.manual_steps || []).map((step) => String(step).trim()).filter(Boolean);
   const tags = testCase.technique_tags || [];
   const refs = testCase.requirement_refs || [];
@@ -123,45 +148,88 @@ export default function CaseDetailPanel({
     setDescription(testCase.description || '');
     setExpectedResult(testCase.expected_result || '');
     setTestData(testCase.test_data || '');
-    setAssertions(testCase.assertions || emptyAssertions());
-    setRequestText(JSON.stringify(testCase.request || {}, null, 2));
+    setAssertions(normalizeAssertionGroups(testCase.assertions));
+    setSteps(orderSteps(testCase.steps));
+    setRequest(requestCopyOf(testCase.request));
+    setRequestErrors({});
+    setAttempted(false);
+    setEditorVersion((current) => current + 1);
     setError(null);
     settle();
   };
 
-  /** Persist name, overview, assertions, and request edits. */
-  const save = async () => {
-    if (readOnly) return;
-    setBusy(true);
-    setError(null);
-    let request = testCase.request;
-    if (!isFlow && !isGeneral) {
-      try {
-        request = JSON.parse(requestText);
-      } catch {
-        setError('Request must be valid JSON before saving.');
-        setTab('request');
-        setBusy(false);
-        return;
-      }
+  /** Record or clear one blocking request error. */
+  const setRequestError = (key: string, message: string | null) => {
+    setRequestErrors((current) => {
+      if ((current[key] || null) === message) return current;
+      const next = { ...current };
+      if (message) next[key] = message;
+      else delete next[key];
+      return next;
+    });
+  };
+
+  /** The case as it would be saved now, or an error message. */
+  const buildCase = (): { value: TestCase } | { error: string; tab: string } => {
+    if (isFlow) {
+      const problems = validateSteps(steps);
+      if (problems.length) return { error: problems[0].message + (problems.length > 1 ? ' (' + String(problems.length - 1) + ' more on the steps below)' : ''), tab: 'steps' };
     }
-    try {
-      await saveCases(projectId, [{
+    if (blockingRequestError) return { error: blockingRequestError, tab: isFlow ? 'steps' : 'request' };
+    if (!isFlow && !isGeneral && !request.url.trim()) return { error: 'The request needs a URL.', tab: 'request' };
+    return {
+      value: {
         ...testCase,
         name: name.trim() || 'Untitled case',
         description,
         ...(isGeneral ? { expected_result: expectedResult.trim(), test_data: testData.trim() } : {}),
-        assertions,
-        request,
-      }]);
+        assertions: normalizeAssertionGroups(assertions),
+        ...(isFlow ? { steps: stepsForSave(steps) } : {}),
+        ...(!isFlow && !isGeneral ? { request: endpointOf(request) } : {}),
+      },
+    };
+  };
+
+  /**
+   * Persist name, overview, checks, and request or step edits.
+   *
+   * @returns The saved case, or null when it could not be saved.
+   */
+  const save = async (): Promise<TestCase | null> => {
+    if (readOnly) return null;
+    setAttempted(true);
+    const built = buildCase();
+    if ('error' in built) {
+      setError(built.error);
+      setTab(built.tab);
+      return null;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await saveCases(projectId, [built.value]);
       settle();
       showToast('Test case saved.', 'success');
       onSaved();
+      return built.value;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not save the case');
+      return null;
     } finally {
       setBusy(false);
     }
+  };
+
+  /** Run the case, saving edits first so history never records an unsaved version. */
+  const run = async () => {
+    if (dirty && !readOnly) {
+      const saved = await save();
+      if (!saved) return;
+      onRun(saved);
+    } else {
+      onRun();
+    }
+    setTab('result');
   };
 
   /** Load execution history the first time the tab opens. */
@@ -245,6 +313,12 @@ export default function CaseDetailPanel({
           {code ? <span className="font-mono text-micro font-semibold text-text-mute">{code}</span> : null}
           {position ? <span className="text-micro text-text-mute">{(code ? ' · ' : '') + position}</span> : null}
           <span className="ml-auto flex items-center">
+            <IconButton
+              icon={expanded ? 'collapse' : 'expand'}
+              label={expanded ? 'Collapse the panel' : 'Expand the panel'}
+              title={expanded ? 'Collapse the panel' : 'Expand the panel'}
+              onClick={onToggleExpand}
+            />
             <IconButton icon="arrowUp" label="Previous case" disabled={!onPrev} onClick={onPrev} />
             <IconButton icon="arrowDown" label="Next case" disabled={!onNext} onClick={onNext} />
             <Menu
@@ -288,8 +362,8 @@ export default function CaseDetailPanel({
                 </Button>
               </>
             ) : (
-              <Button small tone="primary" icon="play" loading={running} disabled={running} onClick={() => { onRun(); setTab('result'); }}>
-                {running ? 'Running…' : 'Run'}
+              <Button small tone="primary" icon="play" loading={running} disabled={running || busy || (dirty && Boolean(blockingRequestError))} onClick={() => void run()}>
+                {running ? 'Running…' : dirty && !readOnly ? 'Save and run' : 'Run'}
               </Button>
             )}
           </span>
@@ -310,8 +384,9 @@ export default function CaseDetailPanel({
         }}
         tabs={[
           { id: 'overview', label: 'Overview' },
-          { id: 'assertions', label: 'Assertions', badge: countEnabled(assertions) || undefined },
-          ...(isGeneral ? [] : [{ id: 'request', label: isFlow ? 'Steps' : 'Request' }]),
+          ...(isFlow ? [{ id: 'steps', label: 'Steps', badge: steps.length || undefined }] : []),
+          ...(!isFlow && !isGeneral ? [{ id: 'request', label: 'Request' }] : []),
+          ...(isFlow ? [] : [{ id: 'assertions', label: 'Assertions', badge: countEnabled(assertions) || undefined }]),
           { id: 'result', label: 'Result' },
           { id: 'history', label: 'History', badge: history?.length || undefined },
         ]}
@@ -383,13 +458,19 @@ export default function CaseDetailPanel({
                     const method = String(endpoint.method || '').trim().toUpperCase();
                     const url = String(endpoint.url || '').trim();
                     const endpointLabel = [method, url].filter(Boolean).join(' ');
-                    const instruction = String(step.description || endpointName || endpointLabel || 'Follow the request configured for this step.');
+                    const scope = { project, collectionId: stepCollectionId(step, endpoints), runtime: runtimeValues(step, index + 1) };
+                    const instruction = String(step.description || endpointName || endpointLabel || stepName(step, index + 1));
                     return (
                       <li key={String(step.step_id || step.step_order || index)} className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-2 px-3 py-2">
                         <span className="flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-panel text-micro font-bold text-accent">{index + 1}</span>
                         <div className="min-w-0">
                           <p className="whitespace-pre-wrap text-body-sm font-medium leading-relaxed text-text">{instruction}</p>
-                          {endpointLabel ? <p className="mt-0.5 aa-wrap-anywhere font-mono text-micro text-text-mute">{endpointLabel}</p> : null}
+                          {endpointLabel ? (
+                            <p className="mt-0.5 aa-wrap-anywhere font-mono text-micro text-text-mute">
+                              {method ? method + ' ' : ''}
+                              <ResolvedText text={url} scope={scope} />
+                            </p>
+                          ) : null}
                         </div>
                       </li>
                     );
@@ -398,12 +479,18 @@ export default function CaseDetailPanel({
               </section>
             ) : null}
 
+            {isFlow ? (
+              <Button small icon="edit" className="self-start" onClick={() => setTab('steps')}>
+                {readOnly ? 'View steps and checks' : 'Edit steps and checks'}
+              </Button>
+            ) : null}
+
             {!isGeneral && !isFlow && testCase.request ? (
               <section>
                 <h3 className="mb-1.5 text-micro font-semibold uppercase tracking-eyebrow text-text-mute">Request</h3>
                 <p className="flex min-w-0 items-center gap-2">
-                  <MethodBadge method={testCase.request.method} />
-                  <span className="aa-wrap-anywhere font-mono text-caption text-text-dim">{testCase.request.url}</span>
+                  <MethodBadge method={request.method} />
+                  <ResolvedText text={request.url} scope={singleScope} className="aa-wrap-anywhere font-mono text-caption text-text-dim" />
                 </p>
               </section>
             ) : null}
@@ -436,27 +523,35 @@ export default function CaseDetailPanel({
           </div>
         ) : null}
 
-        {tab === 'request' ? (
-          <div className="flex flex-col gap-1.5">
-            <p className="text-caption text-text-mute">
-              {isFlow ? 'Flows run their stored steps in order. Steps are read-only here.' : 'Edit the request JSON, then save the case to keep the change.'}
-            </p>
-            {isFlow ? (
-              <pre className="aa-scroll aa-wrap-anywhere max-h-[28rem] overflow-auto rounded-md border border-code-border bg-code-bg p-3 font-mono text-caption text-text">
-                {prettyPayload(testCase.steps)}
-              </pre>
-            ) : (
-              <Textarea
-                rows={14}
-                spellCheck={false}
-                aria-label="Request JSON"
-                className="font-mono text-caption"
-                value={requestText}
-                readOnly={readOnly}
-                onChange={(event) => { setRequestText(event.target.value); touch(); }}
-              />
-            )}
-          </div>
+        {tab === 'steps' && isFlow ? (
+          <FlowStepsEditor
+            key={editorVersion}
+            steps={steps}
+            onChange={(next) => { setSteps(next); touch(); }}
+            endpoints={endpoints}
+            collectionNames={collectionNames}
+            issues={stepIssues}
+            result={result}
+            readOnly={readOnly}
+            onRequestError={(stepId, message) => setRequestError(stepId, message)}
+            showExpandHint={!expanded}
+            project={project}
+            projectId={projectId}
+            caseId={testCase.id}
+            onExpand={onToggleExpand}
+          />
+        ) : null}
+
+        {tab === 'request' && !isFlow && !isGeneral ? (
+          <RequestForm
+            key={editorVersion}
+            value={request}
+            readOnly={readOnly}
+            onChange={(next) => { setRequest(next); touch(); }}
+            onErrorChange={(message) => setRequestError('request', message)}
+            scope={singleScope}
+            note="Edits change this case's copy only; the saved request in API Workspace is unchanged."
+          />
         ) : null}
 
         {tab === 'result' ? (
@@ -467,6 +562,8 @@ export default function CaseDetailPanel({
               {isGeneral ? 'Record a result with Pass or Fail.' : 'Run this case to see its response here.'}
               {lastRunAt ? ' Earlier runs are in History.' : ''}
             </p>
+          ) : isFlow ? (
+            <StepResults result={result} steps={steps} />
           ) : (
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -476,7 +573,7 @@ export default function CaseDetailPanel({
                 {result.latency_ms ? <Badge tone="neutral">{formatLatency(result.latency_ms)}</Badge> : null}
               </div>
               {result.request_url ? <p className="aa-wrap-anywhere font-mono text-caption text-text-dim">{result.request_url}</p> : null}
-              {result.assertion_detail ? <p className="aa-wrap-anywhere text-caption text-text-dim">{result.assertion_detail}</p> : null}
+              <AssertionLines detail={result.assertion_detail} />
               {result.request_body ? (
                 <details className="rounded-md border border-line bg-panel-alt px-2 py-1.5">
                   <summary className="cursor-pointer text-caption font-semibold text-text-dim">Request body</summary>
@@ -518,7 +615,7 @@ export default function CaseDetailPanel({
         <footer className="flex items-center gap-2 border-t border-line bg-panel-alt px-4 py-2.5">
           <span className="min-w-0 flex-1 text-caption font-semibold text-text-dim">Unsaved changes</span>
           <Button small tone="ghost" disabled={busy} onClick={discard}>Discard</Button>
-          <Button small tone="primary" icon="save" loading={busy} onClick={() => void save()}>Save</Button>
+          <Button small tone="primary" icon="save" loading={busy} disabled={Boolean(blockingRequestError)} title={blockingRequestError || undefined} onClick={() => void save()}>Save</Button>
         </footer>
       ) : null}
 

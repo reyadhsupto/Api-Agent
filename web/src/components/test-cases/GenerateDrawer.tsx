@@ -11,8 +11,11 @@ import { showToast } from '@/components/ui/toast';
 import { api } from '@/lib/api';
 import { formatCount } from '@/lib/format';
 import { answerClarifications, generateCases } from '@/lib/testcases';
+import ExampleCasePicker from './ExampleCasePicker';
+import TestCollectionPicker, { type TestCollection } from './TestCollectionPicker';
 import type {
   BriefScope, ChatThread, ClarificationQuestion, CoverageSummary, GenerationResponse, SavedRequest, TestCase,
+  TestCaseRevision,
 } from '@/types/api';
 
 type Mode = 'Single' | 'General' | 'Flow';
@@ -43,6 +46,14 @@ export interface GenerateDrawerProps {
   refreshProject: () => Promise<unknown> | void;
   /** Close the drawer and list only this session's new cases. */
   onViewNew: () => void;
+  /** Test case collections that Single and Flow cases can be saved into. */
+  testCollections: TestCollection[];
+  /** Reload the page's collection list after one is created here. */
+  onTestCollectionCreated: () => void;
+  /** Release revisions, for choosing examples by revision. */
+  revisions: TestCaseRevision[];
+  /** General collections, for choosing examples by collection. */
+  generalCollections: Array<{ id: string; name: string }>;
 }
 
 /** Add or remove one id from a list. */
@@ -62,7 +73,7 @@ function toggle(list: string[], id: string): string[] {
  */
 export default function GenerateDrawer({
   open, onClose, projectId, endpoints, savedCases, order, threads, scopes, outcome, newCount,
-  onResponse, refreshProject, onViewNew,
+  onResponse, refreshProject, onViewNew, testCollections, onTestCollectionCreated, revisions, generalCollections,
 }: GenerateDrawerProps) {
   const [mode, setMode] = useState<Mode>('Single');
   const [endpointIds, setEndpointIds] = useState<string[]>([]);
@@ -75,6 +86,7 @@ export default function GenerateDrawer({
   const [requirements, setRequirements] = useState('');
   const [coverage, setCoverage] = useState<'changed' | 'full'>('changed');
   const [generalName, setGeneralName] = useState('General scenarios');
+  const [testCollection, setTestCollection] = useState<TestCollection | null>(null);
   const [phase, setPhase] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
   const [taskTitle, setTaskTitle] = useState('Generating test cases with AI');
   const [progressVisible, setProgressVisible] = useState(false);
@@ -82,6 +94,10 @@ export default function GenerateDrawer({
   const [cooldown, setCooldown] = useState(false);
   // Answers belong to one generation; a new activity starts with empty answers.
   const [answerState, setAnswerState] = useState<{ activityId: string | null; values: Record<string, string> }>({ activityId: null, values: {} });
+
+  // Refined (superseded) or deleted cases are dropped from the choice; the server refuses them.
+  const usableCaseIds = new Set(savedCases.filter((item) => !item.superseded_by_activity_id).map((item) => item.id));
+  const chosenExampleIds = exampleIds.filter((id) => usableCaseIds.has(id));
 
   const activityId = outcome?.activityId || null;
   const answers = answerState.activityId === activityId ? answerState.values : {};
@@ -168,7 +184,7 @@ export default function GenerateDrawer({
       const response = await generateCases({
         mode,
         endpoints: selectedEndpoints,
-        exampleIds,
+        exampleIds: chosenExampleIds,
         requirements,
         projectId,
         threadId: threadId || null,
@@ -176,10 +192,12 @@ export default function GenerateDrawer({
         coverage,
         generalCollectionId: null,
         generalCollectionName: mode === 'General' ? generalName : null,
+        testCollectionId: mode === 'General' ? null : testCollection?.id || null,
       });
       const count = onResponse(response);
+      const destination = mode !== 'General' && testCollection ? testCollection.name : 'the project';
       setPhase(count ? 'done' : 'error');
-      setNote(count ? 'Added ' + formatCount(count, 'case') + ' to the project.' : 'No test cases were returned.');
+      setNote(count ? 'Added ' + formatCount(count, 'case') + ' to ' + destination + '.' : 'No test cases were returned.');
       await refreshProject();
     } catch (caught) {
       setPhase('error');
@@ -468,6 +486,26 @@ export default function GenerateDrawer({
             </div>
           </section>
 
+          {mode !== 'General' ? (
+            <section className="flex flex-col gap-1.5">
+              <label htmlFor="generate-test-collection" className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
+                Save to collection
+              </label>
+              <TestCollectionPicker
+                id="generate-test-collection"
+                projectId={projectId}
+                value={testCollection?.id || ''}
+                collections={testCollections}
+                disabled={phase === 'running'}
+                onChange={(_, collection) => setTestCollection(collection)}
+                onCreated={() => onTestCollectionCreated()}
+                hint={testCollection
+                  ? (mode === 'Flow' ? 'Generated flows' : 'Generated cases') + ' are saved in ' + testCollection.name + '.'
+                  : 'Cases are saved without a collection. Choose one, or create one, to group them.'}
+              />
+            </section>
+          ) : null}
+
           {mode === 'General' ? (
             <label className="flex flex-col gap-1.5">
               <span className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">Collection name</span>
@@ -542,20 +580,20 @@ export default function GenerateDrawer({
               <summary className="flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
                 <Icon name="chevronRight" size={13} className="text-text-mute" />
                 <span className="flex-1 text-caption font-semibold text-text">Example cases</span>
-                <span className="text-caption text-text-mute">{exampleIds.length ? formatCount(exampleIds.length, 'example') : 'None'}</span>
+                <span className="text-caption text-text-mute">{chosenExampleIds.length ? formatCount(chosenExampleIds.length, 'example') : 'None'}</span>
               </summary>
-              <p className="mt-2 text-caption text-text-mute">Checked cases show the providers the style you want.</p>
-              <div className="aa-scroll mt-1.5 flex max-h-[11rem] flex-col gap-1 overflow-y-auto">
-                {savedCases.map((item) => (
-                  <label key={item.id} className="flex cursor-pointer items-center gap-2 text-caption text-text-dim">
-                    <Checkbox
-                      checked={exampleIds.includes(item.id)}
-                      aria-label={'Use ' + item.name + ' as an example'}
-                      onChange={() => setExampleIds(toggle(exampleIds, item.id))}
-                    />
-                    <span className="truncate">{item.name}</span>
-                  </label>
-                ))}
+              <p className="mt-2 text-caption text-text-mute">
+                Chosen cases show the providers the style you want. Tick a whole collection or revision, or open one to pick single cases.
+              </p>
+              <div className="mt-2">
+                <ExampleCasePicker
+                  cases={savedCases}
+                  revisions={revisions}
+                  testCollections={testCollections}
+                  generalCollections={generalCollections}
+                  selected={chosenExampleIds}
+                  onChange={setExampleIds}
+                />
               </div>
             </details>
           ) : null}

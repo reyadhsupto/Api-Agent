@@ -911,6 +911,27 @@ def _assign_test_case_ids(project_id: str, test_cases: list[dict]) -> None:
     _assign_case_numbers(project_id, test_cases)
 
 
+ASSERTION_GROUPS = ("status", "body_contains", "jsonpath", "response_schema")
+
+
+def _drop_unknown_assertion_keys(test_cases: list[dict]) -> None:
+    """Remove assertion keys the executor does not read from cases and flow steps.
+
+    Models sometimes copy prompt hints (such as a script's ``test_names``) into
+    an assertions object. The executor ignores them, so they are dropped before
+    saving to keep stored cases to the four assertion types.
+    """
+    for test_case in test_cases:
+        holders = [test_case]
+        if isinstance(test_case.get("steps"), list):
+            holders.extend(step for step in test_case["steps"] if isinstance(step, dict))
+        for holder in holders:
+            assertions = holder.get("assertions")
+            if isinstance(assertions, dict):
+                for key in [key for key in assertions if key not in ASSERTION_GROUPS]:
+                    del assertions[key]
+
+
 def _ensure_response_schema_defaults(test_cases: list[dict]) -> None:
     """Add an editable disabled schema assertion to generated tests and flow steps.
 
@@ -3251,6 +3272,7 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
         }
         new_cases = []
         kept_cases = []
+        new_case_collection = _shared_test_collection(baseline)
         for source_case_id in keep_unchanged_ids:
             kept = copy.deepcopy(cases_by_id[source_case_id])
             kept.update({
@@ -3283,6 +3305,7 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
                 item["case_collection_name"] = (
                     (source_case or {}).get("case_collection_name") or default_general_collection[1]
                 )
+            _carry_test_collection(item, source_case, new_case_collection)
             if item.get("is_flow") or isinstance(item.get("steps"), list):
                 item["is_flow"] = True
                 for step_index, step in enumerate(item["steps"], start=1):
@@ -3459,6 +3482,7 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             if source_cases_to_refine else []
         )
         source_cases_by_id = {str(item.get("id")): item for item in source_cases_to_refine}
+        new_case_collection = _shared_test_collection(source_cases)
         represented_sources = []
         refined_by_source = {}
         new_cases = []
@@ -3509,6 +3533,7 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
                         step["step_id"] = str(uuid.uuid4())
                         step["step_order"] = step_index
                 _validate_editable_test_case(case)
+            _carry_test_collection(case, original, new_case_collection)
             if original:
                 refined_by_source[str(original.get("id"))] = case
             else:
@@ -3979,6 +4004,82 @@ def _get_workspace_record(project_id: str, record_type: str, record_id: str | No
         return get_one(project_id, record_type, str(record_id))
     return next((item for item in database.list_workspace_records(project_id, record_type) or []
                  if str(item.get("id")) == str(record_id)), None)
+
+
+TEST_COLLECTION_MISSING = (
+    "The chosen test case collection no longer exists. Choose another collection or create a new one."
+)
+
+
+def _resolve_test_collection(project_id: str | None, collection_id: str | None) -> dict | None:
+    """Return the test case collection that should receive generated cases.
+
+    Args:
+        project_id: Project that owns the collection.
+        collection_id: ``test-case-collections`` record ID, or empty for none.
+
+    Returns:
+        ``{"id", "name"}`` of the collection, or None when none was chosen.
+
+    Raises:
+        HTTPException: 422 when a collection is chosen without a project or
+            the collection does not exist in the project.
+    """
+    clean = str(collection_id or "").strip()
+    if not clean:
+        return None
+    if not project_id:
+        raise HTTPException(status_code=422, detail="A project is required to save cases into a test case collection.")
+    record = _get_workspace_record(project_id, "test-case-collections", clean)
+    if not record:
+        raise HTTPException(status_code=422, detail=TEST_COLLECTION_MISSING)
+    return {"id": str(record.get("id") or clean), "name": str(record.get("name") or clean).strip() or clean}
+
+
+def _assign_test_collection(test_cases: list[dict], collection: dict | None) -> None:
+    """Put every case in one test case collection; no collection leaves them unchanged."""
+    if not collection:
+        return
+    for case in test_cases:
+        case["test_collection_id"] = collection["id"]
+        case["test_collection_name"] = collection["name"]
+
+
+def _shared_test_collection(cases: list[dict]) -> dict | None:
+    """Return the test case collection every API case shares, or None.
+
+    New API cases added by a refinement or a release revision join that
+    collection, so a revision of one collection stays in it.
+    """
+    api_cases = [case for case in cases if case.get("case_kind") != "general"]
+    ids = {str(case.get("test_collection_id") or "") for case in api_cases}
+    if len(ids) != 1 or "" in ids:
+        return None
+    first = api_cases[0]
+    return {"id": str(first["test_collection_id"]),
+            "name": str(first.get("test_collection_name") or first["test_collection_id"])}
+
+
+def _carry_test_collection(case: dict, source_case: dict | None, fallback: dict | None) -> None:
+    """Keep a rewritten case in its source case's test case collection.
+
+    A case with a source takes that source's collection (or none). A new API
+    case takes ``fallback``. Collection fields the model wrote are dropped.
+
+    Args:
+        case: Case returned by the model, changed in place.
+        source_case: Saved case it rewrites, if any.
+        fallback: Collection for new API cases, from ``_shared_test_collection``.
+    """
+    case.pop("test_collection_id", None)
+    case.pop("test_collection_name", None)
+    if source_case is not None:
+        if source_case.get("test_collection_id"):
+            case["test_collection_id"] = source_case["test_collection_id"]
+            case["test_collection_name"] = source_case.get("test_collection_name") or source_case["test_collection_id"]
+        return
+    if fallback and case.get("case_kind") != "general":
+        _assign_test_collection([case], fallback)
 
 
 def _load_execution_run(project_id: str, run_id: str) -> dict:
@@ -6266,6 +6367,7 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
         query=request.business_requirements or "", knowledge_coverage=getattr(request, "knowledge_coverage", "changed"),
     )
     effective_context = _compose_generation_requirements(request.business_requirements, brief_context)
+    test_collection = _resolve_test_collection(project_id, getattr(request, "test_collection_id", None))
     endpoints = [
         item for item in project.get("endpoints", [])
         if item.get("contract", {}).get("source_id") == request.source_id
@@ -6341,7 +6443,9 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
                 step["variable_mappings"] = []
         test_case["is_flow"] = True
         test_case.setdefault("id", str(uuid.uuid4()))
+    _drop_unknown_assertion_keys(test_cases)
     _ensure_response_schema_defaults(test_cases)
+    _assign_test_collection(test_cases, test_collection)
     _assign_test_case_ids(project_id, test_cases)
     if not database.save_test_cases(project_id, test_cases):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -6633,6 +6737,8 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest, http_request:
         ) if project_id else None
         return {"test_cases": test_cases, "clarification_questions": trace.get("clarification_questions", []), "coverage_summary": trace.get("coverage_summary"), "activity": activity}
 
+    # Checked before the model call, so a deleted collection costs nothing.
+    test_collection = _resolve_test_collection(project_id, getattr(request, "test_collection_id", None))
     supplied_endpoints = request.endpoints or (
         [request.parsed_curl] if request.parsed_curl is not None else []
     )
@@ -6745,6 +6851,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest, http_request:
                 "body_contains": {"enabled": tc.get("expected_body_contains") is not None, "value": tc.get("expected_body_contains", "") or ""},
                 "jsonpath": {"enabled": False, "path": "", "expected_value": ""},
             }
+    _drop_unknown_assertion_keys(test_cases)
     _ensure_response_schema_defaults(test_cases)
     expected_endpoint_ids = set(endpoints_by_id)
     if len(expected_endpoint_ids) > 1 and assigned_endpoint_ids != expected_endpoint_ids:
@@ -6753,6 +6860,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest, http_request:
             status_code=502,
             detail=f"LLM did not generate cases for every selected endpoint: {', '.join(missing_ids)}",
         )
+    _assign_test_collection(test_cases, test_collection)
     _assign_test_case_ids(project_id, test_cases)
     if not database.save_test_cases(project_id, test_cases):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -6862,6 +6970,7 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
     )
     effective_context = _compose_generation_requirements(request.business_requirements, brief_context)
     examples = _load_generation_examples(project_id, request.example_test_case_ids, project)
+    test_collection = _resolve_test_collection(project_id, getattr(request, "test_collection_id", None))
     endpoint_ids = request.endpoint_ids
     if endpoint_ids:
         if len(set(endpoint_ids)) != len(endpoint_ids):
@@ -6926,7 +7035,9 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
             test_cases, script_dependencies(saved_ordered),
             {str(item.get("id")): str(item.get("name") or "") for item in saved_ordered},
         )
+    _drop_unknown_assertion_keys(test_cases)
     _ensure_response_schema_defaults(test_cases)
+    _assign_test_collection(test_cases, test_collection)
     _assign_test_case_ids(project_id, test_cases)
     if not database.save_test_cases(project_id, test_cases):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -6996,6 +7107,9 @@ def start_test_case_generation_job(
     else:
         body["mode"] = request.mode
         normalized = TestCaseGenerateRequest.model_validate(body).model_dump()
+    if request.mode in {"Single", "Flow"}:
+        # Refuse at once rather than failing the background job later.
+        _resolve_test_collection(project_id, normalized.get("test_collection_id"))
     job = database.create_test_case_generation_job(project_id, request.mode, {
         "mode": request.mode, "payload": normalized,
     })

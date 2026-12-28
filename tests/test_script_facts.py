@@ -349,3 +349,17 @@ def test_discovered_flow_route_uses_exact_script_mappings(monkeypatch):
     assert [(item["from"], item["to"]) for item in mappings] == [
         ("$.access_token", "variables.token"), ("$.user.id", "variables.userId"),
     ]
+
+
+def test_unknown_assertion_keys_are_dropped_before_saving():
+    """Script hints the model copied into assertions are removed from cases and steps."""
+    cases = [{
+        "assertions": {"status": {"enabled": True, "expected_status": 200}, "test_names": ["ok"]},
+        "steps": [{"assertions": {"status": [{"enabled": True, "expected_status": 200}],
+                                  "checked_fields": ["token"], "response_schema": {"enabled": False}}},
+                  "not a step"],
+    }, {"name": "no assertions"}]
+    main._drop_unknown_assertion_keys(cases)
+    assert set(cases[0]["assertions"]) == {"status"}
+    assert set(cases[0]["steps"][0]["assertions"]) == {"status", "response_schema"}
+    assert cases[1] == {"name": "no assertions"}

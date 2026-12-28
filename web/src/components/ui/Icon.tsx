@@ -45,7 +45,9 @@ export type IconName =
   | 'info'
   | 'clipboard'
   | 'bug'
-  | 'route';
+  | 'route'
+  | 'expand'
+  | 'collapse';
 
 const GLYPHS: Record<IconName, React.ReactNode> = {
   home: <><path d="M3 10.5L12 3l9 7.5" /><path d="M5.5 9.5V21h13V9.5M9.5 21v-7h5v7" /></>,
@@ -90,6 +92,8 @@ const GLYPHS: Record<IconName, React.ReactNode> = {
   clipboard: <><rect x="5" y="4" width="14" height="17" rx="2" /><path d="M9 4V3h6v1M9 11h6M9 15h4" /></>,
   bug: <><rect x="7" y="8" width="10" height="12" rx="5" /><path d="M9 8V6a3 3 0 0 1 6 0v2M3 13h4M17 13h4M4 7l3 3M20 7l-3 3M4 19l3-2M20 19l-3-2" /></>,
   route: <><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5" /></>,
+  expand: <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />,
+  collapse: <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />,
 };
 
 export interface IconProps extends React.SVGProps<SVGSVGElement> {

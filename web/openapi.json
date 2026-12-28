@@ -9336,6 +9336,18 @@
             ],
             "title": "Business Requirements"
           },
+          "test_collection_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Collection Id"
+          },
           "project_brief_scope_ids": {
             "items": {
               "type": "string"
@@ -9369,7 +9381,7 @@
           "source_id"
         ],
         "title": "DiscoveredFlowGenerateRequest",
-        "description": "Selected dependency paths and optional business context for LLM generation.\n\nAttributes:\n    source_id: Stable identifier shared by imported contract requests.\n    candidate_ids: Ranked dependency paths selected by the user.\n    business_requirements: Optional domain context for scenario generation."
+        "description": "Selected dependency paths and optional business context for LLM generation.\n\nAttributes:\n    source_id: Stable identifier shared by imported contract requests.\n    candidate_ids: Ranked dependency paths selected by the user.\n    business_requirements: Optional domain context for scenario generation.\n    test_collection_id: Optional test case collection that receives the flows."
       },
       "FlowDiscoveryRequest": {
         "properties": {
@@ -9441,6 +9453,18 @@
               }
             ],
             "title": "Scenario Count"
+          },
+          "test_collection_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Collection Id"
           },
           "project_chat_thread_id": {
             "anyOf": [
@@ -10225,6 +10249,18 @@
               }
             ],
             "title": "Case Collection Name"
+          },
+          "test_collection_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Collection Id"
           },
           "project_chat_thread_id": {
             "anyOf": [

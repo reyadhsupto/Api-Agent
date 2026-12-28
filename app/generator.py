@@ -450,6 +450,75 @@ def _example_case_summaries(test_cases: list[dict] | None) -> list[dict]:
     return summaries
 
 
+EXAMPLES_CHAR_BUDGET_DEFAULT = 24000
+EXAMPLES_CHAR_BUDGET_RANGE = (2000, 200000)
+_WARNED_EXAMPLE_BUDGETS: set[str] = set()
+
+
+def examples_char_budget() -> int:
+    """Return how many characters of example cases a generation prompt may hold.
+
+    Read from ``GENERATION_EXAMPLES_CHAR_BUDGET``. Unset, blank, or non-numeric
+    values use the default; other values are clamped to the allowed range,
+    with one warning in the log.
+
+    Returns:
+        int: The character budget for the examples block.
+    """
+    raw = str(os.getenv("GENERATION_EXAMPLES_CHAR_BUDGET") or "").strip().replace("_", "").replace(",", "")
+    if not raw:
+        return EXAMPLES_CHAR_BUDGET_DEFAULT
+    low, high = EXAMPLES_CHAR_BUDGET_RANGE
+    try:
+        value = int(raw)
+    except ValueError:
+        if raw not in _WARNED_EXAMPLE_BUDGETS:
+            _WARNED_EXAMPLE_BUDGETS.add(raw)
+            logger.warning("GENERATION_EXAMPLES_CHAR_BUDGET=%r is not a whole number; using %d.",
+                           raw, EXAMPLES_CHAR_BUDGET_DEFAULT)
+        return EXAMPLES_CHAR_BUDGET_DEFAULT
+    clamped = max(low, min(value, high))
+    if clamped != value and raw not in _WARNED_EXAMPLE_BUDGETS:
+        _WARNED_EXAMPLE_BUDGETS.add(raw)
+        logger.warning("GENERATION_EXAMPLES_CHAR_BUDGET=%d is outside %d to %d; using %d.", value, low, high, clamped)
+    return clamped
+
+
+def _examples_prompt_text(example_test_cases: list[dict] | None, intro: str) -> str:
+    """Write the examples block of a prompt, keeping it within the character budget.
+
+    Examples are kept in the order chosen. When the next one would pass the
+    budget, it and the rest are left out, and the block says how many were used,
+    so choosing a whole collection cannot overflow the model's context.
+
+    Args:
+        example_test_cases: Saved cases chosen as examples.
+        intro: Sentence that introduces the examples.
+
+    Returns:
+        str: The block, or an empty string when there are no examples.
+    """
+    summaries = _example_case_summaries(example_test_cases)
+    if not summaries:
+        return ""
+    budget = examples_char_budget()
+    kept: list[str] = []
+    used = 2  # The enclosing brackets.
+    for summary in summaries:
+        text = json.dumps(summary, ensure_ascii=False, separators=(',', ':'))
+        size = used + len(text) + (1 if kept else 0)  # A comma before every example but the first.
+        if size > budget:
+            break
+        kept.append(text)
+        used = size
+    note = ""
+    if len(kept) < len(summaries):
+        note = (f"(The first {len(kept)} of {len(summaries)} chosen examples are shown; "
+                "the rest were left out to fit the prompt size limit.)\n")
+        logger.info("Generation examples trimmed to %d of %d to fit %d characters.", len(kept), len(summaries), budget)
+    return f"\n{intro}\n{note}[{','.join(kept)}]\n"
+
+
 def _build_prompt(
     parsed_curl: dict | list[dict],
     business_requirements: str | None,
@@ -488,12 +557,10 @@ def _build_prompt(
             summary["script_checks"] = checks
         endpoint_context.append(summary)
 
-    examples = _example_case_summaries(example_test_cases)
-    examples_text = (
-        "\nExisting test cases to use as examples of scenario style and coverage. "
-        "Generate additional cases for the target request; do not copy or return these examples:\n"
-        f"{json.dumps(examples, ensure_ascii=False, separators=(',', ':'))}\n"
-        if examples else ""
+    examples_text = _examples_prompt_text(
+        example_test_cases,
+        "Existing test cases to use as examples of scenario style and coverage. "
+        "Generate additional cases for the target request; do not copy or return these examples:",
     )
 
     return (
@@ -1350,7 +1417,7 @@ def generate_discovered_flow_test_cases(
         "request target. Evidence with via \"script\" comes from a saved post-response script that stores the "
         "value as a variable; `variables.NAME` fills every {{NAME}} placeholder in that request, so do not also map "
         "the same value into a header or body field. A step's `script` lists its saved scripts' expected_statuses, "
-        "checked_fields, and test_names; treat them as grounded evidence for status and JSONPath assertions. Use status assertions and JSONPath assertions only when grounded in the "
+        "checked_fields, and test_names; treat them as grounded evidence for status and JSONPath assertions, written only in the status and jsonpath assertion lists (never as assertion keys of their own). Use status assertions and JSONPath assertions only when grounded in the "
         "supplied schema evidence. Add body_contains only for documented literals. Do not invent "
         "response schemas or expected values. Each step must contain only step_order, endpoint_id, "
         "description, assertions, and variable_mappings; do not include an endpoint object, headers, "
@@ -1395,12 +1462,10 @@ def _build_flow_prompt(
         for index, endpoint in enumerate(endpoints, start=1)
     ]
     requirements_text = f"\nBusiness Requirements:\n{business_requirements}\n" if business_requirements else ""
-    examples = _example_case_summaries(example_test_cases)
-    examples_text = (
-        "\nExisting test cases to use as examples of scenario style, assertions, and mappings. "
-        "Generate additional flows for the selected ordered endpoints; do not copy or return these examples:\n"
-        f"{json.dumps(examples, ensure_ascii=False, separators=(',', ':'))}\n"
-        if examples else ""
+    examples_text = _examples_prompt_text(
+        example_test_cases,
+        "Existing test cases to use as examples of scenario style, assertions, and mappings. "
+        "Generate additional flows for the selected ordered endpoints; do not copy or return these examples:",
     )
     return (
         "You are a Senior SQA Engineer specializing in Backend, Web, Mobile & large scale Enterprise application testing. Propose distinct, independently executable flow "
@@ -1422,7 +1487,8 @@ def _build_flow_prompt(
         "step uses it, give the later step the mapping {\"from\":\"<earlier step_order>:<from>\","
         "\"to\":\"variables.NAME\"}, adding transform when one is listed; variables.NAME fills every "
         "{{NAME}} in that request, so do not also map the value into the header or body field. Use "
-        "expected_statuses, checked_fields, and test_names as grounded evidence for assertions. Keep descriptions "
+        "expected_statuses, checked_fields, and test_names as grounded evidence for status and jsonpath "
+        "assertions; assertions only have the keys status, body_contains, jsonpath, and response_schema. Keep descriptions "
         "short. Do not include endpoint objects, URLs, headers, cookies, or request bodies in output; "
         "the application restores canonical request data. Omit unnecessary optional fields.\n"
         "Example step: {\"step_order\":1,\"endpoint_id\":\"saved-id\",\"description\":\"List doctors\","
