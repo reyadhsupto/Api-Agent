@@ -5958,6 +5958,69 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/collections/{collection_id}/scripts": {
+      "put": {
+        "summary": "Update Collection Scripts",
+        "description": "Replace the pre-request and post-response scripts of one collection.\n\nThey run in the browser before and after every request of the collection,\nahead of each request's own scripts.",
+        "operationId": "update_collection_scripts_api_v1_projects__project_id__collections__collection_id__scripts_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Collection Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Collection Scripts Api V1 Projects  Project Id  Collections  Collection Id  Scripts Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/environments": {
       "get": {
         "summary": "List Project Environments",
@@ -6581,6 +6644,224 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Save Endpoint Response Api V1 Projects  Project Id  Endpoints  Endpoint Id  Responses Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/collection-runs": {
+      "post": {
+        "summary": "Create Collection Run",
+        "description": "Keep a finished collection run in the project's run history.\n\nOnly the newest 200 runs of a project are kept. The browser masks\ncredentials and trims bodies before sending.\n\nRaises:\n    HTTPException: 404 for an unknown project; 413 when the run is larger than 5 MB.",
+        "operationId": "create_collection_run_api_v1_projects__project_id__collection_runs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CollectionRunCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Collection Run Api V1 Projects  Project Id  Collection Runs Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List Collection Runs",
+        "description": "List a project's collection runs, newest first, without their results.\n\nPass ``next_cursor`` back as ``cursor`` for the next page; it is null on the last page.",
+        "operationId": "list_collection_runs_api_v1_projects__project_id__collection_runs_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Collection Runs Api V1 Projects  Project Id  Collection Runs Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/collection-runs/{run_id}": {
+      "get": {
+        "summary": "Get Collection Run",
+        "description": "Return one collection run with its settings and per-request results.",
+        "operationId": "get_collection_run_api_v1_projects__project_id__collection_runs__run_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Collection Run Api V1 Projects  Project Id  Collection Runs  Run Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Collection Run",
+        "description": "Delete one collection run from the history.",
+        "operationId": "delete_collection_run_api_v1_projects__project_id__collection_runs__run_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Collection Run Api V1 Projects  Project Id  Collection Runs  Run Id  Delete"
                 }
               }
             }
@@ -8814,6 +9095,101 @@
         "title": "CollectionGenerationEligibilityRequest",
         "description": "Set generation eligibility for every saved request in one collection."
       },
+      "CollectionRunCreate": {
+        "properties": {
+          "collection_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Id"
+          },
+          "folder_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Id"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "stopped",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Message",
+            "default": ""
+          },
+          "started_at": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Started At"
+          },
+          "finished_at": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Finished At"
+          },
+          "duration_ms": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Duration Ms",
+            "default": 0
+          },
+          "summary": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Summary"
+          },
+          "config": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Config"
+          },
+          "results": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "maxItems": 5000,
+            "title": "Results"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "status",
+          "started_at",
+          "finished_at"
+        ],
+        "title": "CollectionRunCreate",
+        "description": "A finished collection run from the API Workspace runner, to keep in history."
+      },
       "ContractImportRequest": {
         "properties": {
           "collection_id": {
@@ -8847,6 +9223,18 @@
               }
             ],
             "title": "Collection Auth"
+          },
+          "collection_scripts": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Scripts"
           }
         },
         "type": "object",
@@ -8854,7 +9242,7 @@
           "collection_id"
         ],
         "title": "ContractImportRequest",
-        "description": "Reviewed requests and destination collection for an atomic import.\n\nAttributes:\n    collection_id: Project collection receiving the requests.\n    endpoints: Reviewed endpoint records selected for persistence.\n    variables: Source collection variables; only keys the destination\n        collection lacks are added.\n    collection_auth: Source collection auth, applied only while the\n        destination collection has none."
+        "description": "Reviewed requests and destination collection for an atomic import.\n\nAttributes:\n    collection_id: Project collection receiving the requests.\n    endpoints: Reviewed endpoint records selected for persistence.\n    variables: Source collection variables; only keys the destination\n        collection lacks are added.\n    collection_auth: Source collection auth, applied only while the\n        destination collection has none.\n    collection_scripts: Source collection scripts (``pre_request`` and\n        ``post_response``), applied only while the destination has none."
       },
       "ContractPreviewRequest": {
         "properties": {

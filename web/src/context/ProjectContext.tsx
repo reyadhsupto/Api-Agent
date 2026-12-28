@@ -4,7 +4,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import { usePathname } from 'next/navigation';
 
 import { api, fetchAllPages } from '@/lib/api';
-import type { CollectionAuth, Project, SavedRequest, TestCase, ValueRow } from '@/types/api';
+import type { CollectionAuth, Project, RequestScripts, SavedRequest, TestCase, ValueRow } from '@/types/api';
 
 const STORAGE_KEY = 'aa-project';
 const ELIGIBILITY_STORAGE_PREFIX = 'aa-generation-eligibility:';
@@ -29,6 +29,7 @@ interface ProjectContextValue {
   applyGenerationEligibility: (requestIds: string[], enabled: boolean) => void;
   applyProjectVariableUpdate: (scope: 'environment' | 'collection', scopeId: string, variables: ValueRow[]) => void;
   applyCollectionAuthUpdate: (collectionId: string, auth: CollectionAuth) => void;
+  applyCollectionScriptsUpdate: (collectionId: string, scripts: RequestScripts) => void;
 }
 
 const ProjectContext = createContext<ProjectContextValue | undefined>(undefined);
@@ -292,6 +293,16 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
     } : current);
   }, []);
 
+  /** Update collection scripts in the local project cache immediately. */
+  const applyCollectionScriptsUpdate = useCallback((collectionId: string, scripts: RequestScripts) => {
+    setProject((current) => current ? {
+      ...current,
+      collections: (current.collections || []).map((collection) => (
+        collection.id === collectionId ? { ...collection, scripts } : collection
+      )),
+    } : current);
+  }, []);
+
   useEffect(() => {
     void refreshProjects();
   }, [refreshProjects]);
@@ -324,7 +335,8 @@ export function ProjectProvider({ children }: { children: React.ReactNode }) {
     applyGenerationEligibility,
     applyProjectVariableUpdate,
     applyCollectionAuthUpdate,
-  }), [projects, selectedProjectId, setSelectedProjectId, project, isLoading, isLoadingProject, isLoadingTestCases, error, refreshProjects, refreshProject, applyGenerationEligibility, applyProjectVariableUpdate, applyCollectionAuthUpdate]);
+    applyCollectionScriptsUpdate,
+  }), [projects, selectedProjectId, setSelectedProjectId, project, isLoading, isLoadingProject, isLoadingTestCases, error, refreshProjects, refreshProject, applyGenerationEligibility, applyProjectVariableUpdate, applyCollectionAuthUpdate, applyCollectionScriptsUpdate]);
 
   return <ProjectContext.Provider value={value}>{children}</ProjectContext.Provider>;
 }

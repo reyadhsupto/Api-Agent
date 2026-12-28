@@ -241,6 +241,7 @@ export async function sendBrowserRequest(
   variables: Record<string, string | number | boolean | null>,
   timeoutMs = 60_000,
   selectedFiles: Record<string, File> = {},
+  signal?: AbortSignal,
 ): Promise<HttpResult> {
   const resolved = interpolateApiRequest(request, variables);
   const rawUrl = String(resolved.url || '').trim();
@@ -304,6 +305,9 @@ export async function sendBrowserRequest(
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const forwardAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) forwardAbort();
+  else signal?.addEventListener('abort', forwardAbort, { once: true });
   const started = performance.now();
 
   try {
@@ -327,6 +331,7 @@ export async function sendBrowserRequest(
     };
   } finally {
     window.clearTimeout(timer);
+    signal?.removeEventListener('abort', forwardAbort);
   }
 }
 

@@ -7,7 +7,7 @@ import { Badge, Button, Checkbox, Field, Input, MethodBadge, Modal, Select, Text
 import { LLM_TIMEOUT_MS, api } from '@/lib/api';
 import { formatCount } from '@/lib/format';
 import { isSensitiveVariable } from '@/lib/http-client';
-import type { Collection, CollectionAuth, ProjectEnvironment, ValueRow } from '@/types/api';
+import type { Collection, CollectionAuth, ProjectEnvironment, RequestScripts, ValueRow } from '@/types/api';
 
 import { BODY_TYPES } from '../draft';
 import NameDialog from './NameDialog';
@@ -27,6 +27,8 @@ interface ImportPreview {
   /** Folder paths, such as "Payments / Refunds", in document order. */
   folders?: string[];
   collection_auth?: CollectionAuth | null;
+  /** Collection-level Postman scripts. */
+  collection_scripts?: RequestScripts | null;
   warnings?: string[];
   /** Variables that start request URLs but have no value. */
   missing_variables?: string[];
@@ -36,6 +38,7 @@ interface ImportPreview {
 export interface ImportExtras {
   variables: ValueRow[];
   collection_auth: CollectionAuth | null;
+  collection_scripts: RequestScripts | null;
 }
 
 const LEADING_VARIABLE = /^\{\{\s*([^{}]+?)\s*\}\}/;
@@ -194,6 +197,7 @@ export default function ImportDialog({
       await runTask('Saving imported endpoints', () => onImport(destination, chosen, {
         variables,
         collection_auth: preview.collection_auth || null,
+        collection_scripts: preview.collection_scripts || null,
       }));
       setPreview(null);
       setFile(null);
@@ -268,6 +272,16 @@ export default function ImportDialog({
   });
   const grouped = groups.some((group) => group.path);
   const auth = preview?.collection_auth || null;
+  const sourceScripts = preview?.collection_scripts || null;
+  const scriptNames = [
+    sourceScripts?.pre_request?.trim() ? 'pre-request' : '',
+    sourceScripts?.post_response?.trim() ? 'post-response' : '',
+  ].filter(Boolean);
+  const requestScripts = endpoints.filter((endpoint) => {
+    const scripts = endpoint.scripts as RequestScripts | undefined;
+    return Boolean(scripts?.pre_request?.trim() || scripts?.post_response?.trim());
+  }).length;
+  const targetHasScripts = Boolean(target?.scripts?.pre_request?.trim() || target?.scripts?.post_response?.trim());
   const warnings = preview?.warnings || [];
   const targetHasAuth = Boolean(target?.auth?.mode && target.auth.mode !== 'none');
 
@@ -417,7 +431,7 @@ export default function ImportDialog({
               </Field>
               <Button icon="plus" onClick={() => setCreating(true)}>New collection</Button>
             </div>
-            {variables.length || auth || warnings.length ? (
+            {variables.length || auth || scriptNames.length || requestScripts || warnings.length ? (
               <section aria-label="Collection settings from the source" className="rounded-md border border-line">
                 {variables.length ? (
                   <div className="border-b border-line-soft last:border-0">
@@ -457,6 +471,23 @@ export default function ImportDialog({
                     {target ? (
                       targetHasAuth
                         ? <Badge tone="neutral" dot={false} title="The collection already has auth, so it is not changed.">Kept: collection has auth</Badge>
+                        : <Badge tone="ok" dot={false}>Will be set</Badge>
+                    ) : null}
+                  </div>
+                ) : null}
+                {scriptNames.length || requestScripts ? (
+                  <div className="flex items-center gap-2 border-b border-line-soft px-3 py-2 text-caption last:border-0">
+                    <Icon name="code" size={13} className="shrink-0 text-text-mute" />
+                    <span className="font-semibold text-text-dim">Scripts</span>
+                    <span className="min-w-0 flex-1 truncate text-micro text-text-mute">
+                      {[
+                        scriptNames.length ? 'Collection ' + scriptNames.join(' and ') : '',
+                        requestScripts ? formatCount(requestScripts, 'request') + ' with scripts' : '',
+                      ].filter(Boolean).join(' · ')}
+                    </span>
+                    {target && scriptNames.length ? (
+                      targetHasScripts
+                        ? <Badge tone="neutral" dot={false} title="The collection already has scripts, so they are not changed.">Kept: collection has scripts</Badge>
                         : <Badge tone="ok" dot={false}>Will be set</Badge>
                     ) : null}
                   </div>

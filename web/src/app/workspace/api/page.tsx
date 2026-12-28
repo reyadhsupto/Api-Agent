@@ -10,8 +10,11 @@ import ImportDialog from '@/components/api-workspace/dialogs/ImportDialog';
 import NameDialog from '@/components/api-workspace/dialogs/NameDialog';
 import ShortcutsDialog, { type Shortcut } from '@/components/api-workspace/dialogs/ShortcutsDialog';
 import {
-  buildRequest, downloadBlob, effectiveAuthHeader, isEligible, multipartEnvelope, type DeleteTarget, type Draft, type Row,
+  downloadBlob, effectiveAuthHeader, isEligible, type DeleteTarget, type Row,
 } from '@/components/api-workspace/draft';
+import { executeRequest } from '@/components/api-workspace/execution';
+import RunnerView from '@/components/api-workspace/runner/RunnerView';
+import { useCollectionRunner } from '@/components/api-workspace/runner/useCollectionRunner';
 import RequestEditor, { type SendMode } from '@/components/api-workspace/RequestEditor';
 import RequestNavigator, { focusNavigatorSearch, type NavigatorActions } from '@/components/api-workspace/RequestNavigator';
 import RequestTabsBar from '@/components/api-workspace/RequestTabsBar';
@@ -27,15 +30,13 @@ import Icon from '@/components/ui/Icon';
 import { Button, EmptyState, IconButton, Menu, Modal } from '@/components/ui/primitives';
 import { showToast } from '@/components/ui/toast';
 import { useProject } from '@/context/ProjectContext';
-import { ApiError, LLM_TIMEOUT_MS, api, apiDownload } from '@/lib/api';
+import { ApiError, api, apiDownload } from '@/lib/api';
 import { buildCurlCommand } from '@/lib/curl';
-import {
-  evaluateClientAssertions, interpolateValue, resolveProjectVariables, sendBrowserRequest,
-} from '@/lib/http-client';
+import { interpolateValue, resolveProjectVariables } from '@/lib/http-client';
 import { formatCount } from '@/lib/format';
 import type {
-  Collection, CollectionAuth, CollectionFolder, EndpointResponse, HttpResult, ProjectEnvironment,
-  RequestBodyField, RequestBodyType, SavedRequest, ValueRow,
+  Collection, CollectionAuth, CollectionFolder, EndpointResponse, Project, ProjectEnvironment,
+  RequestBodyField, RequestBodyType, RequestScripts, SavedRequest, ValueRow,
 } from '@/types/api';
 
 /** What the shared name dialog is currently asking for. */
@@ -79,6 +80,7 @@ interface ImportResult {
   folders_reused?: number;
   variables_added?: string[];
   auth_applied?: boolean;
+  scripts_applied?: boolean;
 }
 
 /** Sentence for the import toast, such as "Imported 4 requests into 2 folders, added 3 variables." */
@@ -90,6 +92,7 @@ function importSummary(result: ImportResult, sent: number): string {
   const extras = [
     added ? 'added ' + formatCount(added, 'variable') : '',
     result.auth_applied ? 'set the collection auth' : '',
+    result.scripts_applied ? 'set the collection scripts' : '',
   ].filter(Boolean);
   return text + (extras.length ? ', ' + extras.join(', ') : '') + '.';
 }
@@ -98,7 +101,7 @@ export default function ApiWorkspacePage() {
   const router = useRouter();
   const {
     project, isLoading, isLoadingProject, refreshProject, refreshProjects,
-    applyGenerationEligibility, applyProjectVariableUpdate, applyCollectionAuthUpdate,
+    applyGenerationEligibility, applyProjectVariableUpdate, applyCollectionAuthUpdate, applyCollectionScriptsUpdate,
   } = useProject();
   const wide = useWideWorkspace();
   const mod = modKey(useIsMac());
@@ -121,12 +124,29 @@ export default function ApiWorkspacePage() {
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [confirmProject, setConfirmProject] = useState(false);
   const [saveFirstOpen, setSaveFirstOpen] = useState(false);
+  const [runnerOpen, setRunnerOpen] = useState(false);
+  const [runnerActive, setRunnerActive] = useState(false);
+  const [confirmCloseRunner, setConfirmCloseRunner] = useState(false);
 
   const tabs = useDrafts(project, {
     onError: fail,
     onInfo: (text) => showToast(text, 'success'),
   });
   const { active, drafts, update, updateTab } = tabs;
+  const runner = useCollectionRunner({
+    project, sendMode, applyVariableUpdate: applyProjectVariableUpdate, notify: showToast,
+  });
+  const runnerRunning = runner.running;
+
+  // Warn before leaving the page while a run is going on.
+  useEffect(() => {
+    if (!runnerRunning) return undefined;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [runnerRunning]);
 
   const collections = useMemo(() => project?.collections || [], [project?.collections]);
   const requests = useMemo(() => project?.endpoints || [], [project?.endpoints]);
@@ -187,45 +207,15 @@ export default function ApiWorkspacePage() {
   }
 
   /**
-   * Send a draft directly from the browser, or through the backend proxy when
-   * chosen or when CORS blocks the direct call. With checks, the response is
-   * evaluated against them.
+   * Send the active request, optionally evaluating its enabled checks.
+   *
+   * The collection's and the request's pre-request scripts run first (in the
+   * browser sandbox); a script error stops the send. Variable changes are saved
+   * before sending, then the post-response scripts run on the response.
    */
-  async function transmit(draft: Draft, checks?: Array<Record<string, unknown>>): Promise<HttpResult> {
-    const request = buildRequest(draft, project);
-    const multipart = draft.bodyType === 'multipart';
-    const viaProxy = () => {
-      if (checks) {
-        const payload = { request, assertions: checks };
-        return api.post<HttpResult>(
-          multipart ? '/api/v1/http/execute-assertions/multipart' : '/api/v1/http/execute-assertions',
-          multipart ? multipartEnvelope(payload, draft.bodyFiles) : payload,
-          { timeoutMs: LLM_TIMEOUT_MS },
-        );
-      }
-      return api.post<HttpResult>(
-        multipart ? '/api/v1/http/send/multipart' : '/api/v1/http/send',
-        multipart ? multipartEnvelope(request, draft.bodyFiles) : request,
-        { timeoutMs: LLM_TIMEOUT_MS },
-      );
-    };
-    if (sendMode === 'proxy') return viaProxy();
-    try {
-      const variables = resolveProjectVariables(project, draft.collectionId);
-      const raw = await sendBrowserRequest(request, variables, 60_000, draft.bodyFiles);
-      return checks ? evaluateClientAssertions(raw, checks) : raw;
-    } catch (reason) {
-      if (!(reason instanceof TypeError)) throw reason;
-      const result = await viaProxy();
-      showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success');
-      return result;
-    }
-  }
-
-  /** Send the active request, optionally evaluating its enabled checks. */
   async function send(withChecks = false) {
     const draft = active;
-    if (!draft || draft.busy || !draft.url.trim()) return;
+    if (!draft || draft.busy || !draft.url.trim() || !project) return;
     let checks: Array<Record<string, unknown>> | undefined;
     if (withChecks) {
       checks = flattenAssertions(draft.assertions);
@@ -234,13 +224,25 @@ export default function ApiWorkspacePage() {
         return;
       }
     }
-    updateTab(draft.tabId, { busy: true, error: undefined });
-    try {
-      const result = await transmit(draft, checks);
-      updateTab(draft.tabId, { response: result, busy: false, bodyFiles: {}, error: undefined });
-    } catch (reason) {
-      updateTab(draft.tabId, { busy: false, bodyFiles: {}, error: describeError(reason) });
-    }
+    updateTab(draft.tabId, { busy: true, error: undefined, scriptRun: undefined });
+    let working: Project = project;
+    const outcome = await executeRequest(draft, {
+      getProject: () => working,
+      setProject: (next) => { working = next; },
+      sendMode,
+      persistVariables: true,
+      applyVariableUpdate: applyProjectVariableUpdate,
+      onProxyFallback: () => showToast('Direct browser fetch was blocked by CORS; used backend proxy.', 'success'),
+    }, { checks });
+    const run = outcome.scriptRun;
+    const keepRun = outcome.hasScripts || run.console.length > 0 || run.tests.length > 0 || run.errors.length > 0;
+    updateTab(draft.tabId, {
+      busy: false,
+      bodyFiles: {},
+      response: outcome.result || undefined,
+      error: outcome.result ? undefined : outcome.error || 'Request failed',
+      scriptRun: keepRun ? run : undefined,
+    });
   }
 
   /** Save the active request into its collection and folder. */
@@ -286,6 +288,7 @@ export default function ApiWorkspacePage() {
         apiKey: draft.apiKey,
       },
       assertions: draft.assertions,
+      scripts: { pre_request: draft.preRequestScript, post_response: draft.postResponseScript },
       folder_id: draft.folderId ?? null,
     };
     setSaving(true);
@@ -498,6 +501,14 @@ export default function ApiWorkspacePage() {
     showToast('Collection auth saved.', 'success');
   }
 
+  /** Save a collection's scripts. Throws on failure. */
+  async function saveCollectionScripts(collectionId: string, scripts: RequestScripts) {
+    if (!project) return;
+    const saved = await api.put<{ scripts: RequestScripts }>(`/api/v1/projects/${project.id}/collections/${collectionId}/scripts`, { scripts });
+    applyCollectionScriptsUpdate(collectionId, saved?.scripts || scripts);
+    showToast('Collection scripts saved.', 'success');
+  }
+
   /** Delete the confirmed collection, folder, or request and close its tabs. Throws on failure. */
   async function confirmDelete() {
     if (!project || !deleteTarget) return;
@@ -618,13 +629,13 @@ export default function ApiWorkspacePage() {
       const modal = document.querySelector('[role="dialog"][aria-modal="true"]');
       const withMod = event.metaKey || event.ctrlKey;
       if (withMod && event.key === 'Enter') {
-        if (event.defaultPrevented || modal) return;
+        if (event.defaultPrevented || modal || runnerActive) return;
         event.preventDefault();
         void send();
         return;
       }
       if (withMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
-        if (modal || !active) return;
+        if (modal || !active || runnerActive) return;
         event.preventDefault();
         void saveDraft();
         return;
@@ -659,6 +670,36 @@ export default function ApiWorkspacePage() {
     return () => document.removeEventListener('keydown', listener);
   }, []);
 
+  /** Show the Runner tab, optionally on one collection or folder. */
+  function openRunner(collectionId?: string, folderId: string | null = null) {
+    if (collectionId && !runner.running) runner.openScope({ collectionId, folderId });
+    setRunnerOpen(true);
+    setRunnerActive(true);
+    setNavOpen(false);
+  }
+
+  /** Close the Runner tab; with a run going on, ask first. */
+  function closeRunner(force = false) {
+    if (runner.running && !force) {
+      setConfirmCloseRunner(true);
+      return;
+    }
+    if (runner.running) runner.stop();
+    setRunnerOpen(false);
+    setRunnerActive(false);
+  }
+
+  /** Open a saved request in a tab, leaving the runner. */
+  function openRequestById(requestId: string) {
+    const saved = requests.find((item) => item.id === requestId);
+    if (!saved) {
+      showToast('That request no longer exists.', 'error');
+      return;
+    }
+    tabs.openSaved(saved);
+    setRunnerActive(false);
+  }
+
   if (!project) {
     return (
       <div className="aa-scroll h-full overflow-y-auto px-4 py-5 sm:px-6">
@@ -674,10 +715,12 @@ export default function ApiWorkspacePage() {
   const navigatorActions: NavigatorActions = {
     onOpen: (request) => {
       tabs.openSaved(request);
+      setRunnerActive(false);
       setNavOpen(false);
     },
     onNewRequest: (collectionId, folderId) => {
       tabs.createDraft(collectionId, folderId);
+      setRunnerActive(false);
       setNavOpen(false);
     },
     onNewCollection: askNewCollection,
@@ -709,6 +752,7 @@ export default function ApiWorkspacePage() {
     onDeleteRequest: askDeleteRequest,
     onToggleEligible: applyGenerationEligibility,
     onGenerate: goToGeneration,
+    onRun: (collection, folder) => openRunner(collection.id, folder?.id ?? null),
   };
 
   const navigatorPane = (
@@ -790,6 +834,9 @@ export default function ApiWorkspacePage() {
           >
             Generate tests{eligibleCount ? ' (' + String(eligibleCount) + ')' : ''}
           </Button>
+          <Button small icon="play" onClick={() => openRunner()} title="Run a collection or folder, and see past runs.">
+            <span className="hidden sm:inline">Runner</span>
+          </Button>
           <IconButton icon="info" label="Keyboard shortcuts (?)" onClick={() => setShortcutsOpen(true)} />
           <Menu
             label="More actions"
@@ -809,13 +856,35 @@ export default function ApiWorkspacePage() {
         navOpen={navOpen}
         onNavOpenChange={setNavOpen}
         responseMaximized={responseMaximized}
+        main={runnerOpen && runnerActive ? (
+          <RunnerView
+            runner={runner}
+            project={project}
+            collections={collections}
+            sendMode={sendMode}
+            onSendModeChange={setSendMode}
+            onOpenRequest={openRequestById}
+          />
+        ) : undefined}
         tabsBar={(
           <RequestTabsBar
             drafts={drafts}
-            activeId={tabs.activeId}
-            onSelect={tabs.setActiveId}
+            activeId={runnerActive ? null : tabs.activeId}
+            onSelect={(tabId) => {
+              setRunnerActive(false);
+              tabs.setActiveId(tabId);
+            }}
+            pinned={runnerOpen ? {
+              active: runnerActive,
+              running: runner.running,
+              onSelect: () => setRunnerActive(true),
+              onClose: () => closeRunner(),
+            } : undefined}
             onClose={tabs.closeDraft}
-            onNew={() => tabs.createDraft()}
+            onNew={() => {
+              setRunnerActive(false);
+              tabs.createDraft();
+            }}
             onReorder={tabs.reorderTabs}
             environments={project.environments || []}
             onActivateEnvironment={(envId) => void activateEnvironment(envId)}
@@ -876,6 +945,7 @@ export default function ApiWorkspacePage() {
           <ResponsePane
             key={active.tabId}
             result={active.response}
+            scriptRun={active.scriptRun}
             error={active.error}
             busy={active.busy}
             savedResponses={savedResponses}
@@ -884,6 +954,7 @@ export default function ApiWorkspacePage() {
             onSelectExample={(example) => updateTab(active.tabId, {
               response: { status: example.status_code, elapsed_ms: example.elapsed_ms, headers: example.headers, body: example.body },
               error: undefined,
+              scriptRun: undefined,
             })}
             onDeleteExample={(exampleId) => void deleteExample(exampleId)}
             onRunChecks={() => void send(true)}
@@ -941,6 +1012,7 @@ export default function ApiWorkspacePage() {
         onSaved={applyProjectVariableUpdate}
         onSaveVariables={saveCollectionVariables}
         onSaveAuth={saveCollectionAuth}
+        onSaveScripts={saveCollectionScripts}
         onClose={() => setSettingsFor(null)}
       />
 
@@ -1008,6 +1080,19 @@ export default function ApiWorkspacePage() {
             : 'Choose a collection in the request header first.'}
         </p>
       </Modal>
+
+      <ConfirmDialog
+        open={confirmCloseRunner}
+        title="Stop the run?"
+        subject={runner.run?.name || 'Collection run'}
+        removes={['The requests not sent yet. Results so far are kept in Run history.']}
+        confirmLabel="Stop and close"
+        onClose={() => setConfirmCloseRunner(false)}
+        onConfirm={async () => {
+          setConfirmCloseRunner(false);
+          closeRunner(true);
+        }}
+      />
 
       <ShortcutsDialog open={shortcutsOpen} shortcuts={shortcuts} onClose={() => setShortcutsOpen(false)} />
 

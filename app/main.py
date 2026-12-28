@@ -38,6 +38,7 @@ from app.schemas import (
     AuthLoginRequest,
     AuthRefreshRequest,
     CollectionGenerationEligibilityRequest,
+    CollectionRunCreate,
     CurlParseRequest,
     ApiRequest,
     HttpAssertionExecutionRequest,
@@ -98,6 +99,7 @@ from app.contracts import (
     fetch_public_document,
     parse_contract_document,
 )
+from app.script_facts import apply_script_mappings, is_variable_target, script_dependencies, script_mapping
 from app.executor import (
     execute_test_case,
     execute_flow_test_case,
@@ -578,6 +580,7 @@ def _drop_unsupported_revision_mappings(test_case: dict) -> list[str]:
                 or target.startswith("request.path.") and len(target) > len("request.path.")
                 or target == "request.body"
                 or target.startswith("request.body.") and len(target) > len("request.body.")
+                or is_variable_target(target)
             )
             if supported:
                 retained.append(mapping)
@@ -787,8 +790,27 @@ def _postman_rows(values) -> list[dict]:
     return []
 
 
+def _postman_events(scripts: object) -> list[dict]:
+    """Return Postman ``event`` entries for saved scripts, skipping empty ones.
+
+    Args:
+        scripts (object): ``{"pre_request": str, "post_response": str}`` or None.
+
+    Returns:
+        list[dict]: ``prerequest`` and ``test`` events with ``exec`` lines.
+    """
+    if not isinstance(scripts, dict):
+        return []
+    events = []
+    for key, listen in (("pre_request", "prerequest"), ("post_response", "test")):
+        code = scripts.get(key)
+        if isinstance(code, str) and code.strip():
+            events.append({"listen": listen, "script": {"type": "text/javascript", "exec": code.split("\n")}})
+    return events
+
+
 def _postman_collection(collection: dict) -> dict:
-    """Build a Postman Collection v2.1 payload from saved requests."""
+    """Build a Postman Collection v2.1 payload from saved requests and scripts."""
     items = []
     for saved in collection.get("requests", []):
         headers = _postman_rows(saved.get("headers", {}))
@@ -859,7 +881,12 @@ def _postman_collection(collection: dict) -> dict:
                 "raw": body if isinstance(body, str) else json.dumps(body, ensure_ascii=False),
                 "disabled": not saved.get("include_body", True),
             }
-        items.append({"name": saved.get("name") or "Untitled Request", "request": postman_request, "response": []})
+        events = _postman_events(saved.get("scripts"))
+        items.append({
+            "name": saved.get("name") or "Untitled Request", "request": postman_request, "response": [],
+            **({"event": events} if events else {}),
+        })
+    collection_events = _postman_events(collection.get("scripts"))
     return {
         "info": {
             "_postman_id": collection["id"],
@@ -867,6 +894,7 @@ def _postman_collection(collection: dict) -> dict:
             "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
         },
         "item": items,
+        **({"event": collection_events} if collection_events else {}),
     }
 
 
@@ -5669,9 +5697,57 @@ def delete_collection(project_id: str, collection_id: str) -> dict:
     return {"message": "Collection deleted"}
 
 
+SCRIPT_MAX_CHARS = 100_000
+_SCRIPT_KEYS = ("pre_request", "post_response")
+
+
+def _normalize_scripts(value: object) -> dict:
+    """Validate request or collection scripts and keep only the two known keys.
+
+    Scripts are stored as text and run only in the browser sandbox (see
+    ``web/public/script-sandbox/runtime.js``); the backend never executes them.
+
+    Args:
+        value (object): ``{"pre_request": str, "post_response": str}``; None means no scripts.
+
+    Returns:
+        dict: Both keys as strings, empty when unset.
+
+    Raises:
+        HTTPException: 422 when the value is not an object, a script is not
+        text, or a script is longer than ``SCRIPT_MAX_CHARS``.
+    """
+    if value is None:
+        return {key: "" for key in _SCRIPT_KEYS}
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=422, detail="scripts must be an object.")
+    normalized = {}
+    for key in _SCRIPT_KEYS:
+        script = value.get(key)
+        if script is None:
+            script = ""
+        if not isinstance(script, str):
+            raise HTTPException(status_code=422, detail=f"scripts.{key} must be text.")
+        if len(script) > SCRIPT_MAX_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"scripts.{key} is longer than {SCRIPT_MAX_CHARS:,} characters.",
+            )
+        normalized[key] = script
+    return normalized
+
+
+def _with_normalized_scripts(request: dict) -> dict:
+    """Return a saved-request payload whose ``scripts`` field, if any, is validated."""
+    if "scripts" not in request:
+        return request
+    return {**request, "scripts": _normalize_scripts(request.get("scripts"))}
+
+
 @app.post("/api/v1/projects/{project_id}/collections/{collection_id}/requests")
 def save_collection_request(project_id: str, collection_id: str, request: dict) -> dict:
     """Save or update a request in a collection."""
+    request = _with_normalized_scripts(request)
     try:
         saved = database.save_request(project_id, collection_id, request)
     except ValueError as exc:
@@ -5684,6 +5760,7 @@ def save_collection_request(project_id: str, collection_id: str, request: dict) 
 @app.put("/api/v1/projects/{project_id}/collections/{collection_id}/requests/{request_id}")
 def update_collection_request(project_id: str, collection_id: str, request_id: str, request: dict) -> dict:
     """Update a saved request without changing its collection membership."""
+    request = _with_normalized_scripts(request)
     collection = database.get_collection(project_id, collection_id)
     if collection is None:
         raise HTTPException(status_code=404, detail="Collection not found")
@@ -5778,6 +5855,20 @@ def update_collection_auth(project_id: str, collection_id: str, body: dict) -> d
     if not updated:
         raise HTTPException(status_code=404, detail="Collection not found")
     return {"id": collection_id, "project_id": project_id, "auth": updated.get("auth", normalized)}
+
+
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/scripts")
+def update_collection_scripts(project_id: str, collection_id: str, body: dict) -> dict:
+    """Replace the pre-request and post-response scripts of one collection.
+
+    They run in the browser before and after every request of the collection,
+    ahead of each request's own scripts.
+    """
+    normalized = _normalize_scripts(body.get("scripts"))
+    updated = database.update_collection_scripts(project_id, collection_id, normalized)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return {"id": collection_id, "project_id": project_id, "scripts": updated.get("scripts", normalized)}
 
 
 @app.get("/api/v1/projects/{project_id}/environments")
@@ -5893,6 +5984,64 @@ def save_endpoint_response(project_id: str, endpoint_id: str, body: dict) -> dic
     return saved
 
 
+COLLECTION_RUN_MAX_BYTES = 5 * 1024 * 1024
+
+
+@app.post("/api/v1/projects/{project_id}/collection-runs", status_code=201)
+def create_collection_run(project_id: str, body: CollectionRunCreate, request: Request) -> dict:
+    """Keep a finished collection run in the project's run history.
+
+    Only the newest 200 runs of a project are kept. The browser masks
+    credentials and trims bodies before sending.
+
+    Raises:
+        HTTPException: 404 for an unknown project; 413 when the run is larger than 5 MB.
+    """
+    data = body.model_dump()
+    size = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if size > COLLECTION_RUN_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The run is too large to keep ({size // 1024} KB; the limit is {COLLECTION_RUN_MAX_BYTES // 1024} KB).",
+        )
+    saved = database.save_collection_run(project_id, data, getattr(request.state, "auth_username", None))
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return saved
+
+
+@app.get("/api/v1/projects/{project_id}/collection-runs")
+def list_collection_runs(project_id: str, limit: int = 50, cursor: str | None = None) -> dict:
+    """List a project's collection runs, newest first, without their results.
+
+    Pass ``next_cursor`` back as ``cursor`` for the next page; it is null on the last page.
+    """
+    try:
+        page = database.list_collection_runs(project_id, limit=limit, cursor=cursor)
+    except InvalidCursorError as error:
+        raise HTTPException(status_code=422, detail="Invalid cursor") from error
+    if page is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return page
+
+
+@app.get("/api/v1/projects/{project_id}/collection-runs/{run_id}")
+def get_collection_run(project_id: str, run_id: str) -> dict:
+    """Return one collection run with its settings and per-request results."""
+    run = database.get_collection_run(project_id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+@app.delete("/api/v1/projects/{project_id}/collection-runs/{run_id}")
+def delete_collection_run(project_id: str, run_id: str) -> dict:
+    """Delete one collection run from the history."""
+    if not database.delete_collection_run(project_id, run_id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"deleted": True}
+
+
 @app.delete("/api/v1/projects/{project_id}/endpoints/{endpoint_id}/responses/{response_id}")
 def delete_endpoint_response(project_id: str, endpoint_id: str, response_id: str) -> dict:
     """Delete one saved response for an endpoint."""
@@ -5971,6 +6120,7 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
     collection_auth = _normalize_auth(request.collection_auth, "collection") if request.collection_auth else None
     if collection_auth and collection_auth["mode"] == "none":
         collection_auth = None
+    collection_scripts = _normalize_scripts(request.collection_scripts) if request.collection_scripts else None
     # Existing collection and active environment values win over imported ones,
     # matching what the collection will resolve to after the import.
     variables = {
@@ -5993,6 +6143,8 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
             )
         if "auth" in endpoint:
             endpoint["auth"] = _normalize_auth(endpoint.get("auth"), "request")
+        if "scripts" in endpoint:
+            endpoint["scripts"] = _normalize_scripts(endpoint.get("scripts"))
         if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"}:
             raise HTTPException(status_code=422, detail=f"Unsupported HTTP method: {method}")
         endpoint["method"] = method
@@ -6013,6 +6165,8 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
         extras["variables"] = imported_variables
     if collection_auth:
         extras["collection_auth"] = collection_auth
+    if collection_scripts and any(collection_scripts.values()):
+        extras["collection_scripts"] = collection_scripts
     try:
         stored = database.import_requests(project_id, request.collection_id, endpoints, **extras)
     except ValueError as exc:
@@ -6022,6 +6176,7 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
     summary = {
         "folders_created": 0, "folders_reused": 0,
         "variables_added": [], "variables_kept": [], "auth_applied": False,
+        "scripts_applied": False,
     }
     if isinstance(stored, dict):
         saved = list(stored.get("imported") or [])
@@ -6168,12 +6323,20 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
             if not isinstance(mappings, list) or any(not isinstance(mapping, dict) for mapping in mappings):
                 raise HTTPException(status_code=502, detail="LLM variable mappings must be an array of JSON objects.")
             if index > 1:
-                edge = edges[(candidate["endpoint_ids"][index - 2], endpoint_id)]
+                producer_id = candidate["endpoint_ids"][index - 2]
+                edge = edges[(producer_id, endpoint_id)]
                 allowed = {(item["response_field"], item["request_field"]) for item in edge["evidence"]}
-                step["variable_mappings"] = [
+                script_evidence = [item for item in edge["evidence"] if item.get("via") == "script"]
+                script_targets = {item["request_field"] for item in script_evidence}
+                kept = [
                     mapping for mapping in mappings
-                    if (mapping.get("from"), mapping.get("to")) in allowed
+                    if (mapping.get("from"), mapping.get("to")) in allowed and mapping.get("to") not in script_targets
                 ]
+                # Script evidence is explicit, so its mappings are always added
+                # in their exact form (including any transform).
+                producer_name = str(endpoints_by_id[producer_id].get("name") or "")
+                kept.extend(script_mapping(item, None, producer_name) for item in script_evidence)
+                step["variable_mappings"] = kept
             else:
                 step["variable_mappings"] = []
         test_case["is_flow"] = True
@@ -6714,9 +6877,11 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
                 status_code=404,
                 detail="Saved endpoint(s) not found in project: " + ", ".join(missing_ids),
             )
-        ordered = [_effective_request(endpoints_by_id[endpoint_id]) for endpoint_id in endpoint_ids]
+        saved_ordered = [endpoints_by_id[endpoint_id] for endpoint_id in endpoint_ids]
+        ordered = [_effective_request(item) for item in saved_ordered]
     else:
         # Compatibility with older clients that submit endpoint definitions.
+        saved_ordered = []
         ordered = [_effective_request(item) for item in request.endpoints]
 
     if not ordered:
@@ -6754,6 +6919,13 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
                 "body_contains": {"enabled": tc.get("expected_body_contains") is not None, "value": tc.get("expected_body_contains", "") or ""},
                 "jsonpath": {"enabled": False, "path": "", "expected_value": ""},
             }
+    if saved_ordered:
+        # Mappings a saved post-response script implies are added in code, so
+        # they do not depend on the model noticing them.
+        apply_script_mappings(
+            test_cases, script_dependencies(saved_ordered),
+            {str(item.get("id")): str(item.get("name") or "") for item in saved_ordered},
+        )
     _ensure_response_schema_defaults(test_cases)
     _assign_test_case_ids(project_id, test_cases)
     if not database.save_test_cases(project_id, test_cases):
@@ -7553,6 +7725,7 @@ def _validate_editable_test_case(test_case: dict) -> None:
                     or target.startswith("request.path.") and len(target) > len("request.path.")
                     or target == "request.body"
                     or target.startswith("request.body.")
+                    or is_variable_target(target)
                 )
                 if not target_supported:
                     raise HTTPException(status_code=422, detail=f"Flow step {index} mapping {mapping_index} has an unsupported destination.")

@@ -30,6 +30,7 @@ JSONB_COLUMNS: tuple[tuple[str, str, str | None], ...] = (
     ("projects", "generation_order_json", "[]"),
     ("collections", "auth_json", '{"mode":"none"}'),
     ("collections", "variables_json", "[]"),
+    ("collections", "scripts_json", "{}"),
     ("endpoints", "payload_json", None),
     ("test_cases", "payload_json", None),
     ("test_runs", "case_ids_json", "[]"),
@@ -48,6 +49,9 @@ JSONB_COLUMNS: tuple[tuple[str, str, str | None], ...] = (
     ("test_case_revisions", "case_ids_json", "[]"),
     ("project_environments", "variables_json", "[]"),
     ("endpoint_responses", "headers_json", "{}"),
+    ("collection_runs", "summary_json", "{}"),
+    ("collection_runs", "config_json", "{}"),
+    ("collection_runs", "results_json", "[]"),
     ("static_html_pages", "project_ids_json", "[]"),
 )
 
@@ -400,6 +404,24 @@ def case_repair_mapping(
 def _execute(connection, query: str, params=()):
     """Run existing repository SQL using psycopg's positional placeholders."""
     return connection.execute(query.replace("?", "%s"), params)
+
+
+def _collection_scripts(value) -> dict:
+    """Return stored collection scripts as ``pre_request``/``post_response`` strings.
+
+    Args:
+        value: The ``scripts_json`` column, decoded or as text; may be missing.
+
+    Returns:
+        dict: Both keys, empty when unset or unreadable.
+    """
+    try:
+        data = _json_value(value, {})
+    except (TypeError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return {key: str(data.get(key) or "") for key in ("pre_request", "post_response")}
 
 
 def _json_value(value, default=None):
@@ -915,6 +937,26 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_endpoint_responses_endpoint
                     ON endpoint_responses(endpoint_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS collection_runs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    ordinal BIGINT NOT NULL,
+                    collection_id TEXT,
+                    folder_id TEXT,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    message TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    duration_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    summary_json JSONB NOT NULL DEFAULT '{}',
+                    config_json JSONB NOT NULL DEFAULT '{}',
+                    results_json JSONB NOT NULL DEFAULT '[]',
+                    created_by TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_collection_runs_project
+                    ON collection_runs(project_id, ordinal DESC, id DESC);
                 CREATE TABLE IF NOT EXISTS business_requirements (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -953,6 +995,7 @@ class Database:
             _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS folder_id TEXT")
             _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS variables_json JSONB NOT NULL DEFAULT '[]'")
             _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS auth_json JSONB NOT NULL DEFAULT '{\"mode\":\"none\"}'")
+            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS scripts_json JSONB NOT NULL DEFAULT '{}'")
             _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS draft_event_id TEXT")
             _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS source_snapshot_json JSONB NOT NULL DEFAULT '{}'")
             _execute(connection, "ALTER TABLE test_case_revisions ADD COLUMN IF NOT EXISTS previous_release_notes TEXT NOT NULL DEFAULT ''")
@@ -1854,6 +1897,7 @@ class Database:
                 except (TypeError, json.JSONDecodeError):
                     item["variables"] = []
                     item.pop("variables_json", None)
+                item["scripts"] = _collection_scripts(item.pop("scripts_json", None))
                 item["folders"] = [
                     dict(folder_row) for folder_row in _execute(
                         connection,
@@ -2193,6 +2237,28 @@ class Database:
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
         return self.get_collection(project_id, collection_id)
 
+    def update_collection_scripts(self, project_id: str, collection_id: str, scripts: dict) -> dict | None:
+        """Replace the scripts that run around every request of a collection.
+
+        Args:
+            project_id (str): Owning project.
+            collection_id (str): Collection to update.
+            scripts (dict): ``pre_request`` and ``post_response`` strings.
+
+        Returns:
+            dict | None: The updated collection, or None when it does not exist.
+        """
+        with self.session() as connection:
+            updated = _execute(
+                connection,
+                "UPDATE collections SET scripts_json=?,updated_at=? WHERE id=? AND project_id=?",
+                (self._encode(scripts), _now(), collection_id, project_id),
+            ).rowcount
+            if not updated:
+                return None
+            _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
+        return self.get_collection(project_id, collection_id)
+
     def delete_collection(self, project_id: str, collection_id: str) -> bool:
         """Delete a collection and cascade-delete its saved requests."""
         with self.session() as connection:
@@ -2255,13 +2321,14 @@ class Database:
     def import_requests(
         self, project_id: str, collection_id: str, requests_data: list[dict],
         variables: list[dict] | None = None, collection_auth: dict | None = None,
+        collection_scripts: dict | None = None,
     ) -> dict | None:
         """Persist a reviewed endpoint batch with its folders, variables and auth atomically.
 
         Requests with a ``folder_path`` go into the destination folder of that
         name, which is reused when it exists (case-insensitive) or created.
         Imported variables are added only for keys the collection does not have,
-        and collection auth is set only while the collection has none.
+        and collection auth and scripts are set only while the collection has none.
 
         Args:
             project_id (str): Owning project identifier.
@@ -2269,6 +2336,7 @@ class Database:
             requests_data (list[dict]): Reviewed normalized endpoint records.
             variables (list[dict] | None): Collection variable rows from the source.
             collection_auth (dict | None): Collection auth from the source.
+            collection_scripts (dict | None): Collection scripts from the source.
 
         Returns:
             dict | None: ``imported`` requests plus folder, variable and auth
@@ -2279,11 +2347,12 @@ class Database:
         """
         saved = []
         result = {"imported": saved, "folders_created": 0, "folders_reused": 0,
-                  "variables_added": [], "variables_kept": [], "auth_applied": False}
+                  "variables_added": [], "variables_kept": [], "auth_applied": False,
+                  "scripts_applied": False}
         with self.session() as connection:
             collection = _execute(
                 connection,
-                "SELECT id,variables_json,auth_json FROM collections WHERE id=? AND project_id=?",
+                "SELECT id,variables_json,auth_json,scripts_json FROM collections WHERE id=? AND project_id=?",
                 (collection_id, project_id),
             ).fetchone()
             if not collection:
@@ -2372,7 +2441,14 @@ class Database:
                 _execute(connection, "UPDATE collections SET auth_json=? WHERE id=?",
                          (self._encode(collection_auth), collection_id))
                 result["auth_applied"] = True
-            if saved or added or result["auth_applied"] or result["folders_created"]:
+            current_scripts = _collection_scripts(collection["scripts_json"])
+            incoming_scripts = _collection_scripts(collection_scripts)
+            if (any(incoming_scripts.values())
+                    and not any(value.strip() for value in current_scripts.values())):
+                _execute(connection, "UPDATE collections SET scripts_json=? WHERE id=?",
+                         (self._encode(incoming_scripts), collection_id))
+                result["scripts_applied"] = True
+            if saved or added or result["auth_applied"] or result["scripts_applied"] or result["folders_created"]:
                 _execute(connection, "UPDATE collections SET updated_at=? WHERE id=?", (now, collection_id))
                 _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
         return result
@@ -2659,6 +2735,7 @@ class Database:
                 except (TypeError, json.JSONDecodeError):
                     collection["auth"] = {"mode": "none"}
                     collection.pop("auth_json", None)
+                collection["scripts"] = _collection_scripts(collection.pop("scripts_json", None))
                 collection["folders"] = [
                     dict(folder_row)
                     for folder_row in _execute(
@@ -5218,6 +5295,149 @@ class Database:
                 connection,
                 "DELETE FROM endpoint_responses WHERE id=? AND endpoint_id=? AND project_id=?",
                 (response_id, endpoint_id, project_id),
+            )
+            return cur.rowcount > 0
+
+    # --- Collection runner history ---
+
+    COLLECTION_RUNS_KEPT = 200
+    _COLLECTION_RUN_LIST_COLUMNS = (
+        "id,project_id,ordinal,collection_id,folder_id,name,status,message,started_at,finished_at,"
+        "duration_ms,summary_json,created_by,created_at"
+    )
+
+    def _decode_collection_run(self, row, full: bool) -> dict:
+        """Return a collection_runs row as API data.
+
+        Args:
+            row: The database row.
+            full: Include ``config`` and ``results``.
+
+        Returns:
+            dict: The run; list rows leave out config and results.
+        """
+        run = {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "collection_id": row["collection_id"],
+            "folder_id": row["folder_id"],
+            "name": row["name"],
+            "status": row["status"],
+            "message": row["message"] or "",
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "duration_ms": row["duration_ms"],
+            "summary": _json_value(row["summary_json"], {}),
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+        }
+        if full:
+            run["config"] = _json_value(row["config_json"], {})
+            run["results"] = _json_value(row["results_json"], [])
+        return run
+
+    def save_collection_run(self, project_id: str, run: dict, created_by: str | None = None) -> dict | None:
+        """Store a finished collection run and keep only the newest runs of the project.
+
+        Args:
+            project_id (str): Owning project.
+            run (dict): Validated run: name, status, message, timestamps,
+                duration, summary, config, results, and the collection and folder ids.
+            created_by (str | None): User who ran it.
+
+        Returns:
+            dict | None: The stored run without config and results, or None
+            when the project does not exist.
+        """
+        run_id = str(uuid.uuid4())
+        now = _now()
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            ordinal = _execute(
+                connection,
+                "SELECT COALESCE(MAX(ordinal),0)+1 AS next FROM collection_runs WHERE project_id=?",
+                (project_id,),
+            ).fetchone()["next"]
+            _execute(
+                connection,
+                "INSERT INTO collection_runs(id,project_id,ordinal,collection_id,folder_id,name,status,message,"
+                "started_at,finished_at,duration_ms,summary_json,config_json,results_json,created_by,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id, project_id, int(ordinal), run.get("collection_id"), run.get("folder_id"),
+                    str(run.get("name") or "Collection run"), run["status"], str(run.get("message") or ""),
+                    run["started_at"], run["finished_at"], float(run.get("duration_ms") or 0),
+                    self._encode(run.get("summary") or {}), self._encode(run.get("config") or {}),
+                    self._encode(run.get("results") or []), created_by, now,
+                ),
+            )
+            _execute(
+                connection,
+                "DELETE FROM collection_runs WHERE project_id=? AND id NOT IN ("
+                "SELECT id FROM collection_runs WHERE project_id=? ORDER BY ordinal DESC, id DESC LIMIT ?)",
+                (project_id, project_id, self.COLLECTION_RUNS_KEPT),
+            )
+            row = _execute(
+                connection,
+                f"SELECT {self._COLLECTION_RUN_LIST_COLUMNS} FROM collection_runs WHERE id=?",
+                (run_id,),
+            ).fetchone()
+        return self._decode_collection_run(row, full=False)
+
+    def list_collection_runs(self, project_id: str, limit: int = 50, cursor: str | None = None) -> dict | None:
+        """Return one page of a project's collection runs, newest first, without results.
+
+        Args:
+            project_id (str): Owning project.
+            limit (int): Page size, 1 to 200.
+            cursor (str | None): ``next_cursor`` of the previous page.
+
+        Returns:
+            dict | None: ``runs`` and ``next_cursor``, or None for an unknown project.
+
+        Raises:
+            InvalidCursorError: When ``cursor`` is malformed.
+        """
+        limit = max(1, min(int(limit), self.COLLECTION_RUNS_KEPT))
+        after = decode_list_cursor(cursor) if cursor else None
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            where = "project_id=?"
+            params: list[object] = [project_id]
+            if after:
+                where += " AND (ordinal,id) < (?,?)"
+                params.extend(after)
+            rows = _execute(
+                connection,
+                f"SELECT {self._COLLECTION_RUN_LIST_COLUMNS} FROM collection_runs WHERE {where} "
+                "ORDER BY ordinal DESC, id DESC LIMIT ?",
+                [*params, limit + 1],
+            ).fetchall()
+        next_cursor = None
+        if len(rows) > limit:
+            rows = rows[:limit]
+            next_cursor = encode_list_cursor(rows[-1]["ordinal"], rows[-1]["id"])
+        return {"runs": [self._decode_collection_run(row, full=False) for row in rows], "next_cursor": next_cursor}
+
+    def get_collection_run(self, project_id: str, run_id: str) -> dict | None:
+        """Return one collection run with its config and results, or None."""
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT * FROM collection_runs WHERE id=? AND project_id=?",
+                (run_id, project_id),
+            ).fetchone()
+        return self._decode_collection_run(row, full=True) if row else None
+
+    def delete_collection_run(self, project_id: str, run_id: str) -> bool:
+        """Delete one collection run; return whether it existed."""
+        with self.session() as connection:
+            cur = _execute(
+                connection,
+                "DELETE FROM collection_runs WHERE id=? AND project_id=?",
+                (run_id, project_id),
             )
             return cur.rowcount > 0
 

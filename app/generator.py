@@ -17,6 +17,7 @@ import json
 import requests
 
 from app.quota import consume_llm_call
+from app.script_facts import prompt_script_summary, saved_variable_names
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 
@@ -478,6 +479,13 @@ def _build_prompt(
             summary["source_endpoint_id"] = str(endpoint["id"])
         if endpoint.get("name"):
             summary["name"] = endpoint["name"]
+        script = prompt_script_summary(endpoint)
+        checks = {
+            key: script[key] for key in ("expected_statuses", "checked_fields", "test_names")
+            if script and script.get(key)
+        }
+        if checks:
+            summary["script_checks"] = checks
         endpoint_context.append(summary)
 
     examples = _example_case_summaries(example_test_cases)
@@ -499,7 +507,10 @@ def _build_prompt(
         f"{_STRICT_JSON_INSTRUCTION}\n"
         "Generate concise cases per endpoint based on distinct requirement behaviors; do not pad the suite with redundant cases or omit any endpoint. When an "
         "endpoint has source_endpoint_id, copy that exact ID into every case for it. Keep the "
-        "request method and URL aligned with the endpoint; vary request data only as needed by the scenario.\n"
+        "request method and URL aligned with the endpoint; vary request data only as needed by the scenario. "
+        "An endpoint's optional script_checks come from its saved post-response script (expected status codes, "
+        "response fields it checks, and its test names); treat them as evidence of the expected successful "
+        "behaviour, not as the only cases to write.\n"
         "For every independent required field, rule, branch, or boundary, create separate cases for distinct conditions and expected outcomes. "
         "A single case must not list multiple alternative values as separate steps. Include additional edge or negative cases only when relevant.\n"
         f"\nEndpoints:\n{json.dumps(endpoint_context, ensure_ascii=False, separators=(',', ':'))}\n"
@@ -1148,15 +1159,19 @@ def _validate_flow_response(text: str, endpoints: list[dict]) -> list[dict]:
     return _validate_generated_cases(cases)
 
 
-def _flow_endpoint_summary(endpoint: dict, fallback_id: int) -> dict:
+def _flow_endpoint_summary(endpoint: dict, fallback_id: int, shared_names: set[str] | None = None) -> dict:
     """Create compact, non-secret request context for a flow-generation prompt.
 
     Args:
         endpoint (dict): Canonical request definition.
         fallback_id (int): Stable positional reference for unsaved requests.
+        shared_names (set[str] | None): Variables some request in the prompt
+            saves from its response; the summary lists where this request uses them.
 
     Returns:
-        dict: Method, URL, parameter names, and a bounded body preview.
+        dict: Method, URL, parameter names, a bounded body preview, and
+        ``script`` facts when the request has saved scripts (see
+        ``app.script_facts.prompt_script_summary``). Script values are not included.
     """
     query_params = endpoint.get("query_params", {}) or {}
     if isinstance(query_params, dict):
@@ -1199,15 +1214,20 @@ def _flow_endpoint_summary(endpoint: dict, fallback_id: int) -> dict:
         row.get("key") for row in headers if isinstance(row, dict) and row.get("key")
     ] if isinstance(headers, list) else []
     safe_url = urlunsplit((url_parts.scheme, url_parts.netloc, url_parts.path, "", ""))
-    return {
+    summary = {
         "endpoint_id": endpoint.get("id", fallback_id),
         "method": endpoint.get("method", "GET"),
         "url": safe_url,
-        "path_parameters": re.findall(r"\{([^{}]+)\}", safe_url),
+        # OpenAPI {param} only; {{variable}} placeholders are not path parameters.
+        "path_parameters": re.findall(r"(?<!\{)\{([^{}]+)\}(?!\})", safe_url),
         "query_parameter_names": query_names,
         "header_names": header_names,
         "body_shape": body_preview,
     }
+    script = prompt_script_summary(endpoint, shared_names)
+    if script:
+        summary["script"] = script
+    return summary
 
 
 def extract_endpoints_from_document(document_text: str) -> list[dict]:
@@ -1302,13 +1322,14 @@ def generate_discovered_flow_test_cases(
         RuntimeError: If all configured LLM providers fail.
     """
     endpoint_by_id = {item["id"]: item for item in endpoints}
+    shared_names = saved_variable_names(endpoints)
     candidate_data = []
     for candidate in candidates:
         candidate_endpoints = [endpoint_by_id[item_id] for item_id in candidate["endpoint_ids"]]
         candidate_data.append({
             "candidate_id": candidate["id"],
             "steps": [
-                _flow_endpoint_summary(endpoint, index)
+                _flow_endpoint_summary(endpoint, index, shared_names)
                 for index, endpoint in enumerate(candidate_endpoints, start=1)
             ],
             "dependencies": candidate.get("dependencies", []),
@@ -1324,9 +1345,12 @@ def generate_discovered_flow_test_cases(
         "endpoint_id copied exactly, description, assertions, and variable_mappings. Include one or "
         "more concise useful scenarios for every candidate. Do not repeat endpoint request data. "
         "A mapping must use `from` as a JSONPath in the "
-        "producer response and `to` as `request.path.PARAM` or `request.body.FIELD`; only create "
+        "producer response and `to` as `request.path.PARAM`, `request.body.FIELD`, or `variables.NAME`; only create "
         "mappings supported by the dependency evidence. Use the exact matched response JSONPath and "
-        "request target. Use status assertions and JSONPath assertions only when grounded in the "
+        "request target. Evidence with via \"script\" comes from a saved post-response script that stores the "
+        "value as a variable; `variables.NAME` fills every {{NAME}} placeholder in that request, so do not also map "
+        "the same value into a header or body field. A step's `script` lists its saved scripts' expected_statuses, "
+        "checked_fields, and test_names; treat them as grounded evidence for status and JSONPath assertions. Use status assertions and JSONPath assertions only when grounded in the "
         "supplied schema evidence. Add body_contains only for documented literals. Do not invent "
         "response schemas or expected values. Each step must contain only step_order, endpoint_id, "
         "description, assertions, and variable_mappings; do not include an endpoint object, headers, "
@@ -1365,8 +1389,9 @@ def _build_flow_prompt(
     Returns:
         str: The prompt string.
     """
+    shared_names = saved_variable_names(endpoints)
     endpoint_summaries = [
-        _flow_endpoint_summary(endpoint, index)
+        _flow_endpoint_summary(endpoint, index, shared_names)
         for index, endpoint in enumerate(endpoints, start=1)
     ]
     requirements_text = f"\nBusiness Requirements:\n{business_requirements}\n" if business_requirements else ""
@@ -1389,8 +1414,15 @@ def _build_flow_prompt(
         "name, description, is_flow:true, and steps. Each step contains step_order, endpoint_id copied "
         "exactly from a summary, concise description, assertions, and variable_mappings. Use only "
         "provided endpoint IDs and preserve the supplied order. A mapping uses from as a response "
-        "JSONPath and to as request.query.PARAM, request.path.PARAM, request.body.FIELD, or headers.NAME. "
-        "Only add mappings and assertions grounded in the supplied request context. Keep descriptions "
+        "JSONPath and to as request.query.PARAM, request.path.PARAM, request.body.FIELD, headers.NAME, "
+        "or variables.NAME. Only add mappings and assertions grounded in the supplied request context. "
+        "An endpoint's optional script summarizes its saved scripts: sets_variables are values its "
+        "post-response script saves (from is the response JSONPath), uses_variables are {{NAME}} "
+        "placeholders in its request filled by those values. When an earlier step sets NAME and a later "
+        "step uses it, give the later step the mapping {\"from\":\"<earlier step_order>:<from>\","
+        "\"to\":\"variables.NAME\"}, adding transform when one is listed; variables.NAME fills every "
+        "{{NAME}} in that request, so do not also map the value into the header or body field. Use "
+        "expected_statuses, checked_fields, and test_names as grounded evidence for assertions. Keep descriptions "
         "short. Do not include endpoint objects, URLs, headers, cookies, or request bodies in output; "
         "the application restores canonical request data. Omit unnecessary optional fields.\n"
         "Example step: {\"step_order\":1,\"endpoint_id\":\"saved-id\",\"description\":\"List doctors\","

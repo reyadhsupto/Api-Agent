@@ -69,6 +69,7 @@ export default function WorkspaceShell({
   response,
   responseMaximized,
   empty,
+  main,
 }: {
   wide: boolean;
   navigator: React.ReactNode;
@@ -84,6 +85,8 @@ export default function WorkspaceShell({
   responseMaximized: boolean;
   /** Shown instead of the split when no request is open. */
   empty?: React.ReactNode;
+  /** Shown instead of everything below the tab strip, such as the Runner. */
+  main?: React.ReactNode;
 }) {
   const [navWidth, setNavWidth] = useStoredNumber('aa-api-nav-width', NAV_DEFAULT, NAV_MIN, NAV_MAX);
   const [split, setSplit] = useStoredNumber('aa-api-split', SPLIT_DEFAULT, SPLIT_MIN, SPLIT_MAX);
@@ -145,7 +148,9 @@ export default function WorkspaceShell({
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
         {tabsBar}
-        {empty ? (
+        {main ? (
+          <div className="min-h-0 flex-1 overflow-hidden">{main}</div>
+        ) : empty ? (
           <div className="aa-scroll min-h-0 flex-1 overflow-y-auto">{empty}</div>
         ) : (
           <div ref={splitRef} className="flex min-h-0 flex-1 flex-col">

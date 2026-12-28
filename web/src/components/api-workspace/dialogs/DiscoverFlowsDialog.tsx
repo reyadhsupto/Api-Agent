@@ -152,7 +152,7 @@ export default function DiscoverFlowsDialog({
       </div>
 
       {busy && !result ? (
-        <p className="mt-3 text-caption text-text-dim" role="status">Comparing response fields with later request parameters…</p>
+        <p className="mt-3 text-caption text-text-dim" role="status">Comparing response fields and saved scripts with later requests…</p>
       ) : null}
 
       {result ? (
@@ -171,7 +171,9 @@ export default function DiscoverFlowsDialog({
                     {' → '}
                     <span className="font-semibold">{describe(edge.to)}</span>
                     <span className="ml-1 text-text-mute">
-                      {edge.evidence.map((item) => `${item.response_field || item.field_name || 'response'} → ${item.request_field || 'request'}`).join(', ')}
+                      {edge.evidence.map((item) => (item.via === 'script'
+                        ? `${item.response_field || 'response'} → {{${item.field_name || 'variable'}}} (saved by script)`
+                        : `${item.response_field || item.field_name || 'response'} → ${item.request_field || 'request'}`)).join(', ')}
                       {edge.cyclic ? ' · cycle edge' : ''}
                     </span>
                   </li>
@@ -179,7 +181,7 @@ export default function DiscoverFlowsDialog({
               </ul>
             </details>
           ) : (
-            <Notice tone="info">No response-to-request field dependencies were found for this contract.</Notice>
+            <Notice tone="info">No dependencies were found: no response field matches a later request field, and no saved post-response script stores a value that a later request uses as a {'{{variable}}'}.</Notice>
           )}
 
           {result.candidate_flows.length ? (

@@ -708,3 +708,61 @@ def test_case_list_view_trims_provenance_and_save_keeps_it(database, monkeypatch
     assert full["request"]["contract"] == contract
     assert full["steps"][0]["endpoint"]["source_excerpt"] == "GET /a"
     assert full["steps"][1]["endpoint"]["contract"] == contract
+
+
+def test_collection_scripts_persist_and_import_sets_them_only_once(database):
+    """scripts_json round-trips; an import sets collection scripts only while there are none."""
+    project_id = database.create_project(f"Scripts {uuid.uuid4()}")["id"]
+    collection = database.create_collection(project_id, "Shop")
+    assert database.get_collection(project_id, collection["id"])["scripts"] == {"pre_request": "", "post_response": ""}
+
+    first = database.import_requests(
+        project_id, collection["id"],
+        [{"id": f"r-{uuid.uuid4()}", "name": "Login", "method": "POST", "url": "https://x.test/login",
+          "scripts": {"pre_request": "", "post_response": "pm.test('ok', () => {})"}}],
+        collection_scripts={"pre_request": "console.log('first')", "post_response": ""},
+    )
+    assert first["scripts_applied"] is True
+    second = database.import_requests(
+        project_id, collection["id"],
+        [{"id": f"r-{uuid.uuid4()}", "name": "Health", "method": "GET", "url": "https://x.test/health"}],
+        collection_scripts={"pre_request": "console.log('second')", "post_response": ""},
+    )
+    assert second["scripts_applied"] is False
+    stored = database.get_collection(project_id, collection["id"])
+    assert stored["scripts"]["pre_request"] == "console.log('first')"
+    login = next(item for item in stored["requests"] if item["name"] == "Login")
+    assert login["scripts"]["post_response"] == "pm.test('ok', () => {})"
+
+    updated = database.update_collection_scripts(project_id, collection["id"], {"pre_request": "", "post_response": "x()"})
+    assert updated["scripts"] == {"pre_request": "", "post_response": "x()"}
+    parts = database.get_project_parts(project_id, {"collections"})
+    assert parts["collections"][0]["scripts"]["post_response"] == "x()"
+    assert "scripts_json" not in parts["collections"][0]
+
+
+def test_collection_runs_round_trip_page_and_prune(database, monkeypatch):
+    """Runs save with results, list newest first in keyset pages without results, prune, and delete."""
+    project_id = database.create_project(f"Runs {uuid.uuid4()}")["id"]
+    monkeypatch.setattr(Database, "COLLECTION_RUNS_KEPT", 3)
+    ids = []
+    for index in range(4):
+        saved = database.save_collection_run(project_id, {
+            "collection_id": "c1", "folder_id": None, "name": f"Run {index}", "status": "completed", "message": "",
+            "started_at": "2026-12-28T10:00:00Z", "finished_at": "2026-12-28T10:00:01Z", "duration_ms": 1000,
+            "summary": {"requests": index}, "config": {"iterations": 1}, "results": [{"name": "Login", "index": index}],
+        }, "qa.lead")
+        assert "results" not in saved and saved["summary"] == {"requests": index}
+        ids.append(saved["id"])
+    first = database.list_collection_runs(project_id, limit=2)
+    assert [run["name"] for run in first["runs"]] == ["Run 3", "Run 2"]
+    assert "results" not in first["runs"][0]
+    second = database.list_collection_runs(project_id, limit=2, cursor=first["next_cursor"])
+    assert [run["name"] for run in second["runs"]] == ["Run 1"]
+    assert second["next_cursor"] is None
+    assert database.get_collection_run(project_id, ids[0]) is None
+    full = database.get_collection_run(project_id, ids[3])
+    assert full["results"] == [{"name": "Login", "index": 3}] and full["created_by"] == "qa.lead"
+    assert database.delete_collection_run(project_id, ids[3]) is True
+    assert database.delete_collection_run(project_id, ids[3]) is False
+    assert database.save_collection_run("missing-project", {"status": "completed", "started_at": "x", "finished_at": "x"}) is None

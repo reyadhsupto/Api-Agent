@@ -28,6 +28,8 @@ export interface NavigatorActions {
   onDeleteRequest: (request: SavedRequest) => void;
   onToggleEligible: (requestIds: string[], next: boolean) => void;
   onGenerate: () => void;
+  /** Open the collection runner on a collection, or on one folder of it. */
+  onRun: (collection: Collection, folder: CollectionFolder | null) => void;
 }
 
 /** Focus the navigator search box, if it is on screen. */
@@ -214,7 +216,8 @@ export default function RequestNavigator({
       return [
         { label: 'New request', icon: 'plus', onSelect: () => actions.onNewRequest(collection.id, null) },
         { label: 'New folder', icon: 'layers', onSelect: () => actions.onNewFolder(collection) },
-        { label: 'Variables and auth', icon: 'lock', onSelect: () => actions.onCollectionSettings(collection) },
+        { label: 'Run collection', icon: 'play', onSelect: () => actions.onRun(collection, null) },
+        { label: 'Variables, auth and scripts', icon: 'lock', onSelect: () => actions.onCollectionSettings(collection) },
         { label: 'Rename', icon: 'edit', onSelect: () => actions.onRenameCollection(collection) },
         { label: 'Export Postman', icon: 'download', onSelect: () => actions.onExportCollection(collection) },
         { label: 'Delete collection', icon: 'trash', danger: true, onSelect: () => actions.onDeleteCollection(collection) },
@@ -224,6 +227,7 @@ export default function RequestNavigator({
       const { collection, folder } = node;
       return [
         { label: 'New request here', icon: 'plus', onSelect: () => actions.onNewRequest(collection.id, folder.id) },
+        { label: 'Run folder', icon: 'play', onSelect: () => actions.onRun(collection, folder) },
         { label: 'Rename', icon: 'edit', onSelect: () => actions.onRenameFolder(collection, folder) },
         { label: 'Delete folder', icon: 'trash', danger: true, onSelect: () => actions.onDeleteFolder(collection, folder) },
       ];

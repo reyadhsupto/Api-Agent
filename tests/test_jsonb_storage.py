@@ -48,7 +48,7 @@ def test_encode_is_compact_and_replaces_nul():
 def test_registry_lists_every_json_column_once():
     """The migration and the check script read the same complete list."""
     names = [(table, column) for table, column, _default in JSONB_COLUMNS]
-    assert len(names) == len(set(names)) == 22
+    assert len(names) == len(set(names)) == 26
     assert all(column.endswith("_json") for _table, column in names)
     for _table, _column, default in JSONB_COLUMNS:
         if default is not None:

@@ -10,6 +10,9 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import requests
+
+from app.script_facts import script_dependencies
+
 try:
     import yaml
 except ImportError:  # Keep JSON/Postman APIs available until optional YAML support is installed.
@@ -536,6 +539,43 @@ def _postman_auth(auth) -> tuple[dict | None, str]:
     return None, f"{kind} auth is not supported"
 
 
+_POSTMAN_SCRIPT_KEYS = {"prerequest": "pre_request", "test": "post_response"}
+
+
+def _postman_scripts(events) -> dict:
+    """Read a Postman ``event`` list as ``pre_request``/``post_response`` script text.
+
+    ``listen: "prerequest"`` becomes the pre-request script and ``"test"`` the
+    post-response script. ``script.exec`` may be a list of lines or one
+    string; disabled events are skipped.
+
+    Args:
+        events: The ``event`` value of a collection, folder, or request.
+
+    Returns:
+        dict: Both keys, empty when the source has no such script.
+    """
+    scripts = {"pre_request": "", "post_response": ""}
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict) or event.get("disabled"):
+            continue
+        key = _POSTMAN_SCRIPT_KEYS.get(str(event.get("listen") or ""))
+        script = event.get("script")
+        if not key or not isinstance(script, dict):
+            continue
+        source = script.get("exec")
+        text = "\n".join(str(line) for line in source) if isinstance(source, list) else str(source or "")
+        if text.strip():
+            scripts[key] = (scripts[key] + "\n" if scripts[key] else "") + text
+    return scripts
+
+
+def _folder_script_block(name: str, code: str) -> str:
+    """Wrap a folder's script in a block so its let/const names stay local to it."""
+    body = code.rstrip()
+    return f'// From folder "{name}"\n{{\n{body}\n}}\n'
+
+
 def _postman_endpoints(
     document: dict, source_id: str, base_url_override: str = "",
 ) -> tuple[list[dict], str, dict]:
@@ -548,7 +588,9 @@ def _postman_endpoints(
 
     Returns:
         tuple[list[dict], str, dict]: Endpoint previews, the collection name,
-        and ``variables``, ``folders``, ``collection_auth`` and ``warnings``.
+        and ``variables``, ``folders``, ``collection_auth``, ``collection_scripts``
+        and ``warnings``. Folder scripts have no storage of their own, so they
+        are put in front of each request's script, wrapped in a block.
     """
     variable_rows = []
     for item in document.get("variable", []) or []:
@@ -580,14 +622,20 @@ def _postman_endpoints(
     warn(problem, "collection")
     if collection_auth and collection_auth.get("mode") == "none":
         collection_auth = None
+    collection_scripts = _postman_scripts(document.get("event"))
 
-    def walk(items: list, path: list[str], folder_auth: dict | None) -> None:
-        """Visit nested folders, carrying their path and nearest auth down.
+    def walk(
+        items: list, path: list[str], folder_auth: dict | None,
+        folder_scripts: tuple[tuple[str, dict], ...] = (),
+    ) -> None:
+        """Visit nested folders, carrying their path, nearest auth and scripts down.
 
         Args:
             items (list): Postman folder entries.
             path (list[str]): Names of the enclosing folders.
             folder_auth (dict | None): Auth set by the nearest folder, if any.
+            folder_scripts (tuple): ``(folder name, scripts)`` of each enclosing
+                folder that has scripts, outermost first.
 
         Returns:
             None: Appends request entries to the enclosing endpoint list.
@@ -632,6 +680,14 @@ def _postman_endpoints(
                 own_auth, problem = _postman_auth(request.get("auth"))
                 warn(problem, f"request {name!r}")
                 folder_path = " / ".join(path)
+                own_scripts = _postman_scripts(item.get("event"))
+                scripts = {
+                    key: "".join(
+                        _folder_script_block(folder, values[key])
+                        for folder, values in folder_scripts if values[key].strip()
+                    ) + own_scripts[key]
+                    for key in own_scripts
+                }
                 endpoints.append({
                     "id": str(uuid.uuid4()), "name": name, "folder_path": folder_path,
                     "method": str(request.get("method", "GET")).upper(), "url": url,
@@ -640,6 +696,7 @@ def _postman_endpoints(
                     "include_body": (body is not None or bool(body_fields)) and not body_data.get("disabled", False),
                     "include": False, "include_for_generation": False,
                     "auth": own_auth or folder_auth or {"mode": "inherit"},
+                    **({"scripts": scripts} if any(value.strip() for value in scripts.values()) else {}),
                     "source_excerpt": "",
                     "contract": {"source_id": source_id, "source_format": "postman21"},
                     "_base_url_required": unresolved,
@@ -649,7 +706,9 @@ def _postman_endpoints(
             elif isinstance(item.get("item"), list):
                 own_auth, problem = _postman_auth(item.get("auth"))
                 warn(problem, f"folder {name!r}")
-                walk(item["item"], [*path, str(name)], own_auth or folder_auth)
+                own_scripts = _postman_scripts(item.get("event"))
+                nested = (*folder_scripts, (str(name), own_scripts)) if any(own_scripts.values()) else folder_scripts
+                walk(item["item"], [*path, str(name)], own_auth or folder_auth, nested)
 
     walk(document.get("item", []) or [], [], None)
     for name in lead_variables:
@@ -660,8 +719,9 @@ def _postman_endpoints(
             row["value"] = base_url_override.rstrip("/")
             row["enabled"] = True
     extras = {"variables": variable_rows, "folders": folders,
-              "collection_auth": collection_auth, "warnings": warnings,
-              "missing_variables": missing_variables}
+              "collection_auth": collection_auth,
+              "collection_scripts": collection_scripts if any(collection_scripts.values()) else None,
+              "warnings": warnings, "missing_variables": missing_variables}
     return endpoints, (document.get("info", {}) or {}).get("name", "Postman Collection"), extras
 
 
@@ -872,7 +932,8 @@ def parse_contract_document(
         raise ValueError("The provided content is not an OpenAPI 3.x or Swagger 2.0 document.")
     if format_hint == "postman" and not is_postman:
         raise ValueError("The provided content is not a Postman collection document.")
-    extras = {"variables": [], "folders": [], "collection_auth": None, "warnings": [], "missing_variables": []}
+    extras = {"variables": [], "folders": [], "collection_auth": None, "collection_scripts": None,
+              "warnings": [], "missing_variables": []}
     if is_openapi:
         if "openapi" in document and not str(document["openapi"]).startswith("3."):
             raise ValueError("Only OpenAPI 3.x and Swagger 2.0 specifications are supported.")
@@ -945,29 +1006,39 @@ def _reachable(start: str, target: str, adjacency: dict[str, set[str]]) -> bool:
 
 
 def build_dependency_graph(endpoints: list[dict]) -> dict:
-    """Build field-match edges and ranked maximal paths.
+    """Build dependency edges and ranked maximal paths.
+
+    Edges come from two kinds of evidence: a response field whose name matches
+    a later request field (contract metadata), and a post-response script that
+    saves a response value as a variable a later request uses as ``{{name}}``
+    (``script_dependencies``).
 
     Args:
         endpoints (list[dict]): Saved or preview endpoint records with contract metadata.
 
     Returns:
-        dict: Dependency edges and ranked candidate flow paths.
+        dict: Dependency edges and ranked candidate flow paths. Script evidence
+        has ``via: "script"`` and a ``variables.NAME`` request field.
     """
+    script_edges = script_dependencies(endpoints)
+    scripted = {str(edge["from"]) for edge in script_edges} | {str(edge["to"]) for edge in script_edges}
     by_source: dict[str, list[dict]] = {}
     for endpoint in endpoints:
         contract = endpoint.get("contract") or {}
-        if contract.get("response_fields") or contract.get("request_fields"):
+        if (
+            contract.get("response_fields") or contract.get("request_fields")
+            or (contract.get("source_id") and str(endpoint.get("id")) in scripted)
+        ):
             by_source.setdefault(contract.get("source_id", ""), []).append(endpoint)
     dependencies, candidate_flows = [], []
     for source_id, group in by_source.items():
         edges = []
         for producer in group:
-            producer_contract = producer["contract"]
-            producer_fields = producer_contract.get("response_fields", [])
+            producer_fields = (producer.get("contract") or {}).get("response_fields", [])
             for consumer in group:
                 if producer["id"] == consumer["id"]:
                     continue
-                consumer_fields = consumer["contract"].get("request_fields", [])
+                consumer_fields = (consumer.get("contract") or {}).get("request_fields", [])
                 matches = []
                 for response_field in producer_fields:
                     normalized = _normalized_field(response_field.get("name", ""))
@@ -982,6 +1053,18 @@ def build_dependency_graph(endpoints: list[dict]) -> dict:
                             })
                 if matches:
                     edges.append({"from": producer["id"], "to": consumer["id"], "evidence": matches})
+        group_ids = {endpoint["id"] for endpoint in group}
+        for script_edge in script_edges:
+            if script_edge["from"] not in group_ids or script_edge["to"] not in group_ids:
+                continue
+            existing = next(
+                (edge for edge in edges if edge["from"] == script_edge["from"] and edge["to"] == script_edge["to"]),
+                None,
+            )
+            if existing:
+                existing["evidence"].extend(script_edge["evidence"])
+            else:
+                edges.append({"from": script_edge["from"], "to": script_edge["to"], "evidence": list(script_edge["evidence"])})
         adjacency: dict[str, set[str]] = {endpoint["id"]: set() for endpoint in group}
         for edge in edges:
             adjacency[edge["from"]].add(edge["to"])

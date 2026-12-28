@@ -343,6 +343,22 @@ class CaseExportRequest(BaseModel):
     run_id: str | None = Field(default=None, max_length=120)
 
 
+class CollectionRunCreate(BaseModel):
+    """A finished collection run from the API Workspace runner, to keep in history."""
+
+    collection_id: Optional[str] = Field(default=None, max_length=200)
+    folder_id: Optional[str] = Field(default=None, max_length=200)
+    name: str = Field(min_length=1, max_length=300)
+    status: Literal["completed", "stopped", "failed"]
+    message: str = Field(default="", max_length=2000)
+    started_at: str = Field(min_length=1, max_length=64)
+    finished_at: str = Field(min_length=1, max_length=64)
+    duration_ms: float = Field(default=0, ge=0)
+    summary: dict[str, Any] = Field(default_factory=dict)
+    config: dict[str, Any] = Field(default_factory=dict)
+    results: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
+
+
 class ContractImportRequest(BaseModel):
     """Reviewed requests and destination collection for an atomic import.
 
@@ -353,12 +369,15 @@ class ContractImportRequest(BaseModel):
             collection lacks are added.
         collection_auth: Source collection auth, applied only while the
             destination collection has none.
+        collection_scripts: Source collection scripts (``pre_request`` and
+            ``post_response``), applied only while the destination has none.
     """
 
     collection_id: str
     endpoints: list[dict] = Field(default_factory=list)
     variables: list[dict] = Field(default_factory=list)
     collection_auth: dict | None = None
+    collection_scripts: dict | None = None
 
 
 class FlowDiscoveryRequest(BaseModel):

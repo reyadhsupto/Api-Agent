@@ -432,6 +432,9 @@ def execute_flow_test_case(
         endpoint = step.get("endpoint", {})
 
         variables = step_variables[index] if step_variables and index < len(step_variables) else {}
+        # Values captured by variables.NAME mappings override saved values,
+        # like a value a post-response script saved earlier in the flow.
+        variables = {**(variables or {}), **_captured_variables(response_texts, step)}
         if variables and isinstance(endpoint, dict):
             step = {**step, "endpoint": interpolate_request(endpoint, variables)}
 
@@ -596,6 +599,71 @@ def _extract_jsonpath(response_text: str, jsonpath: str) -> Any:
     return current if wildcard_used and isinstance(current, list) else str(current)
 
 
+def _mapped_value(response_texts: list, mapping: dict) -> Any:
+    """Read one mapping's value from earlier responses and apply its transform.
+
+    Args:
+        response_texts (list): Response bodies of earlier steps, in order.
+        mapping (dict): ``from`` is a JSONPath, optionally prefixed with a
+            1-based step number (``"1:$.token"``); without one the most recent
+            response is read. ``transform`` is an optional ``{value}`` template.
+
+    Returns:
+        Any: The value, or None when it is missing or empty.
+    """
+    from_path = mapping.get("from", "")
+    transform = mapping.get("transform", "")
+    if not isinstance(from_path, str):
+        return None
+    extracted_value = ""
+    if ":" in from_path and from_path.split(":", 1)[0].isdigit():
+        step_idx_str, jsonpath = from_path.split(":", 1)
+        step_idx = int(step_idx_str) - 1
+        if 0 <= step_idx < len(response_texts):
+            extracted_value = _extract_jsonpath(response_texts[step_idx], jsonpath)
+    elif response_texts:
+        extracted_value = _extract_jsonpath(response_texts[-1], from_path)
+    if not extracted_value:
+        return None
+    if transform and isinstance(transform, str):
+        value_text = (
+            extracted_value if isinstance(extracted_value, str)
+            else json.dumps(extracted_value, ensure_ascii=False, separators=(",", ":"))
+        )
+        return transform.replace("{value}", value_text)
+    return extracted_value
+
+
+def _captured_variables(response_texts: list, step: dict) -> dict:
+    """Return placeholder values set by a step's ``variables.NAME`` mappings.
+
+    Args:
+        response_texts (list): Response bodies of earlier steps, in order.
+        step (dict): The flow step about to run.
+
+    Returns:
+        dict: Variable name to value; names whose value is missing are left out,
+        so the saved value, if any, is used.
+    """
+    captured = {}
+    mappings = step.get("variable_mappings", []) if isinstance(step, dict) else []
+    if not response_texts or not isinstance(mappings, list):
+        return captured
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            continue
+        target = mapping.get("to")
+        if not isinstance(target, str) or not target.startswith("variables.") or len(target) <= len("variables."):
+            continue
+        value = _mapped_value(response_texts, mapping)
+        if value is not None:
+            captured[target[len("variables."):]] = (
+                value if isinstance(value, str)
+                else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            )
+    return captured
+
+
 def _apply_variable_mappings(response_texts: list, step: dict) -> dict:
     """
     Apply variable mappings from previous step responses to the current step's request.
@@ -628,40 +696,15 @@ def _apply_variable_mappings(response_texts: list, step: dict) -> dict:
     for mapping in mappings:
         if not isinstance(mapping, dict):
             continue
-        from_path = mapping.get("from", "")
         to_path = mapping.get("to", "")
-        transform = mapping.get("transform", "")
-        if not isinstance(from_path, str) or not isinstance(to_path, str):
+        if not isinstance(mapping.get("from", ""), str) or not isinstance(to_path, str):
             continue
-
-        # Extract value from previous response
-        # from_path references the step index and JSONPath, e.g., "1:$.token"
-        # or just "$.token" for the most recent response
-        extracted_value = ""
-        if ":" in from_path:
-            step_idx_str, jsonpath = from_path.split(":", 1)
-            try:
-                step_idx = int(step_idx_str) - 1  # 1-based to 0-based
-                if 0 <= step_idx < len(response_texts):
-                    extracted_value = _extract_jsonpath(response_texts[step_idx], jsonpath)
-            except (ValueError, IndexError):
-                extracted_value = ""
-        else:
-            # Use most recent response
-            if response_texts:
-                extracted_value = _extract_jsonpath(response_texts[-1], from_path)
-
-        if not extracted_value:
+        if to_path.startswith("variables."):
+            # Applied as placeholder values before this function runs.
             continue
-
-        # Apply transform if specified
-        mapped_value = extracted_value
-        if transform:
-            value_text = (
-                extracted_value if isinstance(extracted_value, str)
-                else json.dumps(extracted_value, ensure_ascii=False, separators=(",", ":"))
-            )
-            mapped_value = transform.replace("{value}", value_text) if isinstance(transform, str) else value_text
+        mapped_value = _mapped_value(response_texts, mapping)
+        if mapped_value is None:
+            continue
 
         # Inject into request
         if to_path.startswith("headers."):
