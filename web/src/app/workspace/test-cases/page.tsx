@@ -500,6 +500,7 @@ export default function TestCasesPage() {
       onRun={(edited) => void runOne(edited || openCase)}
       onResult={recordResult}
       onDeleted={(id) => { forgetCases(new Set([id])); void refreshProject(); }}
+      onDuplicated={(copy) => { void refreshProject().then(() => requestOpen(copy.id)); }}
       onSaved={() => void refreshProject()}
       onDirtyChange={setPanelDirty}
       onPrev={openIndex > 0 ? () => requestOpen(listOrder[openIndex - 1].id) : undefined}

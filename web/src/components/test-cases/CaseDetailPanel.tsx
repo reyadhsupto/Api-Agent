@@ -4,7 +4,7 @@ import React, { useRef, useState } from 'react';
 
 import AssertionsEditor, { countEnabled, normalizeAssertionGroups } from '@/components/ui/AssertionsEditor';
 import {
-  Badge, Button, IconButton, Menu, MethodBadge, Modal, Notice, Spinner, StatusPill, Tabs, Textarea, cx,
+  Badge, Button, IconButton, Input, Menu, MethodBadge, Modal, Notice, Spinner, StatusPill, Tabs, Textarea, cx,
 } from '@/components/ui/primitives';
 import { formatLatency, prettyPayload, relativeTime, truncate } from '@/lib/format';
 import { api } from '@/lib/api';
@@ -17,6 +17,7 @@ import RequestForm from './flow/RequestForm';
 import ResolvedText from './flow/ResolvedText';
 import { caseCollectionId, runtimeValues, stepCollectionId } from './flow/resolve';
 import StepResults, { AssertionLines } from './flow/StepResults';
+import DuplicateCaseDialog from './DuplicateCaseDialog';
 import {
   endpointOf, orderSteps, requestCopyOf, stepName, stepsForSave, validateSteps, type RequestCopy,
 } from './flow/stepModel';
@@ -62,6 +63,7 @@ export interface CaseDetailPanelProps {
   onRun: (edited?: TestCase) => void;
   onResult: (id: string, result: ExecutionResult) => void;
   onDeleted: (id: string) => void;
+  onDuplicated: (testCase: TestCase) => void;
   onSaved: () => void;
   onDirtyChange: (dirty: boolean) => void;
   onPrev?: () => void;
@@ -85,7 +87,7 @@ export interface CaseDetailPanelProps {
  */
 export default function CaseDetailPanel({
   testCase, projectId, readOnly, status, lastRunAt, result, running, position, endpoints, project, collectionNames,
-  expanded, onToggleExpand, onRun, onResult, onDeleted, onSaved, onDirtyChange, onPrev, onNext, onClose,
+  expanded, onToggleExpand, onRun, onResult, onDeleted, onDuplicated, onSaved, onDirtyChange, onPrev, onNext, onClose,
 }: CaseDetailPanelProps) {
   const kind = caseKind(testCase);
   const isGeneral = kind === 'manual';
@@ -97,6 +99,11 @@ export default function CaseDetailPanel({
   const [description, setDescription] = useState(testCase.description || '');
   const [expectedResult, setExpectedResult] = useState(testCase.expected_result || '');
   const [testData, setTestData] = useState(testCase.test_data || '');
+  const [tags, setTags] = useState<string[]>(() => testCase.technique_tags || []);
+  const [refs, setRefs] = useState<string[]>(() => testCase.requirement_refs || []);
+  const [tagDraft, setTagDraft] = useState('');
+  const [refDraft, setRefDraft] = useState('');
+  const [labelsEditing, setLabelsEditing] = useState(false);
   // Stored cases may hold either assertion shape; the editor needs lists.
   const [assertions, setAssertions] = useState<Assertions>(() => normalizeAssertionGroups(testCase.assertions));
   const [steps, setSteps] = useState<FlowStep[]>(() => orderSteps(testCase.steps));
@@ -114,6 +121,7 @@ export default function CaseDetailPanel({
   const [manualOutcome, setManualOutcome] = useState<'passed' | 'failed' | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [duplicateOpen, setDuplicateOpen] = useState(false);
 
   const flag = isFlaky(history || undefined);
   const orderedFlowSteps = steps;
@@ -124,8 +132,6 @@ export default function CaseDetailPanel({
   const blockingRequestError = Object.values(requestErrors)[0] || null;
   const singleScope = { project, collectionId: caseCollectionId(testCase, endpoints) };
   const manualSteps = (testCase.manual_steps || []).map((step) => String(step).trim()).filter(Boolean);
-  const tags = testCase.technique_tags || [];
-  const refs = testCase.requirement_refs || [];
   const ran = relativeTime(lastRunAt);
 
   /** Mark the panel as edited and tell the page. */
@@ -148,6 +154,11 @@ export default function CaseDetailPanel({
     setDescription(testCase.description || '');
     setExpectedResult(testCase.expected_result || '');
     setTestData(testCase.test_data || '');
+    setTags(testCase.technique_tags || []);
+    setRefs(testCase.requirement_refs || []);
+    setTagDraft('');
+    setRefDraft('');
+    setLabelsEditing(false);
     setAssertions(normalizeAssertionGroups(testCase.assertions));
     setSteps(orderSteps(testCase.steps));
     setRequest(requestCopyOf(testCase.request));
@@ -156,6 +167,21 @@ export default function CaseDetailPanel({
     setEditorVersion((current) => current + 1);
     setError(null);
     settle();
+  };
+
+  /** Add a trimmed tag/reference without duplicates. */
+  const addLabel = (value: string, current: string[], update: (next: string[]) => void, clear: () => void) => {
+    const normalized = value.trim();
+    if (!normalized || current.some((item) => item.toLocaleLowerCase() === normalized.toLocaleLowerCase())) return;
+    update([...current, normalized]);
+    clear();
+    touch();
+  };
+
+  /** Remove one tag or requirement reference from the editable case. */
+  const removeLabel = (value: string, current: string[], update: (next: string[]) => void) => {
+    update(current.filter((item) => item !== value));
+    touch();
   };
 
   /** Record or clear one blocking request error. */
@@ -182,6 +208,8 @@ export default function CaseDetailPanel({
         ...testCase,
         name: name.trim() || 'Untitled case',
         description,
+        technique_tags: tags,
+        requirement_refs: refs,
         ...(isGeneral ? { expected_result: expectedResult.trim(), test_data: testData.trim() } : {}),
         assertions: normalizeAssertionGroups(assertions),
         ...(isFlow ? { steps: stepsForSave(steps) } : {}),
@@ -208,6 +236,7 @@ export default function CaseDetailPanel({
     setError(null);
     try {
       await saveCases(projectId, [built.value]);
+      setLabelsEditing(false);
       settle();
       showToast('Test case saved.', 'success');
       onSaved();
@@ -325,6 +354,7 @@ export default function CaseDetailPanel({
               label={'More actions for ' + testCase.name}
               items={[
                 { label: 'Copy link', icon: 'copy', onSelect: () => void copyLink() },
+                { label: 'Duplicate case…', icon: 'copy', onSelect: () => setDuplicateOpen(true) },
                 { label: 'Delete case…', icon: 'trash', danger: true, disabled: readOnly, onSelect: () => setDeleteOpen(true) },
               ]}
             />
@@ -495,15 +525,58 @@ export default function CaseDetailPanel({
               </section>
             ) : null}
 
-            {tags.length || refs.length ? (
-              <section>
-                <h3 className="mb-1.5 text-micro font-semibold uppercase tracking-eyebrow text-text-mute">Tags and requirements</h3>
-                <div className="flex flex-wrap gap-1">
-                  {tags.map((tag) => <Badge key={'t-' + tag} tone="accent" dot={false}>{tag}</Badge>)}
-                  {refs.map((ref) => <Badge key={'r-' + ref} tone="neutral" dot={false}>{ref}</Badge>)}
+            <section className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">Tags and requirements</h3>
+                {!readOnly ? (
+                  <Button small icon={labelsEditing ? 'check' : 'edit'} onClick={() => {
+                    setLabelsEditing((editing) => !editing);
+                    setTagDraft('');
+                    setRefDraft('');
+                  }}>
+                    {labelsEditing ? 'Done' : 'Edit'}
+                  </Button>
+                ) : null}
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="min-w-0">
+                  <p className="mb-1 text-caption text-text-dim">Technique tags</p>
+                  <div className="flex min-h-7 flex-wrap items-center gap-1">
+                    {tags.map((tag) => (
+                      <span key={'t-' + tag} className="inline-flex items-center gap-0.5">
+                        <Badge tone="accent" dot={false}>{tag}</Badge>
+                        {labelsEditing ? <IconButton icon="close" label={'Remove tag ' + tag} className="h-6 w-6" onClick={() => removeLabel(tag, tags, setTags)} /> : null}
+                      </span>
+                    ))}
+                    {!tags.length ? <span className="text-caption text-text-mute">No tags</span> : null}
+                  </div>
+                  {labelsEditing ? (
+                    <form className="mt-1.5 flex gap-1.5" onSubmit={(event) => { event.preventDefault(); addLabel(tagDraft, tags, setTags, () => setTagDraft('')); }}>
+                      <Input value={tagDraft} aria-label="Technique tag" placeholder="e.g. BVA" onChange={(event) => setTagDraft(event.target.value)} />
+                      <Button small onClick={() => addLabel(tagDraft, tags, setTags, () => setTagDraft(''))}>Add</Button>
+                    </form>
+                  ) : null}
                 </div>
-              </section>
-            ) : null}
+                <div className="min-w-0">
+                  <p className="mb-1 text-caption text-text-dim">Requirement references</p>
+                  <div className="flex min-h-7 flex-wrap items-center gap-1">
+                    {refs.map((ref) => (
+                      <span key={'r-' + ref} className="inline-flex items-center gap-0.5">
+                        <Badge tone="neutral" dot={false}>{ref}</Badge>
+                        {labelsEditing ? <IconButton icon="close" label={'Remove requirement reference ' + ref} className="h-6 w-6" onClick={() => removeLabel(ref, refs, setRefs)} /> : null}
+                      </span>
+                    ))}
+                    {!refs.length ? <span className="text-caption text-text-mute">No references</span> : null}
+                  </div>
+                  {labelsEditing ? (
+                    <form className="mt-1.5 flex gap-1.5" onSubmit={(event) => { event.preventDefault(); addLabel(refDraft, refs, setRefs, () => setRefDraft('')); }}>
+                      <Input value={refDraft} aria-label="Requirement reference" placeholder="e.g. FOD-7" onChange={(event) => setRefDraft(event.target.value)} />
+                      <Button small onClick={() => addLabel(refDraft, refs, setRefs, () => setRefDraft(''))}>Add</Button>
+                    </form>
+                  ) : null}
+                </div>
+              </div>
+            </section>
           </div>
         ) : null}
 
@@ -669,6 +742,18 @@ export default function CaseDetailPanel({
       >
         <p className="text-caption text-text-dim">This cannot be undone.</p>
       </Modal>
+      {duplicateOpen ? (
+        <DuplicateCaseDialog
+          projectId={projectId}
+          source={testCase}
+          onClose={() => setDuplicateOpen(false)}
+          onDuplicated={(copy) => {
+            setDuplicateOpen(false);
+            showToast('Test case duplicated.', 'success');
+            onDuplicated(copy);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

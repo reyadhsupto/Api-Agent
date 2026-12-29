@@ -26,6 +26,7 @@ export interface StepResult {
   response_body_truncated?: boolean;
   latency_ms?: number;
   status?: string;
+  error?: string;
   assertion_detail?: string;
 }
 
@@ -92,6 +93,7 @@ export function StepResultDetail({ item, summary = true }: { item: StepResult; s
         {item.latency_ms ? <span className="text-caption text-text-mute">{formatLatency(item.latency_ms)}</span> : null}
       </div> : null}
       {item.url ? <p className="aa-wrap-anywhere font-mono text-caption text-text-dim">{item.url}</p> : null}
+      {item.error ? <p className="whitespace-pre-wrap text-caption text-bad">{item.error}</p> : null}
       <AssertionLines detail={item.assertion_detail} />
       <Payload label="Request headers" value={item.request_headers} />
       <Payload label="Query parameters" value={item.request_query_params} />

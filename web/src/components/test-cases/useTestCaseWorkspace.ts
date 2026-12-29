@@ -29,10 +29,10 @@ export interface WorkspaceInputs {
   onlyIds: Set<string> | null;
 }
 
-const CASE_CODE = /^([A-Z0-9]{1,6}_TC_\d+)\b[\s:·\-–—]*(.*)$/;
+const CASE_CODE = /^([A-Z0-9]{1,6}(?:_TC)?_\d+)\b[\s:·\-–—]*(.*)$/;
 
 /**
- * Split a generated case name into its `ABC_TC_001` code and the readable title.
+ * Split a case name into its visible project code and readable title.
  *
  * @param name - Stored case name.
  * @returns Code (empty when the name has none) and title.

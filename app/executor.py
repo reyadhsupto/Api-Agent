@@ -152,6 +152,7 @@ def execute_test_case(
     body_contains_cfg_list = _assertion_list(assertions.get("body_contains"))
     jsonpath_cfg_list = _assertion_list(assertions.get("jsonpath"))
     response_schema_cfg_list = _assertion_list(assertions.get("response_schema"))
+    body_fields_cfg_list = _assertion_list(assertions.get("body_contains_fields"))
 
     start_time = time.perf_counter()
     try:
@@ -174,6 +175,7 @@ def execute_test_case(
             jsonpath_cfg_list,
             test_case,
             response_schema_cfg_list,
+            body_fields_cfg_list,
         )
 
         passed = all_passed and len(assertion_results) > 0
@@ -291,6 +293,31 @@ def _evaluate_response_schema(response_text: str, schema_value) -> tuple[bool, s
     return True, "Response matches the JSON Schema."
 
 
+def _json_field_exists(response_text: str, path: str) -> tuple[bool, str]:
+    """Check a dot-separated JSON object/array path; present null values count."""
+    try:
+        current = json.loads(response_text)
+    except (json.JSONDecodeError, TypeError):
+        return False, "Response body is not valid JSON."
+    normalized = path.strip()
+    if normalized.startswith("$."):
+        normalized = normalized[2:]
+    elif normalized.startswith("$"):
+        normalized = normalized[1:].lstrip(".")
+    if not normalized:
+        return False, "Field path is empty."
+    for segment in normalized.split("."):
+        if not segment:
+            return False, "Field path contains an empty segment."
+        if isinstance(current, dict) and segment in current:
+            current = current[segment]
+        elif isinstance(current, list) and segment.isdigit() and int(segment) < len(current):
+            current = current[int(segment)]
+        else:
+            return False, "Field is missing."
+    return True, ""
+
+
 def _evaluate_assertions(
     response_status: int,
     response_text: str,
@@ -299,6 +326,7 @@ def _evaluate_assertions(
     jsonpath_configs: list[dict],
     test_case: dict | None = None,
     response_schema_configs: list[dict] | None = None,
+    body_fields_configs: list[dict] | None = None,
 ) -> tuple[list[str], bool]:
     """Evaluate all enabled assertion instances and return details plus overall status."""
     test_case = test_case or {}
@@ -320,6 +348,20 @@ def _evaluate_assertions(
         passed = expected in response_text if expected else True
         details.append(f"Body contains '{expected}': {'PASS' if passed else 'FAIL'}")
         all_passed = all_passed and passed
+
+    for config in body_fields_configs or []:
+        if not config.get("enabled", False):
+            continue
+        raw_fields = config.get("fields", [])
+        fields = [str(item).strip() for item in raw_fields if str(item).strip()] if isinstance(raw_fields, list) else []
+        if not fields:
+            details.append("Body contains fields: no field paths configured -> FAIL")
+            all_passed = False
+            continue
+        for path in fields:
+            exists, reason = _json_field_exists(response_text, path)
+            details.append(f"Body field '{path}' exists -> {'PASS' if exists else 'FAIL'}" + (f": {reason}" if reason else ""))
+            all_passed = all_passed and exists
 
     for config in jsonpath_configs:
         if not config.get("enabled", False):
@@ -366,6 +408,15 @@ def evaluate_request_assertions(response_status: int, response_text: str, assert
             expected = assertion.get("value", "")
             passed = bool(expected) and expected in response_text
             detail = f"Response body {'contains' if passed else 'does not contain'} {expected!r}."
+        elif assertion_type == "body_contains_fields":
+            raw_fields = assertion.get("fields", [])
+            fields = [str(item).strip() for item in raw_fields if str(item).strip()] if isinstance(raw_fields, list) else []
+            checks = [(path, *_json_field_exists(response_text, path)) for path in fields]
+            passed = bool(checks) and all(exists for _, exists, _ in checks)
+            detail = "; ".join(
+                f"Body field '{path}' {'exists' if exists else 'is missing'}" + (f" ({reason})" if reason else "")
+                for path, exists, reason in checks
+            ) if checks else "No JSON body field paths were configured."
         elif assertion_type == "jsonpath":
             path = assertion.get("path", "")
             expected = assertion.get("expected_value", "")
@@ -481,6 +532,7 @@ def execute_flow_test_case(
                 _assertion_list(step_assertions.get("body_contains")),
                 _assertion_list(step_assertions.get("jsonpath")),
                 response_schema_configs=_assertion_list(step_assertions.get("response_schema")),
+                body_fields_configs=_assertion_list(step_assertions.get("body_contains_fields")),
             )
 
             step_results.append({

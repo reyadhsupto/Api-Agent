@@ -911,7 +911,7 @@ def _assign_test_case_ids(project_id: str, test_cases: list[dict]) -> None:
     _assign_case_numbers(project_id, test_cases)
 
 
-ASSERTION_GROUPS = ("status", "body_contains", "jsonpath", "response_schema")
+ASSERTION_GROUPS = ("status", "body_contains", "body_contains_fields", "jsonpath", "response_schema")
 
 
 def _drop_unknown_assertion_keys(test_cases: list[dict]) -> None:
@@ -974,15 +974,19 @@ def _project_abbreviation(project_name: str) -> str:
 
 
 def _assign_case_numbers(project_id: str | None, test_cases: list[dict]) -> list[dict]:
-    """Prefix generated test case names with <ABBR>_TC_<NNN> if not already numbered."""
+    """Assign visible project-wide ``<ABBR>_<NNN>`` numbers to unnumbered cases.
+
+    Existing ``<ABBR>_TC_<NNN>`` values are recognized and left unchanged so
+    previously saved cases keep their established names and references.
+    """
     if not project_id or not test_cases:
         return test_cases
     project = _load_project(project_id, "test_cases")
     if not project:
         return test_cases
     abbr = _project_abbreviation(project.get("name", ""))
-    pattern = re.compile(rf"^{re.escape(abbr)}_TC_(\d+)\b", re.IGNORECASE)
-    any_tc_pattern = re.compile(r"^[A-Z0-9]{1,6}_TC_\d+\b")
+    pattern = re.compile(rf"^{re.escape(abbr)}(?:_TC)?_(\d+)\b", re.IGNORECASE)
+    any_numbered_pattern = re.compile(r"^[A-Z0-9]{1,6}(?:_TC)?_\d+\b", re.IGNORECASE)
     max_num = 0
     for existing in project.get("test_cases", []):
         name = str(existing.get("name") or "")
@@ -991,13 +995,13 @@ def _assign_case_numbers(project_id: str | None, test_cases: list[dict]) -> list
             max_num = max(max_num, int(m.group(1)))
     for tc in test_cases:
         name = str(tc.get("name") or "").strip()
-        if any_tc_pattern.match(name):
+        if any_numbered_pattern.match(name):
             m = pattern.match(name)
             if m:
                 max_num = max(max_num, int(m.group(1)))
             continue
         max_num += 1
-        prefix = f"{abbr}_TC_{max_num:03d}"
+        prefix = f"{abbr}_{max_num:03d}"
         tc["case_number"] = prefix
         tc["name"] = f"{prefix}: {name}" if name else prefix
     return test_cases
@@ -5153,6 +5157,9 @@ def append_manual_case_to_revision(project_id: str, revision_id: str, request: d
     new_case = copy.deepcopy(case)
     new_case["id"] = str(uuid.uuid4())
     new_case["revision_id"] = None
+    if new_case.get("source_case_id"):
+        new_case["source_case_id"] = str(new_case["source_case_id"])
+    _assign_case_numbers(project_id, [new_case])
     copied.append(new_case)
     label = str(request.get("label") or (str(source.get("label") or "Release") + " + manual case")).strip()
     saved = database.save_test_case_revision(project_id, {
@@ -5168,6 +5175,66 @@ def append_manual_case_to_revision(project_id: str, revision_id: str, request: d
         item["revision_id"] = saved["id"]
     database.save_test_cases(project_id, copied)
     return {"revision": saved, "test_cases": copied}
+
+
+@app.post("/api/v1/projects/{project_id}/test-cases/{test_case_id}/duplicate")
+def duplicate_test_case(project_id: str, test_case_id: str, request: dict) -> dict:
+    """Duplicate a saved case into a compatible collection or a new revision."""
+    project = _load_project(project_id, "test_cases", "test_case_revisions")
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    original = next((item for item in project.get("test_cases", []) if str(item.get("id")) == test_case_id), None)
+    if original is None:
+        raise HTTPException(status_code=404, detail="Test case not found")
+
+    clone = copy.deepcopy(original)
+    clone["id"] = str(uuid.uuid4())
+    clone["source_case_id"] = test_case_id
+    clone.pop("case_number", None)
+    clone.pop("revision_id", None)
+    for field in ("manual_status", "manual_failure_reason", "superseded_by_activity_id", "created_at", "updated_at"):
+        clone.pop(field, None)
+    # Step IDs scope execution history and mappings; copies need their own IDs.
+    for step in clone.get("steps", []) if isinstance(clone.get("steps"), list) else []:
+        if isinstance(step, dict):
+            step["step_id"] = str(uuid.uuid4())
+    original_name = re.sub(r"^[A-Z0-9]{1,6}(?:_TC)?_\d+\s*:\s*", "", str(original.get("name") or "Untitled case"), flags=re.IGNORECASE)
+    clone["name"] = original_name + " (Copy)"
+
+    destination_type = str(request.get("destination_type") or "collection")
+    if destination_type == "revision":
+        revision_id = str(request.get("revision_id") or "")
+        if not any(str(item.get("id")) == revision_id for item in project.get("test_case_revisions", [])):
+            raise HTTPException(status_code=404, detail="Baseline revision not found")
+        result = append_manual_case_to_revision(project_id, revision_id, {
+            "test_case": clone,
+            "label": str(request.get("release_label") or "").strip() or None,
+        })
+        return {"revision": result["revision"], "test_case": result["test_cases"][-1]}
+
+    if destination_type != "collection":
+        raise HTTPException(status_code=422, detail="Choose a supported duplicate destination.")
+    collection_id = str(request.get("collection_id") or "").strip()
+    if clone.get("case_kind") == "general":
+        collections = database.list_general_case_collections(project_id) or []
+        collection = next((item for item in collections if str(item.get("id")) == collection_id), None)
+        if collection_id and collection is None:
+            raise HTTPException(status_code=404, detail="General test-case collection not found")
+        clone["case_collection_id"] = collection_id or GENERAL_CASE_COLLECTION_ID
+        clone["case_collection_name"] = collection.get("name") if collection else GENERAL_CASE_COLLECTION_NAME
+    else:
+        collection = _resolve_test_collection(project_id, collection_id or None)
+        if collection:
+            clone["test_collection_id"] = collection["id"]
+            clone["test_collection_name"] = collection["name"]
+        else:
+            clone.pop("test_collection_id", None)
+            clone.pop("test_collection_name", None)
+    _assign_case_numbers(project_id, [clone])
+    _validate_editable_test_case(clone)
+    if not database.save_test_cases(project_id, [clone]):
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"test_case": clone}
 
 
 # --- Bug tracking ---
@@ -7239,6 +7306,8 @@ def save_test_cases(project_id: str, request: dict) -> dict:
         if existing:
             # The case list leaves some stored fields out; keep them.
             _restore_omitted_fields(tc, existing)
+    newly_created = [tc for tc in new_tcs if str(tc["id"]) not in stored]
+    _assign_case_numbers(project_id, newly_created)
     if not database.save_test_cases(project_id, new_tcs):
         raise HTTPException(status_code=404, detail="Project not found")
     added = {str(tc["id"]) for tc in new_tcs} - set(stored)

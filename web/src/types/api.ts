@@ -280,8 +280,9 @@ export interface EndpointResponse {
 export interface AssertionConfig {
   id?: string;
   enabled: boolean;
-  expected_status?: number;
+  expected_status?: number | '';
   value?: string;
+  fields?: string[];
   path?: string;
   expected_value?: string;
   schema?: string;
@@ -291,6 +292,7 @@ export interface AssertionConfig {
 export interface Assertions {
   status: AssertionConfig[];
   body_contains: AssertionConfig[];
+  body_contains_fields: AssertionConfig[];
   jsonpath: AssertionConfig[];
   response_schema: AssertionConfig[];
 }

@@ -3,7 +3,7 @@ import type { AssertionConfig, Assertions } from '@/types/api';
 type AssertionType = keyof Assertions;
 
 /** Assertion types in display order. */
-export const ASSERTION_ORDER: AssertionType[] = ['status', 'body_contains', 'jsonpath', 'response_schema'];
+export const ASSERTION_ORDER: AssertionType[] = ['status', 'body_contains', 'body_contains_fields', 'jsonpath', 'response_schema'];
 const ORDER = ASSERTION_ORDER;
 
 /** Return a unique identifier for a new assertion instance. */
@@ -19,13 +19,13 @@ const newId = newAssertionId;
  * @returns Every group present with no instances.
  */
 export function emptyAssertions(): Assertions {
-  return { status: [], body_contains: [], jsonpath: [], response_schema: [] };
+  return { status: [], body_contains: [], body_contains_fields: [], jsonpath: [], response_schema: [] };
 }
 
 /** Whether a single-object (older) assertion is an unused placeholder with nothing to check. */
 function isPlaceholder(item: Record<string, unknown>): boolean {
   if (item.enabled !== false) return false;
-  const values = [item.value, item.path, item.expected_value, item.expected_status]
+  const values = [item.value, item.path, item.expected_value, item.expected_status, item.fields]
     .filter((value) => value !== undefined && value !== null && String(value).trim() !== '');
   const schema = String(item.schema ?? '').trim();
   return values.length === 0 && (schema === '' || schema === '{}');

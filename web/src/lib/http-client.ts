@@ -405,6 +405,22 @@ export function evaluateClientAssertions(
           : `Response body does not contain "${expected}".`,
       };
     }
+    if (type === 'body_contains_fields') {
+      const rawFields = Array.isArray(check.fields) ? check.fields : [];
+      const fields = rawFields.map((field) => String(field).trim()).filter(Boolean);
+      if (!hasJson) {
+        return { type, passed: false, detail: 'Response body is not valid JSON for field checks.' };
+      }
+      if (!fields.length) {
+        return { type, passed: false, detail: 'Add at least one required JSON field path.' };
+      }
+      const missing = fields.filter((path) => !readJsonPath(parsedJson, path).found);
+      return {
+        type,
+        passed: missing.length === 0,
+        detail: missing.length ? `Missing JSON fields: ${missing.join(', ')}.` : `Response contains all required JSON fields: ${fields.join(', ')}.`,
+      };
+    }
     if (type === 'jsonpath') {
       const path = String(check.path ?? '');
       const expected = String(check.expected_value ?? '');

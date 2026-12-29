@@ -169,6 +169,7 @@ function defaultChecks(): Assertions {
   return {
     status: [{ id: newAssertionId(), enabled: true, expected_status: 200 }],
     body_contains: [],
+    body_contains_fields: [],
     jsonpath: [],
     response_schema: [],
   };
@@ -470,6 +471,7 @@ export function describeChecks(assertions: unknown): string[] {
     .map((item) => {
       if (type === 'status') return 'Status ' + String(item.expected_status ?? 200);
       if (type === 'body_contains') return 'Body contains ' + short(item.value || '');
+      if (type === 'body_contains_fields') return 'Requires fields ' + short(item.fields || []);
       // The executor compares text exactly, so an empty expected value means "is empty".
       if (type === 'jsonpath') return String(item.path || '$') + ' = ' + (item.expected_value ? short(item.expected_value, 20) : '""');
       return 'Matches schema';

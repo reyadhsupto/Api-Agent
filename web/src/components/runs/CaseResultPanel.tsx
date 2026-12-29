@@ -10,6 +10,7 @@ import {
 } from '@/lib/executionRuns';
 import { bugStatusTone } from '@/lib/bugs';
 import type { TestCase } from '@/types/api';
+import { StepResultDetail, type StepResult } from '@/components/test-cases/flow/StepResults';
 
 /** The verdict being edited for the selected case. */
 export interface VerdictDraft {
@@ -121,15 +122,28 @@ export default function CaseResultPanel({
           {auto?.error ? <p className="mt-2 whitespace-pre-wrap text-caption text-bad">{auto.error}</p> : null}
           {auto?.assertions_passed === false ? <p className="mt-2 text-caption text-text-dim">One or more assertions failed.</p> : null}
           {Array.isArray(auto?.steps) && auto.steps.length ? (
-            <ul className="mt-2 space-y-1 border-l border-line-soft pl-3">
-              {auto.steps.map((step, index) => (
-                <li key={index} className="flex flex-wrap items-center gap-2 text-micro text-text-dim">
-                  <span className="min-w-0 flex-1 truncate">{String(step.name || step.endpoint_name || `Step ${index + 1}`)}</span>
-                  <Badge tone={step.status === 'passed' ? 'ok' : step.status === 'failed' ? 'bad' : 'neutral'}>{String(step.status || 'pending')}</Badge>
-                  {step.error ? <span className="basis-full text-bad">{String(step.error)}</span> : null}
-                </li>
-              ))}
-            </ul>
+            <ol className="mt-2 space-y-1">
+              {auto.steps.map((rawStep, index) => {
+                const step = rawStep as StepResult & Record<string, unknown>;
+                const label = String(step.name || step.endpoint || step.endpoint_name || `Step ${index + 1}`);
+                return (
+                  <li key={step.step_id || index}>
+                    <details className="rounded-md border border-line-soft bg-panel-alt">
+                      <summary className="flex cursor-pointer items-center gap-2 px-2.5 py-2 text-caption">
+                        <span className="font-mono text-text-mute">{index + 1}</span>
+                        {step.method ? <MethodBadge method={step.method} /> : null}
+                        <span className="min-w-0 flex-1 truncate font-medium text-text">{label}</span>
+                        <Badge tone={step.status === 'passed' ? 'ok' : step.status === 'failed' ? 'bad' : 'neutral'}>{String(step.status || 'pending')}</Badge>
+                        {step.response_status ? <StatusPill status={step.response_status} /> : null}
+                      </summary>
+                      <div className="border-t border-line-soft px-2.5 py-2">
+                        <StepResultDetail item={step} summary={false} />
+                      </div>
+                    </details>
+                  </li>
+                );
+              })}
+            </ol>
           ) : null}
           {auto?.at ? <p className="mt-2 text-micro text-text-mute">{formatWhen(auto.at)}</p> : null}
         </section>

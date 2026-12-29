@@ -16,6 +16,7 @@ type AssertionType = keyof Assertions;
 const LABELS: Record<AssertionType, string> = {
   status: 'Status code',
   body_contains: 'Body contains',
+  body_contains_fields: 'Body contains fields',
   jsonpath: 'Field value',
   response_schema: 'Response schema',
 };
@@ -29,6 +30,7 @@ const LABELS: Record<AssertionType, string> = {
 export function makeAssertion(type: AssertionType): AssertionConfig {
   if (type === 'status') return { id: newId(), enabled: true, expected_status: 200 };
   if (type === 'body_contains') return { id: newId(), enabled: true, value: '' };
+  if (type === 'body_contains_fields') return { id: newId(), enabled: true, fields: [] };
   if (type === 'jsonpath') return { id: newId(), enabled: true, path: '', expected_value: '' };
   return { id: newId(), enabled: true, schema: '{}' };
 }
@@ -148,9 +150,10 @@ export default function AssertionsEditor({ value, onChange, hint, readOnly = fal
                         value={config.expected_status ?? 200}
                         disabled={readOnly || !config.enabled}
                         aria-label="Expected status code"
-                        onChange={(event) => update(type, instance, {
-                          expected_status: Number(event.target.value) || 200,
-                        })}
+                        onChange={(event) => {
+                          const raw = event.target.value;
+                          update(type, instance, { expected_status: raw === '' ? '' : Number(raw) });
+                        }}
                         className="h-8 w-28"
                       />
                     ) : null}
@@ -189,9 +192,52 @@ export default function AssertionsEditor({ value, onChange, hint, readOnly = fal
                       </div>
                     ) : null}
 
+                    {type === 'body_contains_fields' ? (
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-col gap-1.5">
+                          {(config.fields || []).map((field, fieldIndex) => (
+                            <div key={String(fieldIndex)} className="flex min-w-0 items-center gap-1.5">
+                              <Input
+                                value={field}
+                                disabled={readOnly || !config.enabled}
+                                aria-label={'Required JSON field path ' + String(fieldIndex + 1)}
+                                placeholder="user.email"
+                                onChange={(event) => {
+                                  const fields = [...(config.fields || [])];
+                                  fields[fieldIndex] = event.target.value;
+                                  update(type, instance, { fields });
+                                }}
+                                className="h-8 min-w-0 flex-1 font-mono"
+                              />
+                              <IconButton
+                                icon="trash"
+                                label={'Remove field path ' + String(fieldIndex + 1)}
+                                disabled={readOnly || !config.enabled}
+                                onClick={() => update(type, instance, {
+                                  fields: (config.fields || []).filter((_, index) => index !== fieldIndex),
+                                })}
+                              />
+                            </div>
+                          ))}
+                          {!readOnly ? (
+                            <Button
+                              small
+                              icon="plus"
+                              disabled={!config.enabled}
+                              onClick={() => update(type, instance, { fields: [...(config.fields || []), ''] })}
+                              className="self-start"
+                            >
+                              Add field
+                            </Button>
+                          ) : null}
+                        </div>
+                        <p className="mt-1 text-micro text-text-mute">Every field path must exist in the JSON response.</p>
+                      </div>
+                    ) : null}
+
                     {type === 'response_schema' ? (
                       <Textarea
-                        value={config.schema || '{}'}
+                        value={config.schema ?? ''}
                         disabled={readOnly || !config.enabled}
                         rows={4}
                         spellCheck={false}
