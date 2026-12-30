@@ -136,6 +136,12 @@ Two things to notice:
 
 Suggestions only cover `{{placeholders}}` and URL `{id}` parts that the step doesn't yet fill from a response, and only when an earlier field has a matching name. A matching field is, for example, `token` ← `access_token`, or `id` ← `id`. For anything else, add the value yourself as in Example 1.
 
+## Check a response field against a value from an earlier step
+
+The **Field value** check can compare a response JSONPath with a value captured from an earlier step. First, in the current step's **Use earlier responses** tab, map a response field to `variables.NAME`. Then add a **Field value** check and set its expected value to `{{NAME}}`, or select the variable chip shown under the expected-value input.
+
+For example, if step 1 returns `{"user":{"id":42}}`, step 2 can map `1:$.user.id` to `variables.user_id`. In step 2's **Checks** tab, set the path to `$.owner_id` and the expected value to `{{user_id}}`. At run time, Api-Agent resolves the expected value from step 1 before comparing it with step 2's response. An unmapped placeholder remains unresolved and the check fails with that placeholder shown as the expected value.
+
 ## Check the setup before running
 
 Collapse the step cards to see the whole flow at once.

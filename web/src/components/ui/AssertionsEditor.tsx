@@ -66,6 +66,8 @@ export interface AssertionsEditorProps {
   hint?: string;
   /** Render stored assertions without allowing edits. */
   readOnly?: boolean;
+  /** Flow variables mapped from earlier steps, available in expected field values. */
+  runtimeVariables?: string[];
 }
 
 /**
@@ -75,7 +77,7 @@ export interface AssertionsEditorProps {
  * one check of the same kind: two acceptable status codes, or several fields
  * that must carry specific values.
  */
-export default function AssertionsEditor({ value, onChange, hint, readOnly = false }: AssertionsEditorProps) {
+export default function AssertionsEditor({ value, onChange, hint, readOnly = false, runtimeVariables = [] }: AssertionsEditorProps) {
   const update = (type: AssertionType, instance: number, patch: Partial<AssertionConfig>) => {
     const next = (value[type] || []).map((item, index) => (
       index === instance ? { ...item, ...patch } : item
@@ -170,25 +172,45 @@ export default function AssertionsEditor({ value, onChange, hint, readOnly = fal
                     ) : null}
 
                     {type === 'jsonpath' ? (
-                      <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row">
-                        <Input
-                          value={config.path || ''}
-                          disabled={readOnly || !config.enabled}
-                          placeholder="$.token"
-                          aria-label="JSONPath"
-                          onChange={(event) => update(type, instance, { path: event.target.value })}
-                          className="h-8 font-mono"
-                        />
-                        <Input
-                          value={config.expected_value || ''}
-                          disabled={readOnly || !config.enabled}
-                          placeholder="Expected value"
-                          aria-label="Expected field value"
-                          onChange={(event) => update(type, instance, {
-                            expected_value: event.target.value,
-                          })}
-                          className="h-8"
-                        />
+                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <div className="flex min-w-0 flex-col gap-1.5 sm:flex-row">
+                          <Input
+                            value={config.path || ''}
+                            disabled={readOnly || !config.enabled}
+                            placeholder="$.token"
+                            aria-label="JSONPath"
+                            onChange={(event) => update(type, instance, { path: event.target.value })}
+                            className="h-8 font-mono"
+                          />
+                          <Input
+                            value={config.expected_value || ''}
+                            disabled={readOnly || !config.enabled}
+                            placeholder={runtimeVariables.length ? 'Expected value or {{variable}}' : 'Expected value'}
+                            aria-label="Expected field value"
+                            onChange={(event) => update(type, instance, {
+                              expected_value: event.target.value,
+                            })}
+                            className="h-8"
+                          />
+                        </div>
+                        {runtimeVariables.length && !readOnly ? (
+                          <div className="flex flex-wrap items-center gap-1 text-micro text-text-mute">
+                            <span>Insert earlier-step value:</span>
+                            {runtimeVariables.map((name) => (
+                              <button
+                                key={name}
+                                type="button"
+                                disabled={readOnly || !config.enabled}
+                                className="rounded border border-line px-1.5 py-0.5 font-mono text-text-dim hover:bg-panel-alt disabled:opacity-50"
+                                onClick={() => update(type, instance, {
+                                  expected_value: String(config.expected_value || '') + '{{' + name + '}}',
+                                })}
+                              >
+                                {'{{' + name + '}}'}
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
 

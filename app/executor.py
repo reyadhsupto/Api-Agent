@@ -254,7 +254,11 @@ def _check_jsonpath(response_text: str, jsonpath: str, expected_value: str) -> t
                 return False, f"key '{part}' not found"
             current = current[part]
 
-    actual_value = str(current)
+    actual_value = (
+        json.dumps(current, ensure_ascii=False, separators=(",", ":"))
+        if isinstance(current, (dict, list))
+        else str(current)
+    )
     ok = actual_value == str(expected_value)
     return ok, actual_value
 
@@ -521,7 +525,7 @@ def execute_flow_test_case(
             response_texts.append(response_text)
 
             # Evaluate every enabled assertion instance. Legacy dict configs remain valid.
-            step_assertions = step.get("assertions", {}) or {}
+            step_assertions = interpolate_value(step.get("assertions", {}) or {}, variables)
             status_configs = _assertion_list(
                 step_assertions.get("status", {"enabled": True, "expected_status": 200})
             )

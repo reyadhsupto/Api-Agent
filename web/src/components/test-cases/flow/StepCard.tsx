@@ -192,6 +192,7 @@ export default function StepCard({
                 value={assertions}
                 readOnly={readOnly}
                 hint="checked on this step's response; the flow stops at the first failing step"
+                runtimeVariables={Object.keys(scope.runtime)}
                 onChange={(next) => onChange({ ...step, assertions: next })}
               />
             ) : null}

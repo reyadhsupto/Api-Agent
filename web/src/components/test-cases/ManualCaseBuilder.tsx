@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 
 import Icon from '@/components/ui/Icon';
 import {
@@ -10,6 +10,100 @@ import { buildManualCase } from '@/lib/manualcase';
 import { saveCases } from '@/lib/testcases';
 import { api } from '@/lib/api';
 import type { SavedRequest, TestCase, TestCaseRevision } from '@/types/api';
+
+function requestLabel(item: SavedRequest): string {
+  return [item.method || 'GET', item.name || item.url, item.name && item.url ? item.url : ''].filter(Boolean).join(' · ');
+}
+
+/** Search saved requests in-place and choose one result from a compact list. */
+function RequestPicker({
+  endpoints,
+  onSelect,
+  placeholder,
+  ariaLabel,
+  resetKey,
+  clearAfterSelect = false,
+  emptyMessage = 'No saved requests match this search.',
+  onQueryChange,
+}: {
+  endpoints: SavedRequest[];
+  onSelect: (item: SavedRequest) => void;
+  placeholder: string;
+  ariaLabel: string;
+  resetKey: number;
+  clearAfterSelect?: boolean;
+  emptyMessage?: string;
+  onQueryChange?: () => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
+  const normalized = query.trim().toLocaleLowerCase();
+  const matches = endpoints.filter((item) => !normalized || [item.name, item.method, item.url]
+    .some((value) => String(value || '').toLocaleLowerCase().includes(normalized)));
+
+  useEffect(() => setQuery(''), [resetKey]);
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', closeOutside);
+    return () => document.removeEventListener('pointerdown', closeOutside);
+  }, [open]);
+
+  return (
+    <div ref={rootRef} className="relative min-w-0">
+      <Input
+        value={query}
+        role="combobox"
+        aria-label={ariaLabel}
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls={listboxId}
+        className="h-8"
+        placeholder={placeholder}
+        onFocus={() => setOpen(true)}
+        onChange={(event) => { setQuery(event.target.value); onQueryChange?.(); setOpen(true); }}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') setOpen(false);
+          if (event.key === 'Enter' && open && matches[0]) {
+            event.preventDefault();
+            onSelect(matches[0]);
+            setQuery(clearAfterSelect ? '' : requestLabel(matches[0]));
+            setOpen(false);
+          }
+        }}
+      />
+      {open ? (
+        <div id={listboxId} role="listbox" className="absolute inset-x-0 top-full z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-line-strong bg-panel p-1 shadow-xl">
+          {matches.length ? matches.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="option"
+              aria-selected={false}
+              title={item.url}
+              className="flex w-full min-w-0 items-start gap-2 rounded px-2 py-1.5 text-left hover:bg-panel-alt focus-visible:bg-panel-alt focus-visible:outline-none"
+              onClick={() => {
+                onSelect(item);
+                setQuery(clearAfterSelect ? '' : requestLabel(item));
+                setOpen(false);
+              }}
+            >
+              <MethodBadge method={item.method} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-caption font-medium text-text">{item.name || item.url}</span>
+                {item.name && item.url ? <span className="block truncate font-mono text-micro text-text-mute">{item.url}</span> : null}
+              </span>
+            </button>
+          )) : <p className="px-2 py-2 text-caption text-text-mute">{emptyMessage}</p>}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 /**
  * Render the manual case builder.
@@ -34,6 +128,7 @@ export default function ManualCaseBuilder({
 }) {
   const [mode, setMode] = useState<'single' | 'flow' | 'general'>('single');
   const [requestId, setRequestId] = useState('');
+  const [pickerResetKey, setPickerResetKey] = useState(0);
   const [flowOrder, setFlowOrder] = useState<string[]>([]);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -49,7 +144,6 @@ export default function ManualCaseBuilder({
   const [error, setError] = useState<string | null>(null);
 
   const byId = new Map(endpoints.map((item) => [item.id, item]));
-  const remaining = endpoints.filter((item) => !flowOrder.includes(item.id));
 
   useEffect(() => {
     if (!projectId) return;
@@ -121,6 +215,7 @@ export default function ManualCaseBuilder({
       setName('');
       setDescription(''); setManualSteps(''); setExpectedResult(''); setTestData(''); setRevisionId('');
       setFlowOrder([]);
+      setPickerResetKey((current) => current + 1);
       if (mode === 'single') setRequestId('');
       await onCreated();
     } catch (caught) {
@@ -140,7 +235,7 @@ export default function ManualCaseBuilder({
             small
             tone={mode === 'single' ? 'secondary' : 'ghost'}
             aria-pressed={mode === 'single'}
-            onClick={() => setMode('single')}
+            onClick={() => { setMode('single'); setRequestId(''); setPickerResetKey((current) => current + 1); }}
           >
             Single test
           </Button>
@@ -148,11 +243,11 @@ export default function ManualCaseBuilder({
             small
             tone={mode === 'flow' ? 'secondary' : 'ghost'}
             aria-pressed={mode === 'flow'}
-            onClick={() => setMode('flow')}
+            onClick={() => { setMode('flow'); setRequestId(''); setPickerResetKey((current) => current + 1); }}
           >
             Flow
           </Button>
-          <Button small tone={mode === 'general' ? 'secondary' : 'ghost'} aria-pressed={mode === 'general'} onClick={() => setMode('general')}>General</Button>
+          <Button small tone={mode === 'general' ? 'secondary' : 'ghost'} aria-pressed={mode === 'general'} onClick={() => { setMode('general'); setRequestId(''); setPickerResetKey((current) => current + 1); }}>General</Button>
         </span>
       </div>
 
@@ -180,20 +275,15 @@ export default function ManualCaseBuilder({
       ) : null}
 
       {mode === 'single' && endpoints.length > 0 ? (
-        <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-[1.4fr_1.4fr_auto]">
-          <Select
-            value={requestId}
-            aria-label="Saved request"
-            className="h-8"
-            onChange={(event) => setRequestId(event.target.value)}
-          >
-            <option value="">Choose a request</option>
-            {endpoints.map((item) => (
-              <option key={item.id} value={item.id}>
-                {(item.method || 'GET') + ' - ' + (item.name || item.url)}
-              </option>
-            ))}
-          </Select>
+        <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2 xl:grid-cols-[minmax(14rem,1.4fr)_minmax(10rem,1fr)_auto]">
+          <RequestPicker
+            endpoints={endpoints}
+            ariaLabel="Search saved requests"
+            placeholder={requestId ? 'Change request' : 'Search saved requests'}
+            resetKey={pickerResetKey}
+            onQueryChange={() => setRequestId('')}
+            onSelect={(item) => setRequestId(item.id)}
+          />
           <Input
             value={name}
             aria-label="Case name"
@@ -217,23 +307,16 @@ export default function ManualCaseBuilder({
 
       {mode === 'flow' && endpoints.length > 0 ? (
         <div className="mt-2 flex flex-col gap-1.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Select
-              value=""
-              aria-label="Add step"
-              className="h-8 min-w-[9rem]"
-              onChange={(event) => {
-                const id = event.target.value;
-                if (id) setFlowOrder((previous) => [...previous, id]);
-              }}
-            >
-              <option value="">Add a step</option>
-              {remaining.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {(item.method || 'GET') + ' - ' + (item.name || item.url)}
-                </option>
-              ))}
-            </Select>
+          <div className="grid gap-1.5 sm:grid-cols-2 xl:grid-cols-[minmax(14rem,1.4fr)_minmax(10rem,1fr)_auto]">
+            <RequestPicker
+              endpoints={endpoints.filter((item) => !flowOrder.includes(item.id))}
+              ariaLabel="Search saved requests to add as flow steps"
+              placeholder="Add a step · search requests"
+              resetKey={pickerResetKey + flowOrder.length}
+              clearAfterSelect
+              emptyMessage={flowOrder.length === endpoints.length ? 'All saved requests are already in this flow.' : 'No saved requests match this search.'}
+              onSelect={(item) => setFlowOrder((previous) => [...previous, item.id])}
+            />
             <Input
               value={name}
               aria-label="Flow name"

@@ -321,7 +321,7 @@ export interface VariableMapping {
   from: string;
   /**
    * headers.NAME, request.query.NAME, request.path.NAME, request.body[.FIELD],
-   * or variables.NAME, which fills every {{NAME}} in the step's request.
+   * or variables.NAME, which fills {{NAME}} in the step request and Field value assertions.
    */
   to: string;
   transform?: string;
