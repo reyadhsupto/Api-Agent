@@ -68,7 +68,149 @@ export interface SavedRequest {
   collection_id?: string;
   folder_id?: string | null;
   auth?: RequestAuth;
+  /** Pre-request and post-response scripts, run in the browser on Send. */
+  scripts?: RequestScripts;
   [key: string]: unknown;
+}
+
+/** Scripts saved on a request or a collection. Empty strings mean no script. */
+export interface RequestScripts {
+  pre_request?: string;
+  post_response?: string;
+}
+
+/** One pm.test result from a script run. */
+export interface ScriptTestResult {
+  name: string;
+  passed: boolean;
+  skipped?: boolean;
+  error: string;
+  /** Which script ran the test: "Collection" or "Request". */
+  script: string;
+  phase?: 'pre' | 'post';
+}
+
+/** One console line written by a script. */
+export interface ScriptConsoleLine {
+  level: 'log' | 'info' | 'warn' | 'error';
+  text: string;
+  script: string;
+  phase: 'pre' | 'post';
+}
+
+/** The error that stopped a script, with its line in the script when known. */
+export interface ScriptError {
+  script: string;
+  message: string;
+  line: number | null;
+  phase?: 'pre' | 'post';
+}
+
+/** Tests, console output and errors from the scripts of one send. */
+export interface ScriptRun {
+  tests: ScriptTestResult[];
+  console: ScriptConsoleLine[];
+  errors: ScriptError[];
+}
+
+/** A request as the runner or ai.runRequest sent it, with credential values masked. */
+export interface SentRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  truncated?: boolean;
+}
+
+/** A response kept with a runner step; the body may be trimmed. */
+export interface RunResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  elapsed_ms: number;
+  size: number;
+  truncated?: boolean;
+}
+
+/** How one runner step ended. */
+export type RunStepOutcome = 'passed' | 'failed' | 'error' | 'skipped';
+
+/** One request sent by the collection runner. */
+export interface CollectionRunStep {
+  index: number;
+  /** Zero-based iteration. */
+  iteration: number;
+  request_id: string;
+  name: string;
+  path: string;
+  method: string;
+  outcome: RunStepOutcome;
+  error?: string | null;
+  sent?: SentRequest | null;
+  response?: RunResponse | null;
+  tests: ScriptTestResult[];
+  console: ScriptConsoleLine[];
+  errors: ScriptError[];
+  duration_ms: number;
+}
+
+/** Totals of a collection run. */
+export interface CollectionRunSummary {
+  requests: number;
+  passed: number;
+  failed: number;
+  errors: number;
+  skipped: number;
+  tests_passed: number;
+  tests_failed: number;
+  iterations: number;
+  iterations_done: number;
+  total_ms: number;
+  avg_response_ms: number;
+}
+
+/** The data file of a run: its columns and (up to 100 of) its rows. */
+export interface RunDataFile {
+  name: string;
+  columns: string[];
+  rows: Array<Record<string, string>>;
+  total_rows: number;
+}
+
+/** Settings a collection run used. */
+export interface CollectionRunConfig {
+  collection_id: string;
+  folder_id: string | null;
+  request_ids: string[];
+  iterations: number;
+  delay_ms: number;
+  persist_variables: boolean;
+  stop_on_failure: boolean;
+  send_mode: 'direct' | 'proxy';
+  environment_name?: string | null;
+  data_file?: RunDataFile | null;
+}
+
+/** How a collection run ended. */
+export type CollectionRunStatus = 'completed' | 'stopped' | 'failed';
+
+/** A saved collection run; list rows leave out config and results. */
+export interface CollectionRunRecord {
+  id: string;
+  project_id: string;
+  collection_id: string | null;
+  folder_id: string | null;
+  name: string;
+  status: CollectionRunStatus;
+  message?: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  summary: CollectionRunSummary;
+  config?: CollectionRunConfig;
+  results?: CollectionRunStep[];
+  created_at: string;
+  created_by?: string | null;
 }
 
 /** Authentication configuration stored on a request or its containing collection. */
@@ -105,6 +247,8 @@ export interface Collection {
   folders?: CollectionFolder[];
   variables?: ValueRow[];
   auth?: CollectionAuth;
+  /** Scripts that run before and after every request in the collection. */
+  scripts?: RequestScripts;
   [key: string]: unknown;
 }
 
@@ -136,8 +280,9 @@ export interface EndpointResponse {
 export interface AssertionConfig {
   id?: string;
   enabled: boolean;
-  expected_status?: number;
+  expected_status?: number | '';
   value?: string;
+  fields?: string[];
   path?: string;
   expected_value?: string;
   schema?: string;
@@ -147,6 +292,7 @@ export interface AssertionConfig {
 export interface Assertions {
   status: AssertionConfig[];
   body_contains: AssertionConfig[];
+  body_contains_fields: AssertionConfig[];
   jsonpath: AssertionConfig[];
   response_schema: AssertionConfig[];
 }
@@ -171,7 +317,12 @@ export interface HttpResult {
 /** One response-to-request value mapping inside a flow step. */
 export interface VariableMapping {
   mapping_id?: string;
+  /** Response JSONPath, optionally prefixed with a 1-based step number ("1:$.token"). */
   from: string;
+  /**
+   * headers.NAME, request.query.NAME, request.path.NAME, request.body[.FIELD],
+   * or variables.NAME, which fills {{NAME}} in the step request and Field value assertions.
+   */
   to: string;
   transform?: string;
   description?: string;
@@ -189,7 +340,15 @@ export interface FlowStep {
   [key: string]: unknown;
 }
 
-/** A generated or manually authored test case. */
+/**
+ * A generated or manually authored test case.
+ *
+ * Cases loaded for the pages come from `GET /test-cases?view=list`, which
+ * leaves out generation provenance (`project_brief_versions`,
+ * `knowledge_hub_versions`, `knowledge_fact_snapshot`) and the imported
+ * `contract` and `source_excerpt` of the request copy and of each flow
+ * step's endpoint. Saving such a case keeps the stored values.
+ */
 export interface TestCase {
   id: string;
   type: string;
@@ -207,6 +366,10 @@ export interface TestCase {
   test_collection_id?: string;
   test_collection_name?: string;
   manual_steps?: string[];
+  /** Manual cases: the observable outcome that makes the scenario pass. */
+  expected_result?: string;
+  /** Manual cases: input values the tester uses. */
+  test_data?: string;
   manual_status?: string;
   manual_failure_reason?: string;
   business_requirements?: string;

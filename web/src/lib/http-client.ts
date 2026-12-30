@@ -241,6 +241,7 @@ export async function sendBrowserRequest(
   variables: Record<string, string | number | boolean | null>,
   timeoutMs = 60_000,
   selectedFiles: Record<string, File> = {},
+  signal?: AbortSignal,
 ): Promise<HttpResult> {
   const resolved = interpolateApiRequest(request, variables);
   const rawUrl = String(resolved.url || '').trim();
@@ -304,6 +305,9 @@ export async function sendBrowserRequest(
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const forwardAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) forwardAbort();
+  else signal?.addEventListener('abort', forwardAbort, { once: true });
   const started = performance.now();
 
   try {
@@ -327,6 +331,7 @@ export async function sendBrowserRequest(
     };
   } finally {
     window.clearTimeout(timer);
+    signal?.removeEventListener('abort', forwardAbort);
   }
 }
 
@@ -398,6 +403,22 @@ export function evaluateClientAssertions(
         detail: passed
           ? `Response body contains "${expected}".`
           : `Response body does not contain "${expected}".`,
+      };
+    }
+    if (type === 'body_contains_fields') {
+      const rawFields = Array.isArray(check.fields) ? check.fields : [];
+      const fields = rawFields.map((field) => String(field).trim()).filter(Boolean);
+      if (!hasJson) {
+        return { type, passed: false, detail: 'Response body is not valid JSON for field checks.' };
+      }
+      if (!fields.length) {
+        return { type, passed: false, detail: 'Add at least one required JSON field path.' };
+      }
+      const missing = fields.filter((path) => !readJsonPath(parsedJson, path).found);
+      return {
+        type,
+        passed: missing.length === 0,
+        detail: missing.length ? `Missing JSON fields: ${missing.join(', ')}.` : `Response contains all required JSON fields: ${fields.join(', ')}.`,
       };
     }
     if (type === 'jsonpath') {

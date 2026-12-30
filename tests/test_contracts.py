@@ -127,7 +127,7 @@ def test_swagger_2_converts_host_base_path_and_body_schema():
 
 
 def test_postman_nested_requests_preserve_disabled_headers_and_query_rows():
-    """Nested Postman folders flatten requests while preserving disabled row state."""
+    """Nested Postman requests keep their folder, placeholders and disabled row state."""
     document = {
         "info": {"name": "Commerce", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
         "variable": [{"key": "baseUrl", "value": "https://api.example.test"}],
@@ -142,11 +142,115 @@ def test_postman_nested_requests_preserve_disabled_headers_and_query_rows():
     preview = parse_contract_document(json.dumps(document), source_id="postman")
     endpoint = preview["endpoints"][0]
 
-    assert endpoint["name"] == "Cart / Create"
-    assert endpoint["url"] == "https://api.example.test/carts"
+    assert endpoint["name"] == "Create"
+    assert endpoint["folder_path"] == "Cart"
+    assert endpoint["url"] == "{{baseUrl}}/carts"
+    assert endpoint["_base_url_required"] is False
+    assert preview["folders"] == ["Cart"]
+    assert preview["variables"] == [{"key": "baseUrl", "value": "https://api.example.test", "enabled": True}]
     assert endpoint["headers"][0]["enabled"] is False
     assert endpoint["query_params"][0]["enabled"] is False
     assert endpoint["body"] == {"item": 1}
+
+
+def _postman(items, **extra):
+    """Wrap Postman items in a v2.1 collection document string."""
+    return json.dumps({
+        "info": {"name": "Shop", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "item": items, **extra,
+    })
+
+
+def _postman_request(name, url="{{baseUrl}}/items", **request):
+    """Return one Postman request item."""
+    return {"name": name, "request": {"method": "GET", "url": {"raw": url}, **request}}
+
+
+def test_postman_deep_folders_become_one_level_path_names_in_document_order():
+    """Nested folders join with " / " and root requests have no folder."""
+    preview = parse_contract_document(_postman([
+        _postman_request("Health"),
+        {"name": "Payments", "item": [
+            _postman_request("List payments"),
+            {"name": "Refunds", "item": [_postman_request("Full refund")]},
+        ]},
+    ], variable=[{"key": "baseUrl", "value": "https://api.test"}]), source_id="pm")
+
+    assert [(item["name"], item["folder_path"]) for item in preview["endpoints"]] == [
+        ("Health", ""), ("List payments", "Payments"), ("Full refund", "Payments / Refunds"),
+    ]
+    assert preview["folders"] == ["Payments", "Payments / Refunds"]
+
+
+def test_postman_auth_prefers_request_then_folder_then_inherit():
+    """Request auth wins, folder auth is copied down, and collection auth is returned separately."""
+    preview = parse_contract_document(_postman([
+        {"name": "Admin", "auth": {"type": "basic", "basic": [
+            {"key": "username", "value": "{{user}}"}, {"key": "password", "value": "{{pass}}"},
+        ]}, "item": [
+            _postman_request("Folder auth"),
+            _postman_request("Own auth", auth={"type": "apikey", "apikey": [
+                {"key": "key", "value": "X-Key"}, {"key": "value", "value": "{{apiKey}}"}, {"key": "in", "value": "header"},
+            ]}),
+            _postman_request("Open", auth={"type": "noauth"}),
+        ]},
+        _postman_request("Root"),
+    ], auth={"type": "bearer", "bearer": [{"key": "token", "value": "{{token}}"}]},
+        variable=[{"key": "baseUrl", "value": "https://api.test"}]), source_id="pm")
+    auth = {item["name"]: item["auth"] for item in preview["endpoints"]}
+
+    assert preview["collection_auth"] == {"mode": "bearer", "token": "{{token}}"}
+    assert auth["Folder auth"] == {"mode": "basic", "username": "{{user}}", "password": "{{pass}}"}
+    assert auth["Own auth"] == {"mode": "apiKey", "apiKeyHeader": "X-Key", "apiKey": "{{apiKey}}"}
+    assert auth["Open"] == {"mode": "none"}
+    assert auth["Root"] == {"mode": "inherit"}
+    assert preview["warnings"] == []
+
+
+def test_postman_unsupported_auth_inherits_and_warns():
+    """Query-string API keys and OAuth2 fall back to inherit with a warning each."""
+    preview = parse_contract_document(_postman([
+        _postman_request("Query key", auth={"type": "apikey", "apikey": [{"key": "in", "value": "query"}]}),
+    ], auth={"type": "oauth2", "oauth2": []},
+        variable=[{"key": "baseUrl", "value": "https://api.test"}]), source_id="pm")
+
+    assert preview["collection_auth"] is None
+    assert preview["endpoints"][0]["auth"] == {"mode": "inherit"}
+    assert len(preview["warnings"]) == 2
+    assert any("query string" in text for text in preview["warnings"])
+    assert any("oauth2" in text for text in preview["warnings"])
+
+
+def test_postman_unset_host_variable_requires_a_value_and_override_fills_it():
+    """An empty host variable is reported; a review base URL becomes its value."""
+    document = _postman([_postman_request("List")], variable=[{"key": "baseUrl", "value": ""}])
+    missing = parse_contract_document(document, source_id="pm")
+
+    assert missing["endpoints"][0]["_base_url_required"] is True
+    assert missing["missing_variables"] == ["baseUrl"]
+
+    filled = parse_contract_document(document, source_id="pm", base_url="https://api.test")
+    assert filled["endpoints"][0]["url"] == "{{baseUrl}}/items"
+    assert filled["endpoints"][0]["_base_url_required"] is False
+    assert filled["variables"] == [{"key": "baseUrl", "value": "https://api.test", "enabled": True}]
+
+
+def test_postman_relative_url_without_placeholder_still_gets_the_base_url():
+    """A plain relative path is joined to the review base URL as before."""
+    preview = parse_contract_document(
+        _postman([_postman_request("List", url="/items")]), source_id="pm", base_url="https://api.test/v1",
+    )
+    assert preview["endpoints"][0]["url"] == "https://api.test/v1/items"
+
+
+def test_non_postman_previews_return_empty_import_extras():
+    """OpenAPI previews carry the same keys so the review dialog can rely on them."""
+    preview = parse_contract_document(json.dumps({
+        "openapi": "3.0.0", "info": {"title": "A"}, "servers": [{"url": "https://api.test"}],
+        "paths": {"/a": {"get": {"responses": {"200": {"description": "ok"}}}}},
+    }), source_id="oa")
+    assert preview["variables"] == [] and preview["folders"] == [] and preview["warnings"] == []
+    assert preview["collection_auth"] is None
 
 
 def _graph_endpoint(endpoint_id, method, path, request_fields, response_fields):
@@ -209,3 +313,87 @@ def test_prose_extraction_uses_llm_proposal_evidence(monkeypatch):
     assert len(preview["endpoints"]) == 1
     assert preview["endpoints"][0]["url"] == "https://api.example.test/users/{user_id}"
     assert preview["endpoints"][0]["source_excerpt"] == "GET /users/{user_id}"
+
+
+def _prose_preview(monkeypatch, proposals, base_url=""):
+    """Preview prose docs with a stubbed extraction model returning ``proposals``."""
+    from app import generator
+
+    monkeypatch.setattr(generator, "_call_llm_with_fallback", lambda prompt: json.dumps(proposals))
+    return parse_contract_document("docs", format_hint="text", base_url=base_url, source_id="docs")
+
+
+def test_prose_form_bodies_become_field_rows(monkeypatch):
+    """Form-encoded and multipart bodies are detected and saved as editable fields."""
+    preview = _prose_preview(monkeypatch, [
+        {"method": "POST", "base_url": "https://api.test/v1", "path": "/token",
+         "headers": {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "X-Trace": "1"},
+         "body": {"grant_type": "password", "scope": ["read"]}},
+        {"method": "POST", "base_url": "https://api.test/v1", "path": "/files", "body_type": "multipart/form-data",
+         "body_fields": [{"key": "file", "value": "a.pdf", "kind": "file"}, {"key": "title", "value": "Q3"}]},
+    ])
+    token, upload = preview["endpoints"]
+
+    assert token["body_type"] == "urlencoded" and token["body"] is None
+    assert [(row["key"], row["value"], row["kind"]) for row in token["body_fields"]] == [
+        ("grant_type", "password", "text"), ("scope", '["read"]', "text"),
+    ]
+    assert token["headers"] == {"X-Trace": "1"}
+    assert upload["body_type"] == "multipart"
+    assert [(row["key"], row["value"], row["kind"]) for row in upload["body_fields"]] == [
+        ("file", "", "file"), ("title", "Q3", "text"),
+    ]
+    assert upload["include_body"] is True
+
+
+def test_prose_json_text_and_xml_bodies(monkeypatch):
+    """JSON strings are parsed; XML and text bodies stay strings."""
+    preview = _prose_preview(monkeypatch, [
+        {"method": "POST", "path": "/a", "body_type": "json", "body": '{"n": 1}'},
+        {"method": "POST", "path": "/b", "body_type": "xml", "body": "<order/>"},
+        {"method": "POST", "path": "/c", "body_type": "text", "body": {"note": "x"}},
+        {"method": "GET", "path": "/d", "body_type": None, "body": None},
+    ], base_url="https://api.test")
+    types = [(item["body_type"], item["body"]) for item in preview["endpoints"]]
+
+    assert types[0] == ("json", {"n": 1})
+    assert types[1] == ("xml", "<order/>")
+    assert types[2][0] == "text" and json.loads(types[2][1]) == {"note": "x"}
+    assert types[3] == ("json", None) and preview["endpoints"][3]["include_body"] is False
+
+
+def test_prose_urls_keep_their_path_so_the_base_can_be_swapped(monkeypatch):
+    """Full URLs split at the documented base; a supplied base replaces it."""
+    proposals = [
+        {"method": "GET", "base_url": "https://api.test/v1", "path": "https://api.test/v1/orders"},
+        {"method": "GET", "path": "https://other.test/health"},
+    ]
+    preview = _prose_preview(monkeypatch, proposals)
+    orders, health = preview["endpoints"]
+
+    assert orders["url"] == "https://api.test/v1/orders"
+    assert orders["contract"]["path"] == "/orders" and orders["contract"]["base_url"] == "https://api.test/v1"
+    assert health["contract"]["path"] == "/health" and health["contract"]["base_url"] == "https://other.test"
+    assert preview["base_url_variable"] is None
+    assert preview["base_url"] in {"https://api.test/v1", "https://other.test"}
+
+    staged = _prose_preview(monkeypatch, proposals, base_url="https://staging.test/v2/")
+    assert [item["url"] for item in staged["endpoints"]] == [
+        "https://staging.test/v2/orders", "https://staging.test/v2/health",
+    ]
+    assert staged["base_url"] == "https://staging.test/v2"
+
+
+def test_preview_reports_the_base_url_and_its_postman_variable():
+    """OpenAPI previews name their server base; Postman previews name the host variable."""
+    openapi = parse_contract_document(json.dumps({
+        "openapi": "3.0.0", "info": {"title": "A"}, "servers": [{"url": "https://api.test/v1"}],
+        "paths": {"/a": {"get": {"responses": {"200": {"description": "ok"}}}}},
+    }), source_id="oa")
+    assert openapi["base_url"] == "https://api.test/v1" and openapi["base_url_variable"] is None
+    assert openapi["endpoints"][0]["contract"]["path"] == "/a"
+
+    postman = parse_contract_document(_postman(
+        [_postman_request("List")], variable=[{"key": "baseUrl", "value": "https://api.test"}],
+    ), source_id="pm")
+    assert postman["base_url"] == "https://api.test" and postman["base_url_variable"] == "baseUrl"

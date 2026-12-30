@@ -30,6 +30,7 @@ export default function RequestTabsBar({
   onOpenCollections,
   newShortcut,
   closeShortcut,
+  pinned,
 }: {
   drafts: Draft[];
   activeId: string | null;
@@ -44,6 +45,8 @@ export default function RequestTabsBar({
   onOpenCollections?: () => void;
   newShortcut: string;
   closeShortcut: string;
+  /** The Runner tab, shown first while the runner is open. */
+  pinned?: { active: boolean; running: boolean; onSelect: () => void; onClose: () => void };
 }) {
   const [dragId, setDragId] = useState<string | null>(null);
   const activeEnv = environments.find((env) => env.is_active)?.id || '';
@@ -61,6 +64,29 @@ export default function RequestTabsBar({
         </button>
       ) : null}
       <div className="aa-scroll flex min-w-0 flex-1 items-stretch overflow-x-auto" aria-label="Open requests">
+        {pinned ? (
+          <div className={cx('group relative flex shrink-0 items-center border-r border-line', pinned.active ? 'bg-canvas' : 'hover:bg-hover')}>
+            {pinned.active ? <span aria-hidden="true" className="absolute inset-x-0 top-0 h-0.5 bg-accent" /> : null}
+            <button
+              type="button"
+              onClick={pinned.onSelect}
+              aria-current={pinned.active ? 'page' : undefined}
+              className="flex h-full items-center gap-1.5 pl-3 pr-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
+            >
+              <Icon name="play" size={13} className={pinned.running ? 'text-accent' : 'text-text-mute'} />
+              <span className={cx('text-caption', pinned.active ? 'font-semibold text-text' : 'text-text-dim')}>Runner</span>
+              {pinned.running ? <span aria-label="A run is going on" className="h-2 w-2 animate-pulse rounded-pill bg-accent" /> : null}
+            </button>
+            <button
+              type="button"
+              aria-label="Close the runner"
+              onClick={pinned.onClose}
+              className="mx-1 flex h-5 w-5 items-center justify-center rounded text-text-mute hover:bg-active hover:text-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+            >
+              <Icon name="close" size={12} />
+            </button>
+          </div>
+        ) : null}
         {drafts.map((draft) => {
           const active = draft.tabId === activeId;
           const name = draft.name || 'Untitled';

@@ -9,7 +9,6 @@ Returns:
 """
 
 import json
-import csv
 import copy
 import difflib
 import io
@@ -22,6 +21,7 @@ import time
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
+from typing import Literal
 import requests
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -38,6 +38,7 @@ from app.schemas import (
     AuthLoginRequest,
     AuthRefreshRequest,
     CollectionGenerationEligibilityRequest,
+    CollectionRunCreate,
     CurlParseRequest,
     ApiRequest,
     HttpAssertionExecutionRequest,
@@ -45,6 +46,7 @@ from app.schemas import (
     TestCaseGenerateRequest,
     ContractPreviewRequest,
     ContractImportRequest,
+    CaseExportRequest,
     FlowDiscoveryRequest,
     DiscoveredFlowGenerateRequest,
     TestCaseRevisionRequest,
@@ -85,6 +87,7 @@ from app.auth import (
     verify_credentials,
     verify_password,
 )
+from app import case_export
 from app.parser import parse_curl
 from app.generator import (
     generate_test_cases, generate_flow_test_cases, generate_discovered_flow_test_cases,
@@ -96,18 +99,21 @@ from app.contracts import (
     fetch_public_document,
     parse_contract_document,
 )
+from app.script_facts import apply_script_mappings, is_variable_target, script_dependencies, script_mapping
 from app.executor import (
     execute_test_case,
     execute_flow_test_case,
     evaluate_request_assertions,
     interpolate_request,
+    interpolate_value,
     http_body_kwargs,
 )
 # Load environment variables from .env file
 load_dotenv()
 from app.storage import (
-    ACTIVITY_SEARCH_MAX_CHARS, GENERATION_ACTIVITY_STATUSES, KNOWLEDGE_ACTIVITY_GROUPS,
-    KNOWLEDGE_ACTIVITY_STATUSES, Database,
+    ACTIVITY_SEARCH_MAX_CHARS, CASE_LIST_OMITTED_KEYS, ENDPOINT_COPY_OMITTED_KEYS,
+    GENERATION_ACTIVITY_STATUSES, KNOWLEDGE_ACTIVITY_GROUPS, KNOWLEDGE_ACTIVITY_STATUSES,
+    Database, InvalidCursorError,
 )
 from app.outbound import OutboundBlocked, guarded_request, read_body, validate_outbound_url
 from app.quota import LLMQuotaExceeded, reset_current_user as reset_llm_quota_user, set_current_user as set_llm_quota_user
@@ -574,6 +580,7 @@ def _drop_unsupported_revision_mappings(test_case: dict) -> list[str]:
                 or target.startswith("request.path.") and len(target) > len("request.path.")
                 or target == "request.body"
                 or target.startswith("request.body.") and len(target) > len("request.body.")
+                or is_variable_target(target)
             )
             if supported:
                 retained.append(mapping)
@@ -783,8 +790,27 @@ def _postman_rows(values) -> list[dict]:
     return []
 
 
+def _postman_events(scripts: object) -> list[dict]:
+    """Return Postman ``event`` entries for saved scripts, skipping empty ones.
+
+    Args:
+        scripts (object): ``{"pre_request": str, "post_response": str}`` or None.
+
+    Returns:
+        list[dict]: ``prerequest`` and ``test`` events with ``exec`` lines.
+    """
+    if not isinstance(scripts, dict):
+        return []
+    events = []
+    for key, listen in (("pre_request", "prerequest"), ("post_response", "test")):
+        code = scripts.get(key)
+        if isinstance(code, str) and code.strip():
+            events.append({"listen": listen, "script": {"type": "text/javascript", "exec": code.split("\n")}})
+    return events
+
+
 def _postman_collection(collection: dict) -> dict:
-    """Build a Postman Collection v2.1 payload from saved requests."""
+    """Build a Postman Collection v2.1 payload from saved requests and scripts."""
     items = []
     for saved in collection.get("requests", []):
         headers = _postman_rows(saved.get("headers", {}))
@@ -855,7 +881,12 @@ def _postman_collection(collection: dict) -> dict:
                 "raw": body if isinstance(body, str) else json.dumps(body, ensure_ascii=False),
                 "disabled": not saved.get("include_body", True),
             }
-        items.append({"name": saved.get("name") or "Untitled Request", "request": postman_request, "response": []})
+        events = _postman_events(saved.get("scripts"))
+        items.append({
+            "name": saved.get("name") or "Untitled Request", "request": postman_request, "response": [],
+            **({"event": events} if events else {}),
+        })
+    collection_events = _postman_events(collection.get("scripts"))
     return {
         "info": {
             "_postman_id": collection["id"],
@@ -863,6 +894,7 @@ def _postman_collection(collection: dict) -> dict:
             "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
         },
         "item": items,
+        **({"event": collection_events} if collection_events else {}),
     }
 
 
@@ -877,6 +909,27 @@ def _assign_test_case_ids(project_id: str, test_cases: list[dict]) -> None:
         test_case["id"] = test_case_id
         seen.add(test_case_id)
     _assign_case_numbers(project_id, test_cases)
+
+
+ASSERTION_GROUPS = ("status", "body_contains", "body_contains_fields", "jsonpath", "response_schema")
+
+
+def _drop_unknown_assertion_keys(test_cases: list[dict]) -> None:
+    """Remove assertion keys the executor does not read from cases and flow steps.
+
+    Models sometimes copy prompt hints (such as a script's ``test_names``) into
+    an assertions object. The executor ignores them, so they are dropped before
+    saving to keep stored cases to the four assertion types.
+    """
+    for test_case in test_cases:
+        holders = [test_case]
+        if isinstance(test_case.get("steps"), list):
+            holders.extend(step for step in test_case["steps"] if isinstance(step, dict))
+        for holder in holders:
+            assertions = holder.get("assertions")
+            if isinstance(assertions, dict):
+                for key in [key for key in assertions if key not in ASSERTION_GROUPS]:
+                    del assertions[key]
 
 
 def _ensure_response_schema_defaults(test_cases: list[dict]) -> None:
@@ -921,15 +974,19 @@ def _project_abbreviation(project_name: str) -> str:
 
 
 def _assign_case_numbers(project_id: str | None, test_cases: list[dict]) -> list[dict]:
-    """Prefix generated test case names with <ABBR>_TC_<NNN> if not already numbered."""
+    """Assign visible project-wide ``<ABBR>_<NNN>`` numbers to unnumbered cases.
+
+    Existing ``<ABBR>_TC_<NNN>`` values are recognized and left unchanged so
+    previously saved cases keep their established names and references.
+    """
     if not project_id or not test_cases:
         return test_cases
     project = _load_project(project_id, "test_cases")
     if not project:
         return test_cases
     abbr = _project_abbreviation(project.get("name", ""))
-    pattern = re.compile(rf"^{re.escape(abbr)}_TC_(\d+)\b", re.IGNORECASE)
-    any_tc_pattern = re.compile(r"^[A-Z0-9]{1,6}_TC_\d+\b")
+    pattern = re.compile(rf"^{re.escape(abbr)}(?:_TC)?_(\d+)\b", re.IGNORECASE)
+    any_numbered_pattern = re.compile(r"^[A-Z0-9]{1,6}(?:_TC)?_\d+\b", re.IGNORECASE)
     max_num = 0
     for existing in project.get("test_cases", []):
         name = str(existing.get("name") or "")
@@ -938,13 +995,13 @@ def _assign_case_numbers(project_id: str | None, test_cases: list[dict]) -> list
             max_num = max(max_num, int(m.group(1)))
     for tc in test_cases:
         name = str(tc.get("name") or "").strip()
-        if any_tc_pattern.match(name):
+        if any_numbered_pattern.match(name):
             m = pattern.match(name)
             if m:
                 max_num = max(max_num, int(m.group(1)))
             continue
         max_num += 1
-        prefix = f"{abbr}_TC_{max_num:03d}"
+        prefix = f"{abbr}_{max_num:03d}"
         tc["case_number"] = prefix
         tc["name"] = f"{prefix}: {name}" if name else prefix
     return test_cases
@@ -2087,6 +2144,26 @@ def delete_project_chat_thread(project_id: str, thread_id: str) -> dict:
     return {"deleted": True, "thread_id": thread_id}
 
 
+def _chat_summary_limits(budget_chars: int) -> tuple[int, int]:
+    """Return the chat memory summary's length target and its output-token limit.
+
+    Both follow ``PROJECT_CHAT_CONTEXT_CHAR_BUDGET``. The summary shares the
+    prompt with project knowledge, endpoints and recent turns, so it may use
+    half the budget. The token limit is the whole budget at about four
+    characters a token: twice what the summary itself needs, so a reasoning
+    model has room to think before it answers. The shared output ceiling
+    (``API_AGENT_LLM_MAX_OUTPUT_TOKENS``) still applies.
+
+    Args:
+        budget_chars: The chat context character budget.
+
+    Returns:
+        tuple[int, int]: Maximum summary characters, and ``max_tokens`` for the call.
+    """
+    summary_chars = max(1000, budget_chars // 2)
+    return summary_chars, max(1500, budget_chars // 4)
+
+
 @app.post("/api/v1/projects/{project_id}/chat/threads/{thread_id}/messages")
 def send_project_chat_message(project_id: str, thread_id: str, request: ProjectChatMessageRequest) -> dict:
     """Retrieve bounded context, call the configured provider order, and persist the exchange."""
@@ -2115,17 +2192,27 @@ def send_project_chat_message(project_id: str, thread_id: str, request: ProjectC
     # Summarize each batch as it leaves the recent-message window so no turns
     # disappear from future prompts merely because they were individually short.
     if old_messages:
+        summary_chars, summary_tokens = _chat_summary_limits(budget_chars)
         try:
-            summary = openrouter_chat([
-                {"role": "system", "content": "Update a concise, factual memory summary of this project discussion. Preserve decisions, terminology, constraints, unresolved questions, and user corrections. Do not invent facts. Return only the summary."},
+            updated_summary = str(openrouter_chat([
+                {"role": "system", "content": (
+                    "Update a concise, factual memory summary of this project discussion. Preserve decisions, "
+                    "terminology, constraints, unresolved questions, and user corrections. Do not invent facts. "
+                    f"Keep the summary under {summary_chars} characters. Return only the summary."
+                )},
                 {"role": "user", "content": f"Existing summary:\n{summary}\n\nOlder messages to incorporate:\n{old_text[:budget_chars]}"},
-            ], thread.get("model"), max_tokens=1200)
+            ], thread.get("model"), max_tokens=summary_tokens) or "").strip()
+            if not updated_summary:
+                raise ValueError("the summary was empty")
+            summary = updated_summary[:summary_chars]
             database.update_chat_thread(project_id, thread_id, {
                 "context_summary": summary,
                 "summary_through_ordinal": max(int(item.get("ordinal", -1)) for item in old_messages),
             })
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Could not compact chat history: {exc}") from exc
+            # Answer with the previous summary. summary_through_ordinal is not
+            # advanced, so the next message retries these turns.
+            logger.warning("Chat history summary failed for thread %s; answering with the previous summary: %s", thread_id, exc)
 
     context_blocks = []
     if knowledge:
@@ -3189,6 +3276,7 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
         }
         new_cases = []
         kept_cases = []
+        new_case_collection = _shared_test_collection(baseline)
         for source_case_id in keep_unchanged_ids:
             kept = copy.deepcopy(cases_by_id[source_case_id])
             kept.update({
@@ -3221,6 +3309,7 @@ def create_test_case_revision(project_id: str, request: TestCaseRevisionRequest)
                 item["case_collection_name"] = (
                     (source_case or {}).get("case_collection_name") or default_general_collection[1]
                 )
+            _carry_test_collection(item, source_case, new_case_collection)
             if item.get("is_flow") or isinstance(item.get("steps"), list):
                 item["is_flow"] = True
                 for step_index, step in enumerate(item["steps"], start=1):
@@ -3397,6 +3486,7 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
             if source_cases_to_refine else []
         )
         source_cases_by_id = {str(item.get("id")): item for item in source_cases_to_refine}
+        new_case_collection = _shared_test_collection(source_cases)
         represented_sources = []
         refined_by_source = {}
         new_cases = []
@@ -3447,6 +3537,7 @@ def follow_up_generation(project_id: str, request: GenerationFollowUpRequest) ->
                         step["step_id"] = str(uuid.uuid4())
                         step["step_order"] = step_index
                 _validate_editable_test_case(case)
+            _carry_test_collection(case, original, new_case_collection)
             if original:
                 refined_by_source[str(original.get("id"))] = case
             else:
@@ -3919,6 +4010,82 @@ def _get_workspace_record(project_id: str, record_type: str, record_id: str | No
                  if str(item.get("id")) == str(record_id)), None)
 
 
+TEST_COLLECTION_MISSING = (
+    "The chosen test case collection no longer exists. Choose another collection or create a new one."
+)
+
+
+def _resolve_test_collection(project_id: str | None, collection_id: str | None) -> dict | None:
+    """Return the test case collection that should receive generated cases.
+
+    Args:
+        project_id: Project that owns the collection.
+        collection_id: ``test-case-collections`` record ID, or empty for none.
+
+    Returns:
+        ``{"id", "name"}`` of the collection, or None when none was chosen.
+
+    Raises:
+        HTTPException: 422 when a collection is chosen without a project or
+            the collection does not exist in the project.
+    """
+    clean = str(collection_id or "").strip()
+    if not clean:
+        return None
+    if not project_id:
+        raise HTTPException(status_code=422, detail="A project is required to save cases into a test case collection.")
+    record = _get_workspace_record(project_id, "test-case-collections", clean)
+    if not record:
+        raise HTTPException(status_code=422, detail=TEST_COLLECTION_MISSING)
+    return {"id": str(record.get("id") or clean), "name": str(record.get("name") or clean).strip() or clean}
+
+
+def _assign_test_collection(test_cases: list[dict], collection: dict | None) -> None:
+    """Put every case in one test case collection; no collection leaves them unchanged."""
+    if not collection:
+        return
+    for case in test_cases:
+        case["test_collection_id"] = collection["id"]
+        case["test_collection_name"] = collection["name"]
+
+
+def _shared_test_collection(cases: list[dict]) -> dict | None:
+    """Return the test case collection every API case shares, or None.
+
+    New API cases added by a refinement or a release revision join that
+    collection, so a revision of one collection stays in it.
+    """
+    api_cases = [case for case in cases if case.get("case_kind") != "general"]
+    ids = {str(case.get("test_collection_id") or "") for case in api_cases}
+    if len(ids) != 1 or "" in ids:
+        return None
+    first = api_cases[0]
+    return {"id": str(first["test_collection_id"]),
+            "name": str(first.get("test_collection_name") or first["test_collection_id"])}
+
+
+def _carry_test_collection(case: dict, source_case: dict | None, fallback: dict | None) -> None:
+    """Keep a rewritten case in its source case's test case collection.
+
+    A case with a source takes that source's collection (or none). A new API
+    case takes ``fallback``. Collection fields the model wrote are dropped.
+
+    Args:
+        case: Case returned by the model, changed in place.
+        source_case: Saved case it rewrites, if any.
+        fallback: Collection for new API cases, from ``_shared_test_collection``.
+    """
+    case.pop("test_collection_id", None)
+    case.pop("test_collection_name", None)
+    if source_case is not None:
+        if source_case.get("test_collection_id"):
+            case["test_collection_id"] = source_case["test_collection_id"]
+            case["test_collection_name"] = source_case.get("test_collection_name") or source_case["test_collection_id"]
+        return
+    if fallback and case.get("case_kind") != "general":
+        _assign_test_collection([case], fallback)
+
+
 def _load_execution_run(project_id: str, run_id: str) -> dict:
     """Return the stored run record without derived fields.
 
@@ -4291,6 +4458,7 @@ def _execute_run_case(project_id: str, case_id: str, test_case: dict, run_files:
             "http_status": result.get("response_status"),
             "elapsed_ms": result.get("latency_ms"),
             "assertions_passed": result.get("assertions_passed"),
+            "assertion_detail": str(result.get("assertion_detail") or "")[:2000],
             "steps": result.get("step_results", []),
             "at": _execution_timestamp(),
         }
@@ -4989,6 +5157,9 @@ def append_manual_case_to_revision(project_id: str, revision_id: str, request: d
     new_case = copy.deepcopy(case)
     new_case["id"] = str(uuid.uuid4())
     new_case["revision_id"] = None
+    if new_case.get("source_case_id"):
+        new_case["source_case_id"] = str(new_case["source_case_id"])
+    _assign_case_numbers(project_id, [new_case])
     copied.append(new_case)
     label = str(request.get("label") or (str(source.get("label") or "Release") + " + manual case")).strip()
     saved = database.save_test_case_revision(project_id, {
@@ -5004,6 +5175,66 @@ def append_manual_case_to_revision(project_id: str, revision_id: str, request: d
         item["revision_id"] = saved["id"]
     database.save_test_cases(project_id, copied)
     return {"revision": saved, "test_cases": copied}
+
+
+@app.post("/api/v1/projects/{project_id}/test-cases/{test_case_id}/duplicate")
+def duplicate_test_case(project_id: str, test_case_id: str, request: dict) -> dict:
+    """Duplicate a saved case into a compatible collection or a new revision."""
+    project = _load_project(project_id, "test_cases", "test_case_revisions")
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    original = next((item for item in project.get("test_cases", []) if str(item.get("id")) == test_case_id), None)
+    if original is None:
+        raise HTTPException(status_code=404, detail="Test case not found")
+
+    clone = copy.deepcopy(original)
+    clone["id"] = str(uuid.uuid4())
+    clone["source_case_id"] = test_case_id
+    clone.pop("case_number", None)
+    clone.pop("revision_id", None)
+    for field in ("manual_status", "manual_failure_reason", "superseded_by_activity_id", "created_at", "updated_at"):
+        clone.pop(field, None)
+    # Step IDs scope execution history and mappings; copies need their own IDs.
+    for step in clone.get("steps", []) if isinstance(clone.get("steps"), list) else []:
+        if isinstance(step, dict):
+            step["step_id"] = str(uuid.uuid4())
+    original_name = re.sub(r"^[A-Z0-9]{1,6}(?:_TC)?_\d+\s*:\s*", "", str(original.get("name") or "Untitled case"), flags=re.IGNORECASE)
+    clone["name"] = original_name + " (Copy)"
+
+    destination_type = str(request.get("destination_type") or "collection")
+    if destination_type == "revision":
+        revision_id = str(request.get("revision_id") or "")
+        if not any(str(item.get("id")) == revision_id for item in project.get("test_case_revisions", [])):
+            raise HTTPException(status_code=404, detail="Baseline revision not found")
+        result = append_manual_case_to_revision(project_id, revision_id, {
+            "test_case": clone,
+            "label": str(request.get("release_label") or "").strip() or None,
+        })
+        return {"revision": result["revision"], "test_case": result["test_cases"][-1]}
+
+    if destination_type != "collection":
+        raise HTTPException(status_code=422, detail="Choose a supported duplicate destination.")
+    collection_id = str(request.get("collection_id") or "").strip()
+    if clone.get("case_kind") == "general":
+        collections = database.list_general_case_collections(project_id) or []
+        collection = next((item for item in collections if str(item.get("id")) == collection_id), None)
+        if collection_id and collection is None:
+            raise HTTPException(status_code=404, detail="General test-case collection not found")
+        clone["case_collection_id"] = collection_id or GENERAL_CASE_COLLECTION_ID
+        clone["case_collection_name"] = collection.get("name") if collection else GENERAL_CASE_COLLECTION_NAME
+    else:
+        collection = _resolve_test_collection(project_id, collection_id or None)
+        if collection:
+            clone["test_collection_id"] = collection["id"]
+            clone["test_collection_name"] = collection["name"]
+        else:
+            clone.pop("test_collection_id", None)
+            clone.pop("test_collection_name", None)
+    _assign_case_numbers(project_id, [clone])
+    _validate_editable_test_case(clone)
+    if not database.save_test_cases(project_id, [clone]):
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"test_case": clone}
 
 
 # --- Bug tracking ---
@@ -5581,11 +5812,20 @@ def list_project_endpoints(
     limit: int = 5000,
     offset: int = 0,
     search: str | None = None,
+    cursor: str | None = None,
 ) -> dict:
-    """List saved endpoint payloads independently from collection metadata."""
-    endpoints = database.list_project_endpoints(
-        project_id, collection_id=collection_id, limit=limit, offset=offset, search=search,
-    )
+    """List one page of saved endpoint payloads, apart from collection metadata.
+
+    Pass the response's ``next_cursor`` back as ``cursor`` for the next page;
+    it is null on the last page. A page holds at most 5000 rows.
+    """
+    try:
+        endpoints = database.list_project_endpoints(
+            project_id, collection_id=collection_id, limit=limit, offset=offset,
+            search=search, cursor=cursor,
+        )
+    except InvalidCursorError as error:
+        raise HTTPException(status_code=422, detail="Invalid cursor") from error
     if endpoints is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return endpoints
@@ -5625,9 +5865,57 @@ def delete_collection(project_id: str, collection_id: str) -> dict:
     return {"message": "Collection deleted"}
 
 
+SCRIPT_MAX_CHARS = 100_000
+_SCRIPT_KEYS = ("pre_request", "post_response")
+
+
+def _normalize_scripts(value: object) -> dict:
+    """Validate request or collection scripts and keep only the two known keys.
+
+    Scripts are stored as text and run only in the browser sandbox (see
+    ``web/public/script-sandbox/runtime.js``); the backend never executes them.
+
+    Args:
+        value (object): ``{"pre_request": str, "post_response": str}``; None means no scripts.
+
+    Returns:
+        dict: Both keys as strings, empty when unset.
+
+    Raises:
+        HTTPException: 422 when the value is not an object, a script is not
+        text, or a script is longer than ``SCRIPT_MAX_CHARS``.
+    """
+    if value is None:
+        return {key: "" for key in _SCRIPT_KEYS}
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=422, detail="scripts must be an object.")
+    normalized = {}
+    for key in _SCRIPT_KEYS:
+        script = value.get(key)
+        if script is None:
+            script = ""
+        if not isinstance(script, str):
+            raise HTTPException(status_code=422, detail=f"scripts.{key} must be text.")
+        if len(script) > SCRIPT_MAX_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"scripts.{key} is longer than {SCRIPT_MAX_CHARS:,} characters.",
+            )
+        normalized[key] = script
+    return normalized
+
+
+def _with_normalized_scripts(request: dict) -> dict:
+    """Return a saved-request payload whose ``scripts`` field, if any, is validated."""
+    if "scripts" not in request:
+        return request
+    return {**request, "scripts": _normalize_scripts(request.get("scripts"))}
+
+
 @app.post("/api/v1/projects/{project_id}/collections/{collection_id}/requests")
 def save_collection_request(project_id: str, collection_id: str, request: dict) -> dict:
     """Save or update a request in a collection."""
+    request = _with_normalized_scripts(request)
     try:
         saved = database.save_request(project_id, collection_id, request)
     except ValueError as exc:
@@ -5640,6 +5928,7 @@ def save_collection_request(project_id: str, collection_id: str, request: dict) 
 @app.put("/api/v1/projects/{project_id}/collections/{collection_id}/requests/{request_id}")
 def update_collection_request(project_id: str, collection_id: str, request_id: str, request: dict) -> dict:
     """Update a saved request without changing its collection membership."""
+    request = _with_normalized_scripts(request)
     collection = database.get_collection(project_id, collection_id)
     if collection is None:
         raise HTTPException(status_code=404, detail="Collection not found")
@@ -5696,23 +5985,58 @@ def update_collection_variables(project_id: str, collection_id: str, body: dict)
     return updated
 
 
+_AUTH_FIELDS = ("token", "username", "password", "apiKeyHeader", "apiKey")
+
+
+def _normalize_auth(auth: object, scope: str) -> dict:
+    """Validate an auth object and keep only its known string fields.
+
+    Args:
+        auth (object): Raw auth value from a request body.
+        scope (str): ``collection`` (none, bearer, basic, apiKey) or ``request``
+            (the same modes plus ``inherit``).
+
+    Returns:
+        dict: ``{"mode": ...}`` plus any supplied credential fields as strings.
+
+    Raises:
+        HTTPException: If the value is not an object or the mode is unsupported.
+    """
+    if not isinstance(auth, dict):
+        raise HTTPException(status_code=422, detail="auth must be an object.")
+    modes = {"none", "bearer", "basic", "apiKey"} | ({"inherit"} if scope == "request" else set())
+    mode = str(auth.get("mode") or ("inherit" if scope == "request" else "none"))
+    if mode not in modes:
+        raise HTTPException(status_code=422, detail=f"Unsupported {scope} authentication mode.")
+    normalized = {"mode": mode}
+    for field in _AUTH_FIELDS:
+        if field in auth:
+            normalized[field] = str(auth.get(field) or "")
+    return normalized
+
+
 @app.put("/api/v1/projects/{project_id}/collections/{collection_id}/auth")
 def update_collection_auth(project_id: str, collection_id: str, body: dict) -> dict:
     """Replace the saved parent authentication for one collection."""
-    auth = body.get("auth")
-    if not isinstance(auth, dict):
-        raise HTTPException(status_code=422, detail="auth must be an object.")
-    mode = str(auth.get("mode") or "none")
-    if mode not in {"none", "bearer", "basic", "apiKey"}:
-        raise HTTPException(status_code=422, detail="Unsupported collection authentication mode.")
-    normalized = {"mode": mode}
-    for field in ("token", "username", "password", "apiKeyHeader", "apiKey"):
-        if field in auth:
-            normalized[field] = str(auth.get(field) or "")
+    normalized = _normalize_auth(body.get("auth"), "collection")
     updated = database.update_collection_auth(project_id, collection_id, normalized)
     if not updated:
         raise HTTPException(status_code=404, detail="Collection not found")
     return {"id": collection_id, "project_id": project_id, "auth": updated.get("auth", normalized)}
+
+
+@app.put("/api/v1/projects/{project_id}/collections/{collection_id}/scripts")
+def update_collection_scripts(project_id: str, collection_id: str, body: dict) -> dict:
+    """Replace the pre-request and post-response scripts of one collection.
+
+    They run in the browser before and after every request of the collection,
+    ahead of each request's own scripts.
+    """
+    normalized = _normalize_scripts(body.get("scripts"))
+    updated = database.update_collection_scripts(project_id, collection_id, normalized)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return {"id": collection_id, "project_id": project_id, "scripts": updated.get("scripts", normalized)}
 
 
 @app.get("/api/v1/projects/{project_id}/environments")
@@ -5828,6 +6152,64 @@ def save_endpoint_response(project_id: str, endpoint_id: str, body: dict) -> dic
     return saved
 
 
+COLLECTION_RUN_MAX_BYTES = 5 * 1024 * 1024
+
+
+@app.post("/api/v1/projects/{project_id}/collection-runs", status_code=201)
+def create_collection_run(project_id: str, body: CollectionRunCreate, request: Request) -> dict:
+    """Keep a finished collection run in the project's run history.
+
+    Only the newest 200 runs of a project are kept. The browser masks
+    credentials and trims bodies before sending.
+
+    Raises:
+        HTTPException: 404 for an unknown project; 413 when the run is larger than 5 MB.
+    """
+    data = body.model_dump()
+    size = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if size > COLLECTION_RUN_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The run is too large to keep ({size // 1024} KB; the limit is {COLLECTION_RUN_MAX_BYTES // 1024} KB).",
+        )
+    saved = database.save_collection_run(project_id, data, getattr(request.state, "auth_username", None))
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return saved
+
+
+@app.get("/api/v1/projects/{project_id}/collection-runs")
+def list_collection_runs(project_id: str, limit: int = 50, cursor: str | None = None) -> dict:
+    """List a project's collection runs, newest first, without their results.
+
+    Pass ``next_cursor`` back as ``cursor`` for the next page; it is null on the last page.
+    """
+    try:
+        page = database.list_collection_runs(project_id, limit=limit, cursor=cursor)
+    except InvalidCursorError as error:
+        raise HTTPException(status_code=422, detail="Invalid cursor") from error
+    if page is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return page
+
+
+@app.get("/api/v1/projects/{project_id}/collection-runs/{run_id}")
+def get_collection_run(project_id: str, run_id: str) -> dict:
+    """Return one collection run with its settings and per-request results."""
+    run = database.get_collection_run(project_id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+@app.delete("/api/v1/projects/{project_id}/collection-runs/{run_id}")
+def delete_collection_run(project_id: str, run_id: str) -> dict:
+    """Delete one collection run from the history."""
+    if not database.delete_collection_run(project_id, run_id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"deleted": True}
+
+
 @app.delete("/api/v1/projects/{project_id}/endpoints/{endpoint_id}/responses/{response_id}")
 def delete_endpoint_response(project_id: str, endpoint_id: str, response_id: str) -> dict:
     """Delete one saved response for an endpoint."""
@@ -5893,14 +6275,44 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
     """
     if not _project_exists(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
+    imported_variables = [
+        {
+            "key": str(row.get("key") or "").strip(),
+            "value": "" if row.get("value") is None else str(row.get("value")),
+            "enabled": bool(row.get("enabled", True)),
+            **({"description": str(row["description"])} if row.get("description") else {}),
+        }
+        for row in request.variables
+        if isinstance(row, dict) and str(row.get("key") or "").strip()
+    ]
+    collection_auth = _normalize_auth(request.collection_auth, "collection") if request.collection_auth else None
+    if collection_auth and collection_auth["mode"] == "none":
+        collection_auth = None
+    collection_scripts = _normalize_scripts(request.collection_scripts) if request.collection_scripts else None
+    # Existing collection and active environment values win over imported ones,
+    # matching what the collection will resolve to after the import.
+    variables = {
+        **{row["key"]: row["value"] for row in imported_variables if row["enabled"]},
+        **_resolve_project_variables(project_id, request.collection_id),
+    }
     endpoints = []
     for raw_endpoint in request.endpoints:
         endpoint = dict(raw_endpoint)
         endpoint.pop("_base_url_required", None)
         url = str(endpoint.get("url", ""))
         method = str(endpoint.get("method", "GET")).upper()
-        if not url.startswith(("http://", "https://")):
-            raise HTTPException(status_code=422, detail=f"Endpoint {endpoint.get('name', '')!r} needs an absolute URL. Set an API base URL and preview again.")
+        resolved_url = str(interpolate_value(url, variables))
+        if not resolved_url.startswith(("http://", "https://")):
+            lead = re.match(r"^\{\{([^{}]+)\}\}", resolved_url)
+            hint = f"Set a value for {{{{{lead.group(1).strip()}}}}} or an API base URL." if lead else "Set an API base URL and preview again."
+            raise HTTPException(
+                status_code=422,
+                detail=f"Endpoint {endpoint.get('name', '')!r} needs an absolute URL once variables are filled in. {hint}",
+            )
+        if "auth" in endpoint:
+            endpoint["auth"] = _normalize_auth(endpoint.get("auth"), "request")
+        if "scripts" in endpoint:
+            endpoint["scripts"] = _normalize_scripts(endpoint.get("scripts"))
         if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"}:
             raise HTTPException(status_code=422, detail=f"Unsupported HTTP method: {method}")
         endpoint["method"] = method
@@ -5916,12 +6328,29 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
         endpoints.append(endpoint)
     if not endpoints:
         raise HTTPException(status_code=422, detail="Select at least one endpoint to import.")
+    extras = {}
+    if imported_variables:
+        extras["variables"] = imported_variables
+    if collection_auth:
+        extras["collection_auth"] = collection_auth
+    if collection_scripts and any(collection_scripts.values()):
+        extras["collection_scripts"] = collection_scripts
     try:
-        saved = database.import_requests(project_id, request.collection_id, endpoints)
+        stored = database.import_requests(project_id, request.collection_id, endpoints, **extras)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if saved is None:
+    if stored is None:
         raise HTTPException(status_code=404, detail="Destination collection not found")
+    summary = {
+        "folders_created": 0, "folders_reused": 0,
+        "variables_added": [], "variables_kept": [], "auth_applied": False,
+        "scripts_applied": False,
+    }
+    if isinstance(stored, dict):
+        saved = list(stored.get("imported") or [])
+        summary.update({key: stored[key] for key in summary if key in stored})
+    else:
+        saved = list(stored)
     project = _load_project(project_id, "endpoints")
     source_ids = {item.get("contract", {}).get("source_id") for item in saved}
     source_id = next(iter(source_ids)) if len(source_ids) == 1 else None
@@ -5943,13 +6372,17 @@ def import_contract_requests(project_id: str, request: ContractImportRequest) ->
             "collection_name": collection.get("name") if collection else request.collection_id,
             "source_id": source_id,
             "imported_count": len(saved),
+            **summary,
             "endpoints": [{"id": ep.get("id"), "name": ep.get("name"), "method": ep.get("method"), "url": ep.get("url")} for ep in saved],
             "endpoint_snapshot": [{"id": ep.get("id"), "name": ep.get("name"), "method": ep.get("method"), "url": ep.get("url")} for ep in saved],
             "dependencies_count": len(dependencies),
             "candidate_flows_count": len(candidates),
             "generated_case_ids": [],
         })
-    return {"imported": saved, "source_id": source_id, "dependencies": dependencies, "candidate_flows": candidates}
+    return {
+        "imported": saved, "source_id": source_id, "dependencies": dependencies,
+        "candidate_flows": candidates, **summary,
+    }
 
 
 @app.post("/api/v1/projects/{project_id}/contracts/flow-candidates")
@@ -6001,6 +6434,7 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
         query=request.business_requirements or "", knowledge_coverage=getattr(request, "knowledge_coverage", "changed"),
     )
     effective_context = _compose_generation_requirements(request.business_requirements, brief_context)
+    test_collection = _resolve_test_collection(project_id, getattr(request, "test_collection_id", None))
     endpoints = [
         item for item in project.get("endpoints", [])
         if item.get("contract", {}).get("source_id") == request.source_id
@@ -6058,17 +6492,27 @@ def generate_contract_flows(project_id: str, request: DiscoveredFlowGenerateRequ
             if not isinstance(mappings, list) or any(not isinstance(mapping, dict) for mapping in mappings):
                 raise HTTPException(status_code=502, detail="LLM variable mappings must be an array of JSON objects.")
             if index > 1:
-                edge = edges[(candidate["endpoint_ids"][index - 2], endpoint_id)]
+                producer_id = candidate["endpoint_ids"][index - 2]
+                edge = edges[(producer_id, endpoint_id)]
                 allowed = {(item["response_field"], item["request_field"]) for item in edge["evidence"]}
-                step["variable_mappings"] = [
+                script_evidence = [item for item in edge["evidence"] if item.get("via") == "script"]
+                script_targets = {item["request_field"] for item in script_evidence}
+                kept = [
                     mapping for mapping in mappings
-                    if (mapping.get("from"), mapping.get("to")) in allowed
+                    if (mapping.get("from"), mapping.get("to")) in allowed and mapping.get("to") not in script_targets
                 ]
+                # Script evidence is explicit, so its mappings are always added
+                # in their exact form (including any transform).
+                producer_name = str(endpoints_by_id[producer_id].get("name") or "")
+                kept.extend(script_mapping(item, None, producer_name) for item in script_evidence)
+                step["variable_mappings"] = kept
             else:
                 step["variable_mappings"] = []
         test_case["is_flow"] = True
         test_case.setdefault("id", str(uuid.uuid4()))
+    _drop_unknown_assertion_keys(test_cases)
     _ensure_response_schema_defaults(test_cases)
+    _assign_test_collection(test_cases, test_collection)
     _assign_test_case_ids(project_id, test_cases)
     if not database.save_test_cases(project_id, test_cases):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -6360,6 +6804,8 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest, http_request:
         ) if project_id else None
         return {"test_cases": test_cases, "clarification_questions": trace.get("clarification_questions", []), "coverage_summary": trace.get("coverage_summary"), "activity": activity}
 
+    # Checked before the model call, so a deleted collection costs nothing.
+    test_collection = _resolve_test_collection(project_id, getattr(request, "test_collection_id", None))
     supplied_endpoints = request.endpoints or (
         [request.parsed_curl] if request.parsed_curl is not None else []
     )
@@ -6472,6 +6918,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest, http_request:
                 "body_contains": {"enabled": tc.get("expected_body_contains") is not None, "value": tc.get("expected_body_contains", "") or ""},
                 "jsonpath": {"enabled": False, "path": "", "expected_value": ""},
             }
+    _drop_unknown_assertion_keys(test_cases)
     _ensure_response_schema_defaults(test_cases)
     expected_endpoint_ids = set(endpoints_by_id)
     if len(expected_endpoint_ids) > 1 and assigned_endpoint_ids != expected_endpoint_ids:
@@ -6480,6 +6927,7 @@ def generate_test_cases_endpoint(request: TestCaseGenerateRequest, http_request:
             status_code=502,
             detail=f"LLM did not generate cases for every selected endpoint: {', '.join(missing_ids)}",
         )
+    _assign_test_collection(test_cases, test_collection)
     _assign_test_case_ids(project_id, test_cases)
     if not database.save_test_cases(project_id, test_cases):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -6589,6 +7037,7 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
     )
     effective_context = _compose_generation_requirements(request.business_requirements, brief_context)
     examples = _load_generation_examples(project_id, request.example_test_case_ids, project)
+    test_collection = _resolve_test_collection(project_id, getattr(request, "test_collection_id", None))
     endpoint_ids = request.endpoint_ids
     if endpoint_ids:
         if len(set(endpoint_ids)) != len(endpoint_ids):
@@ -6604,9 +7053,11 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
                 status_code=404,
                 detail="Saved endpoint(s) not found in project: " + ", ".join(missing_ids),
             )
-        ordered = [_effective_request(endpoints_by_id[endpoint_id]) for endpoint_id in endpoint_ids]
+        saved_ordered = [endpoints_by_id[endpoint_id] for endpoint_id in endpoint_ids]
+        ordered = [_effective_request(item) for item in saved_ordered]
     else:
         # Compatibility with older clients that submit endpoint definitions.
+        saved_ordered = []
         ordered = [_effective_request(item) for item in request.endpoints]
 
     if not ordered:
@@ -6644,7 +7095,16 @@ def generate_flow_test_cases_project(project_id: str, request: FlowGenerateReque
                 "body_contains": {"enabled": tc.get("expected_body_contains") is not None, "value": tc.get("expected_body_contains", "") or ""},
                 "jsonpath": {"enabled": False, "path": "", "expected_value": ""},
             }
+    if saved_ordered:
+        # Mappings a saved post-response script implies are added in code, so
+        # they do not depend on the model noticing them.
+        apply_script_mappings(
+            test_cases, script_dependencies(saved_ordered),
+            {str(item.get("id")): str(item.get("name") or "") for item in saved_ordered},
+        )
+    _drop_unknown_assertion_keys(test_cases)
     _ensure_response_schema_defaults(test_cases)
+    _assign_test_collection(test_cases, test_collection)
     _assign_test_case_ids(project_id, test_cases)
     if not database.save_test_cases(project_id, test_cases):
         raise HTTPException(status_code=404, detail="Project not found")
@@ -6714,6 +7174,9 @@ def start_test_case_generation_job(
     else:
         body["mode"] = request.mode
         normalized = TestCaseGenerateRequest.model_validate(body).model_dump()
+    if request.mode in {"Single", "Flow"}:
+        # Refuse at once rather than failing the background job later.
+        _resolve_test_collection(project_id, normalized.get("test_collection_id"))
     job = database.create_test_case_generation_job(project_id, request.mode, {
         "mode": request.mode, "payload": normalized,
     })
@@ -6764,6 +7227,52 @@ def _is_historical_revision_case(project: dict, test_case: dict) -> bool:
     return latest_revision_id != revision_id
 
 
+def _restore_omitted_fields(incoming: dict, stored: dict) -> dict:
+    """Copy back stored fields that the lighter case list leaves out.
+
+    ``GET /test-cases?view=list`` leaves generation provenance out of each
+    case, and the imported ``contract`` and ``source_excerpt`` out of its
+    request copy and each flow step's endpoint. A client that saves such a
+    row would otherwise erase them. Only keys the incoming case lacks are
+    restored: whatever the client sends wins. Flow steps are matched by
+    ``step_id``; new steps are left as they are.
+
+    Args:
+        incoming: The case the client sent; changed in place.
+        stored: The saved case with the same id.
+
+    Returns:
+        The incoming case.
+    """
+    if not isinstance(incoming, dict) or not isinstance(stored, dict):
+        return incoming
+    for key in CASE_LIST_OMITTED_KEYS:
+        if key not in incoming and key in stored:
+            incoming[key] = copy.deepcopy(stored[key])
+
+    def restore_copy(target: object, source: object) -> None:
+        """Restore the omitted keys of one endpoint copy."""
+        if not isinstance(target, dict) or not isinstance(source, dict):
+            return
+        for key in ENDPOINT_COPY_OMITTED_KEYS:
+            if key not in target and key in source:
+                target[key] = copy.deepcopy(source[key])
+
+    restore_copy(incoming.get("request"), stored.get("request"))
+    incoming_steps, stored_steps = incoming.get("steps"), stored.get("steps")
+    if isinstance(incoming_steps, list) and isinstance(stored_steps, list):
+        stored_by_step_id = {
+            str(step["step_id"]): step for step in stored_steps
+            if isinstance(step, dict) and step.get("step_id")
+        }
+        for step in incoming_steps:
+            if isinstance(step, dict) and step.get("step_id"):
+                match = stored_by_step_id.get(str(step["step_id"]))
+                if match:
+                    restore_copy(step.get("endpoint"), match.get("endpoint"))
+    return incoming
+
+
 @app.post("/api/v1/projects/{project_id}/test-cases/save")
 def save_test_cases(project_id: str, request: dict) -> dict:
     """
@@ -6794,6 +7303,11 @@ def save_test_cases(project_id: str, request: dict) -> dict:
             raise HTTPException(status_code=409, detail="Superseded test cases cannot be reactivated or edited.")
         if existing and _is_historical_revision_case(project, existing):
             raise HTTPException(status_code=409, detail="Historical revision cases are read-only. Create a new revision to change them.")
+        if existing:
+            # The case list leaves some stored fields out; keep them.
+            _restore_omitted_fields(tc, existing)
+    newly_created = [tc for tc in new_tcs if str(tc["id"]) not in stored]
+    _assign_case_numbers(project_id, newly_created)
     if not database.save_test_cases(project_id, new_tcs):
         raise HTTPException(status_code=404, detail="Project not found")
     added = {str(tc["id"]) for tc in new_tcs} - set(stored)
@@ -7044,24 +7558,41 @@ def delete_case_collection(project_id: str, kind: str, collection_id: str) -> di
 
 
 @app.get("/api/v1/projects/{project_id}/test-cases")
-def get_test_cases(project_id: str, limit: int = 50, offset: int = 0, include_total: bool = True) -> Response:
+def get_test_cases(
+    project_id: str,
+    limit: int = 50,
+    offset: int = 0,
+    include_total: bool = True,
+    cursor: str | None = None,
+    view: Literal["full", "list"] = "full",
+) -> Response:
     """
-    Get paginated test cases for a project.
+    Get one page of a project's test cases.
 
     Args:
         project_id (str): The project ID.
-        limit (int): Maximum number of test cases to return (default 50).
-        offset (int): Number of test cases to skip (default 0).
+        limit (int): Maximum number of test cases to return (default 50, at most 5000).
+        offset (int): Number of test cases to skip when no cursor is given (default 0).
+        include_total (bool): Whether to count every case of the project.
+        cursor (str | None): A previous page's ``next_cursor``, for the page after it.
+        view (str): ``full`` returns stored cases whole. ``list`` leaves out
+            generation provenance and the imported contract copies; saving a
+            list row keeps the stored values.
 
     Returns:
-        dict: {"test_cases": list, "total": int, "limit": int, "offset": int}
+        dict: {"test_cases": list, "total": int, "limit": int, "offset": int,
+        "next_cursor": str | None}
 
     Raises:
-        HTTPException: If project not found.
+        HTTPException: 404 if the project is not found, 422 for a malformed cursor.
     """
-    cases = database.list_project_test_cases_json(
-        project_id, limit=limit, offset=offset, include_total=include_total,
-    )
+    try:
+        cases = database.list_project_test_cases_json(
+            project_id, limit=limit, offset=offset, include_total=include_total,
+            cursor=cursor, view=view,
+        )
+    except InvalidCursorError as error:
+        raise HTTPException(status_code=422, detail="Invalid cursor") from error
     if cases is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return Response(content=cases, media_type="application/json")
@@ -7098,59 +7629,83 @@ def export_test_cases(
         all_cases = [case for case in all_cases if str(case.get("id", "")) in selected_ids]
     paginated = all_cases[offset:offset + limit]
 
-    output = io.StringIO()
-    writer = csv.writer(output)
-
-    writer.writerow([
-        "test_case_id", "name", "type", "description", "business_requirements",
-        "technique_tags_json", "requirement_refs_json",
-        "is_flow", "source_endpoint_id", "source_endpoint_name",
-        "request_method", "request_url", "request_headers_json",
-        "request_query_params_json", "request_body_json", "assertions_json", "steps_json",
-    ])
-
-    def json_cell(value) -> str:
-        """Serialize structured CSV cells without losing nested request data."""
-        if value is None:
-            return ""
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-    req_map = database.get_business_requirements_map(project_id)
-    for tc in paginated:
-        is_flow = bool(tc.get("is_flow") or isinstance(tc.get("steps"), list))
-        is_general = tc.get("case_kind") == "general"
-        request = (tc.get("request") or {}) if not is_flow else {}
-        req_id = tc.get("business_requirement_id")
-        biz_req_text = (
-            req_map.get(str(req_id), {}).get("content", "")
-            if req_id and str(req_id) in req_map
-            else tc.get("business_requirements", "")
-        )
-        writer.writerow([
-            tc.get("id", ""),
-            tc.get("name", ""),
-            tc.get("type", ""),
-            tc.get("description", ""),
-            biz_req_text,
-            json_cell(tc.get("technique_tags") or []),
-            json_cell(tc.get("requirement_refs") or []),
-            is_flow,
-            tc.get("source_endpoint_id", ""),
-            tc.get("source_endpoint_name", ""),
-            request.get("method", "GET") if request else "",
-            request.get("url", ""),
-            json_cell(request.get("headers")),
-            json_cell(request.get("query_params")),
-            json_cell(request.get("body")),
-            json_cell(tc.get("assertions")) if not is_general else "",
-            json_cell(tc.get("steps") if is_flow else tc.get("manual_steps")) if is_flow or is_general else "",
-        ])
-
-    output.seek(0)
+    requirements = getattr(database, "get_business_requirements_map", None)
+    ctx = case_export.ExportContext(requirements=requirements(project_id) if callable(requirements) else {})
+    data = case_export.build_csv(paginated, case_export.TECHNICAL_COLUMNS, ctx, bom=False)
     return StreamingResponse(
-        io.BytesIO(output.getvalue().encode("utf-8")),
+        io.BytesIO(data),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="test_cases_{project_id}.csv"'},
+    )
+
+
+@app.post("/api/v1/projects/{project_id}/test-cases/export")
+def export_test_cases_report(project_id: str, request: CaseExportRequest) -> StreamingResponse:
+    """Export chosen columns of chosen cases as CSV, optionally with execution results.
+
+    Columns are written in the registry order of ``app.case_export.COLUMNS``.
+    Results come from each case's newest execution or run verdict
+    (``latest``) or from one run (``run``); result columns are left out when
+    ``results`` is ``none``.
+
+    Args:
+        project_id (str): Project owning the cases.
+        request (CaseExportRequest): Cases, columns and results source.
+
+    Returns:
+        StreamingResponse: UTF-8 CSV with a byte order mark, as an attachment.
+
+    Raises:
+        HTTPException: 404 for an unknown project or run; 422 for unknown or
+        no columns, or ``run`` without ``run_id``.
+    """
+    unknown = [key for key in request.columns if key not in case_export.COLUMNS_BY_KEY]
+    if unknown:
+        raise HTTPException(status_code=422, detail="Unknown export columns: " + ", ".join(unknown[:5]))
+    columns = [key for key in request.columns if request.results != "none" or key not in case_export.RESULT_COLUMNS]
+    if not columns:
+        raise HTTPException(status_code=422, detail="Choose at least one column to export.")
+    if request.results == "run" and not request.run_id:
+        raise HTTPException(status_code=422, detail="Choose the test run whose results to export.")
+    project = _load_project(project_id, "test_cases", "collection_names")
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    cases = project.get("test_cases", [])
+    if request.case_ids is not None:
+        by_id = {str(case.get("id")): case for case in cases}
+        cases = [by_id[case_id] for case_id in dict.fromkeys(request.case_ids) if case_id in by_id]
+    case_ids = [str(case.get("id")) for case in cases]
+    results: dict[str, dict] = {}
+    if request.results == "run":
+        results = case_export.run_results(case_ids, _load_execution_run(project_id, str(request.run_id)))
+    elif request.results == "latest":
+        read_latest = getattr(database, "latest_case_results", None)
+        executions = read_latest(project_id, case_ids) if callable(read_latest) else {}
+        list_runs = getattr(database, "list_execution_run_summaries", None)
+        runs = list_runs(project_id) if callable(list_runs) else database.list_workspace_records(project_id, "test-execution-runs")
+        results = case_export.latest_results(case_ids, executions, runs or [])
+    endpoint_ids = [str(case.get("source_endpoint_id") or "") for case in cases]
+    endpoint_ids += [
+        str(step.get("endpoint_id") or (step.get("endpoint") or {}).get("id") or "")
+        for case in cases if case.get("is_flow") for step in case.get("steps") or [] if isinstance(step, dict)
+    ]
+    lookup = getattr(database, "endpoint_collection_ids", None)
+    needs_lookup = "feature" in columns
+    requirements = getattr(database, "get_business_requirements_map", None)
+    ctx = case_export.ExportContext(
+        project_name=str(project.get("name") or ""),
+        collection_names={str(item.get("id")): str(item.get("name") or "") for item in project.get("collections") or []},
+        endpoint_collections=lookup(project_id, [item for item in endpoint_ids if item]) if callable(lookup) and needs_lookup else {},
+        requirements=requirements(project_id) if callable(requirements) and "business_requirements" in columns else {},
+        results=results,
+    )
+    data = case_export.build_csv(cases, columns, ctx)
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", str(project.get("name") or "project")).strip("-").lower()[:60] or "project"
+    filename = f"{slug}-test-cases-{time.strftime('%Y-%m-%d', time.gmtime())}.csv"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -7290,6 +7845,14 @@ def _validate_editable_test_case(test_case: dict) -> None:
         steps = test_case.get("manual_steps")
         if not isinstance(steps, list) or not steps or any(not isinstance(item, str) or not item.strip() for item in steps):
             raise HTTPException(status_code=422, detail="A general test case needs ordered human-readable manual steps.")
+        for field in ("expected_result", "test_data"):
+            value = test_case.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise HTTPException(status_code=422, detail=f"{field} must be text.")
+            if len(value) > 4000:
+                raise HTTPException(status_code=422, detail=f"{field} must be 4000 characters or fewer.")
         for field in ("request", "assertions", "variable_mappings", "expected_status", "expected_body_contains", "is_flow"):
             test_case.pop(field, None)
         test_case.setdefault("case_collection_id", GENERAL_CASE_COLLECTION_ID)
@@ -7345,6 +7908,7 @@ def _validate_editable_test_case(test_case: dict) -> None:
                     or target.startswith("request.path.") and len(target) > len("request.path.")
                     or target == "request.body"
                     or target.startswith("request.body.")
+                    or is_variable_target(target)
                 )
                 if not target_supported:
                     raise HTTPException(status_code=422, detail=f"Flow step {index} mapping {mapping_index} has an unsupported destination.")
@@ -7403,6 +7967,80 @@ def mark_manual_test_result(
         "failure_reason": failure_reason, "assertion_detail": assertion_detail,
     }
 
+def _case_variables(project_id: str, test_case: dict) -> tuple[dict, list[dict]]:
+    """Resolve the variables a saved case runs with.
+
+    A single case uses the collection of its source request; each flow step
+    uses the collection of its own request. The active environment is laid
+    over both, as on Send.
+
+    Args:
+        project_id (str): Project owning the case.
+        test_case (dict): Saved single or flow test case.
+
+    Returns:
+        tuple[dict, list[dict]]: Variables for a single case, and one map per
+        flow step (empty for single cases).
+    """
+    steps = [step if isinstance(step, dict) else {} for step in test_case.get("steps") or []] \
+        if test_case.get("is_flow") else []
+    endpoint_ids = [str(test_case.get("source_endpoint_id") or "")]
+    for step in steps:
+        endpoint = step.get("endpoint") if isinstance(step.get("endpoint"), dict) else {}
+        if not endpoint.get("collection_id"):
+            endpoint_ids.append(str(step.get("endpoint_id") or endpoint.get("id") or ""))
+    lookup = getattr(database, "endpoint_collection_ids", None)
+    known = lookup(project_id, [value for value in endpoint_ids if value]) if callable(lookup) else {}
+    cache: dict[str, dict] = {}
+
+    def resolve(collection_id: str | None) -> dict:
+        """Return cached variables for one collection (or the environment only)."""
+        key = collection_id or ""
+        if key not in cache:
+            cache[key] = _resolve_project_variables(project_id, collection_id or None)
+        return cache[key]
+
+    single = {} if steps else resolve(known.get(endpoint_ids[0]))
+    per_step = []
+    for step in steps:
+        endpoint = step.get("endpoint") if isinstance(step.get("endpoint"), dict) else {}
+        collection_id = endpoint.get("collection_id") or known.get(str(step.get("endpoint_id") or endpoint.get("id") or ""))
+        per_step.append(resolve(collection_id))
+    return single, per_step
+
+
+def _template_values(values: object) -> dict[str, str]:
+    """Map header or query names to saved values that hold a ``{{variable}}``."""
+    if isinstance(values, dict):
+        rows = [{"key": key, "value": value} for key, value in values.items()]
+    elif isinstance(values, list):
+        rows = [row for row in values if isinstance(row, dict) and row.get("enabled", True)]
+    else:
+        rows = []
+    return {
+        str(row.get("key")): str(row.get("value"))
+        for row in rows
+        if row.get("key") and "{{" in str(row.get("value") or "")
+    }
+
+
+def _restore_templates(sent: object, template: dict | None) -> object:
+    """Put the saved ``{{variable}}`` text back over resolved header/query values.
+
+    Results are stored in run history, so variable values such as tokens are
+    replaced by the placeholder the request was saved with.
+    """
+    if not isinstance(sent, dict) or not isinstance(template, dict):
+        return sent
+    restored = dict(sent)
+    for field, saved in (("request_headers", template.get("headers")), ("request_query_params", template.get("query_params"))):
+        templates = _template_values(saved)
+        values = restored.get(field)
+        if templates and isinstance(values, dict):
+            restored[field] = {key: templates.get(key, value) for key, value in values.items()}
+    return restored
+
+
 def _execute_test_case_data(request: dict, execution_files: dict, http_request: Request | None = None) -> dict:
     """
     Execute a single test case and capture full request/response details.
@@ -7439,18 +8077,35 @@ def _execute_test_case_data(request: dict, execution_files: dict, http_request: 
     if supplied_case is not None:
         if not isinstance(supplied_case, dict) or supplied_case.get("id") != test_case_id:
             raise HTTPException(status_code=422, detail="Execution test case must match the saved test-case ID.")
-        test_case = copy.deepcopy(supplied_case)
+        # A case-list row lacks some stored fields; the snapshot keeps them.
+        test_case = _restore_omitted_fields(copy.deepcopy(supplied_case), test_case)
     _validate_editable_test_case(test_case)
     execution_snapshot = copy.deepcopy(test_case)
 
     # Detect flow test cases and execute sequentially with variable substitution
+    variables, step_variables = _case_variables(owning_project_id, test_case)
     try:
         if test_case.get("is_flow"):
-            result = execute_flow_test_case(test_case, assertions=assertions, files=execution_files)
+            if any(step_variables):
+                result = execute_flow_test_case(
+                    test_case, assertions=assertions, files=execution_files, step_variables=step_variables,
+                )
+            else:
+                result = execute_flow_test_case(test_case, assertions=assertions, files=execution_files)
+        elif variables:
+            result = execute_test_case(test_case, assertions=assertions, files=execution_files, variables=variables)
         else:
             result = execute_test_case(test_case, assertions=assertions, files=execution_files)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if test_case.get("is_flow"):
+        steps = test_case.get("steps") or []
+        result = {**result, "step_results": [
+            _restore_templates(step_result, (steps[index] if index < len(steps) and isinstance(steps[index], dict) else {}).get("endpoint"))
+            for index, step_result in enumerate(result.get("step_results") or [])
+        ]} if result.get("step_results") else result
+    else:
+        result = _restore_templates(result, test_case.get("request"))
     database.append_execution(owning_project_id, test_case_id, {
         **result, "test_case_snapshot": execution_snapshot,
         "execution_assertions": copy.deepcopy(assertions),

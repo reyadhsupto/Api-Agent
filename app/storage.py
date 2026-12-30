@@ -1,5 +1,7 @@
 """PostgreSQL persistence for projects, endpoints, test cases, and executions."""
 
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -28,6 +30,7 @@ JSONB_COLUMNS: tuple[tuple[str, str, str | None], ...] = (
     ("projects", "generation_order_json", "[]"),
     ("collections", "auth_json", '{"mode":"none"}'),
     ("collections", "variables_json", "[]"),
+    ("collections", "scripts_json", "{}"),
     ("endpoints", "payload_json", None),
     ("test_cases", "payload_json", None),
     ("test_runs", "case_ids_json", "[]"),
@@ -46,6 +49,9 @@ JSONB_COLUMNS: tuple[tuple[str, str, str | None], ...] = (
     ("test_case_revisions", "case_ids_json", "[]"),
     ("project_environments", "variables_json", "[]"),
     ("endpoint_responses", "headers_json", "{}"),
+    ("collection_runs", "summary_json", "{}"),
+    ("collection_runs", "config_json", "{}"),
+    ("collection_runs", "results_json", "[]"),
     ("static_html_pages", "project_ids_json", "[]"),
 )
 
@@ -96,6 +102,109 @@ def generation_job_result_retention_days() -> int:
     low, high = GENERATION_JOB_RESULT_RETENTION_DAYS_RANGE
     return _env_int("GENERATION_JOB_RESULT_RETENTION_DAYS",
                     GENERATION_JOB_RESULT_RETENTION_DAYS_DEFAULT, low, high)
+
+
+# Keys the lighter case list (``view=list``) leaves out of each case. Only the
+# backend reads them (export, revisions, provenance); the save route copies
+# them back from the stored case, so a client that saves a list row keeps them.
+CASE_LIST_OMITTED_KEYS: tuple[str, ...] = (
+    "knowledge_fact_snapshot", "knowledge_hub_versions", "project_brief_versions",
+)
+# Keys left out of the request copy inside a case and each flow step's endpoint.
+ENDPOINT_COPY_OMITTED_KEYS: tuple[str, ...] = ("contract", "source_excerpt")
+
+LIST_PAGE_MAX = 5000
+
+
+class InvalidCursorError(ValueError):
+    """Raised when a list cursor is not one this server issued."""
+
+
+def encode_list_cursor(ordinal: int, row_id: str) -> str:
+    """Return the opaque cursor that points just after one list row.
+
+    Args:
+        ordinal: The row's ordinal, the first sort key.
+        row_id: The row's id, the tie-breaking sort key.
+
+    Returns:
+        URL-safe base64 of ``"<ordinal>:<id>"`` without padding.
+    """
+    raw = f"{int(ordinal)}:{row_id}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_list_cursor(cursor: str) -> tuple[int, str]:
+    """Return the ``(ordinal, id)`` position a list cursor points after.
+
+    Args:
+        cursor: A cursor from ``encode_list_cursor``.
+
+    Returns:
+        The ordinal and id of the last row of the previous page.
+
+    Raises:
+        InvalidCursorError: When the cursor is malformed.
+    """
+    text = str(cursor or "").strip()
+    if not text or len(text) > 512:
+        raise InvalidCursorError("Invalid cursor")
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8")
+        ordinal_text, row_id = raw.split(":", 1)
+        ordinal = int(ordinal_text)
+    except (binascii.Error, UnicodeDecodeError, ValueError) as error:
+        raise InvalidCursorError("Invalid cursor") from error
+    if not row_id:
+        raise InvalidCursorError("Invalid cursor")
+    return ordinal, row_id
+
+
+def _sql_key_removal(expression: str, keys: tuple[str, ...]) -> str:
+    """Return SQL that removes constant keys from a jsonb object expression.
+
+    Args:
+        expression: A SQL expression of type jsonb.
+        keys: Constant key names (letters and underscores only).
+
+    Returns:
+        The parenthesized SQL expression.
+    """
+    for key in keys:
+        if not re.fullmatch(r"[a-z_]+", key):
+            raise ValueError(f"Unsafe key for SQL: {key}")
+    return "(" + expression + "".join(f" - '{key}'" for key in keys) + ")"
+
+
+def _case_list_projection(column: str) -> str:
+    """Return SQL that trims a stored case to what the case list sends.
+
+    The SQL holds no ``?`` or ``%``, because ``_execute`` rewrites them.
+
+    Args:
+        column: The jsonb expression holding the stored case.
+
+    Returns:
+        A SQL expression of type text.
+    """
+    endpoint = _sql_key_removal("(s.step->'endpoint')", ENDPOINT_COPY_OMITTED_KEYS)
+    request = _sql_key_removal(f"({column}->'request')", ENDPOINT_COPY_OMITTED_KEYS)
+    base = _sql_key_removal(column, CASE_LIST_OMITTED_KEYS)
+    steps = (
+        "(SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(s.step->'endpoint')='object' "
+        f"THEN jsonb_set(s.step,'{{endpoint}}',{endpoint}) ELSE s.step END ORDER BY s.n),'[]'::jsonb) "
+        f"FROM jsonb_array_elements({column}->'steps') WITH ORDINALITY AS s(step,n))"
+    )
+    return (
+        f"(CASE WHEN jsonb_typeof({column})<>'object' THEN {column} ELSE ({base}"
+        f" || (CASE WHEN jsonb_typeof({column}->'request')='object' "
+        f"THEN jsonb_build_object('request',{request}) ELSE '{{}}'::jsonb END)"
+        f" || (CASE WHEN jsonb_typeof({column}->'steps')='array' "
+        f"THEN jsonb_build_object('steps',{steps}) ELSE '{{}}'::jsonb END)) END)::text"
+    )
+
+
+_CASE_LIST_PROJECTION = _case_list_projection("c.payload")
 
 
 def _now() -> str:
@@ -295,6 +404,24 @@ def case_repair_mapping(
 def _execute(connection, query: str, params=()):
     """Run existing repository SQL using psycopg's positional placeholders."""
     return connection.execute(query.replace("?", "%s"), params)
+
+
+def _collection_scripts(value) -> dict:
+    """Return stored collection scripts as ``pre_request``/``post_response`` strings.
+
+    Args:
+        value: The ``scripts_json`` column, decoded or as text; may be missing.
+
+    Returns:
+        dict: Both keys, empty when unset or unreadable.
+    """
+    try:
+        data = _json_value(value, {})
+    except (TypeError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return {key: str(data.get(key) or "") for key in ("pre_request", "post_response")}
 
 
 def _json_value(value, default=None):
@@ -507,6 +634,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_endpoints_project_order
                     ON endpoints(project_id, ordinal);
+                CREATE INDEX IF NOT EXISTS idx_endpoints_project_keyset
+                    ON endpoints(project_id, ordinal, id);
                 CREATE TABLE IF NOT EXISTS test_cases (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -524,6 +653,8 @@ class Database:
                     ON general_case_collections(project_id,LOWER(name));
                 CREATE INDEX IF NOT EXISTS idx_test_cases_project_order
                     ON test_cases(project_id, ordinal);
+                CREATE INDEX IF NOT EXISTS idx_test_cases_project_keyset
+                    ON test_cases(project_id, ordinal, id);
                 CREATE TABLE IF NOT EXISTS test_runs (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -806,6 +937,26 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_endpoint_responses_endpoint
                     ON endpoint_responses(endpoint_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS collection_runs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    ordinal BIGINT NOT NULL,
+                    collection_id TEXT,
+                    folder_id TEXT,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    message TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    duration_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    summary_json JSONB NOT NULL DEFAULT '{}',
+                    config_json JSONB NOT NULL DEFAULT '{}',
+                    results_json JSONB NOT NULL DEFAULT '[]',
+                    created_by TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_collection_runs_project
+                    ON collection_runs(project_id, ordinal DESC, id DESC);
                 CREATE TABLE IF NOT EXISTS business_requirements (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -844,6 +995,7 @@ class Database:
             _execute(connection, "ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS folder_id TEXT")
             _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS variables_json JSONB NOT NULL DEFAULT '[]'")
             _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS auth_json JSONB NOT NULL DEFAULT '{\"mode\":\"none\"}'")
+            _execute(connection, "ALTER TABLE collections ADD COLUMN IF NOT EXISTS scripts_json JSONB NOT NULL DEFAULT '{}'")
             _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS draft_event_id TEXT")
             _execute(connection, "ALTER TABLE project_brief_versions ADD COLUMN IF NOT EXISTS source_snapshot_json JSONB NOT NULL DEFAULT '{}'")
             _execute(connection, "ALTER TABLE test_case_revisions ADD COLUMN IF NOT EXISTS previous_release_notes TEXT NOT NULL DEFAULT ''")
@@ -1745,6 +1897,7 @@ class Database:
                 except (TypeError, json.JSONDecodeError):
                     item["variables"] = []
                     item.pop("variables_json", None)
+                item["scripts"] = _collection_scripts(item.pop("scripts_json", None))
                 item["folders"] = [
                     dict(folder_row) for folder_row in _execute(
                         connection,
@@ -1773,11 +1926,22 @@ class Database:
 
     def list_project_endpoints(
         self, project_id: str, collection_id: str | None = None,
-        limit: int = 5000, offset: int = 0, search: str | None = None,
+        limit: int = LIST_PAGE_MAX, offset: int = 0, search: str | None = None,
+        cursor: str | None = None,
     ) -> dict | None:
-        """Return saved endpoints as an independent, paginated project slice."""
-        limit = max(1, min(int(limit), 5000))
+        """Return one page of saved endpoints, in project order.
+
+        With ``cursor`` the page starts after the row the cursor names
+        (keyset paging) and ``offset`` is ignored; without it, ``offset``
+        works as before. ``next_cursor`` names the next page, or is None on
+        the last one.
+
+        Raises:
+            InvalidCursorError: When ``cursor`` is malformed.
+        """
+        limit = max(1, min(int(limit), LIST_PAGE_MAX))
         offset = max(0, int(offset))
+        after = decode_list_cursor(cursor) if cursor else None
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
@@ -1792,17 +1956,28 @@ class Database:
                 params.append("%" + search.casefold() + "%")
             where = " AND ".join(clauses)
             total = _execute(connection, f"SELECT COUNT(*) AS count FROM endpoints e WHERE {where}", params).fetchone()["count"]
+            page_where, page_params = where, list(params)
+            if after:
+                page_where += " AND (e.ordinal,e.id) > (?,?)"
+                page_params.extend(after)
             rows = _execute(
                 connection,
-                f"SELECT e.id,e.collection_id,e.folder_id,e.payload_json FROM endpoints e WHERE {where} "
+                f"SELECT e.id,e.collection_id,e.folder_id,e.ordinal,e.payload_json FROM endpoints e WHERE {page_where} "
                 "ORDER BY e.ordinal,e.id LIMIT ? OFFSET ?",
-                [*params, limit, offset],
+                [*page_params, limit + 1, 0 if after else offset],
             ).fetchall()
+            next_cursor = None
+            if len(rows) > limit:
+                rows = rows[:limit]
+                next_cursor = encode_list_cursor(rows[-1]["ordinal"], rows[-1]["id"])
             endpoints = [
                 {**self._decode(row["payload_json"]), "id": row["id"], "collection_id": row["collection_id"], "folder_id": row["folder_id"]}
                 for row in rows
             ]
-            return {"endpoints": endpoints, "total": total, "limit": limit, "offset": offset}
+            return {
+                "endpoints": endpoints, "total": total, "limit": limit,
+                "offset": 0 if after else offset, "next_cursor": next_cursor,
+            }
 
     def list_project_test_cases(self, project_id: str, limit: int = 5000, offset: int = 0) -> dict | None:
         """Return saved test cases as an independent paginated project slice."""
@@ -1823,16 +1998,24 @@ class Database:
             }
 
     def list_project_test_cases_json(
-        self, project_id: str, limit: int = 5000, offset: int = 0, include_total: bool = True,
+        self, project_id: str, limit: int = LIST_PAGE_MAX, offset: int = 0,
+        include_total: bool = True, cursor: str | None = None, view: str = "full",
     ) -> str | None:
-        """Return the test-case envelope without decoding and re-encoding each case.
+        """Return one page of the test-case envelope as a JSON string.
 
-        Test-case payloads are already stored as JSON. The normal repository
-        method remains useful to Python callers, while this HTTP path avoids a
-        second full serialization pass for large suites.
+        Test-case payloads are already stored as JSON, so this HTTP path
+        joins them without decoding and re-encoding each case. With ``cursor``
+        the page starts after the row the cursor names (keyset paging) and
+        ``offset`` is ignored. ``next_cursor`` names the next page, or is null
+        on the last one. ``view="list"`` trims each case in SQL (see
+        ``CASE_LIST_OMITTED_KEYS`` and ``ENDPOINT_COPY_OMITTED_KEYS``).
+
+        Raises:
+            InvalidCursorError: When ``cursor`` is malformed.
         """
-        limit = max(1, min(int(limit), 5000))
+        limit = max(1, min(int(limit), LIST_PAGE_MAX))
         offset = max(0, int(offset))
+        after = decode_list_cursor(cursor) if cursor else None
         with self.session() as connection:
             if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 return None
@@ -1843,13 +2026,29 @@ class Database:
                     "SELECT COUNT(*) AS count FROM test_cases WHERE project_id=?",
                     (project_id,),
                 ).fetchone()["count"]
-            # ::text keeps this a string for both jsonb and legacy TEXT columns.
+            where = "t.project_id=?"
+            params: list[object] = [project_id]
+            if after:
+                where += " AND (t.ordinal,t.id) > (?,?)"
+                params.extend(after)
+            if view == "list":
+                # The projection reads the column as jsonb through c.payload.
+                select = (
+                    f"SELECT t.id,t.ordinal,{_CASE_LIST_PROJECTION} AS payload_json FROM test_cases t "
+                    "CROSS JOIN LATERAL (SELECT t.payload_json::jsonb AS payload) c "
+                )
+            else:
+                # ::text keeps this a string for both jsonb and legacy TEXT columns.
+                select = "SELECT t.id,t.ordinal,t.payload_json::text AS payload_json FROM test_cases t "
             rows = _execute(
                 connection,
-                "SELECT payload_json::text AS payload_json FROM test_cases WHERE project_id=? "
-                "ORDER BY ordinal,id LIMIT ? OFFSET ?",
-                (project_id, limit, offset),
+                select + f"WHERE {where} ORDER BY t.ordinal,t.id LIMIT ? OFFSET ?",
+                [*params, limit + 1, 0 if after else offset],
             ).fetchall()
+            next_cursor = None
+            if len(rows) > limit:
+                rows = rows[:limit]
+                next_cursor = encode_list_cursor(rows[-1]["ordinal"], rows[-1]["id"])
             payloads = []
             for row in rows:
                 raw = str(row["payload_json"] or "{}").strip()
@@ -1865,7 +2064,10 @@ class Database:
             fields = [f'"test_cases":[{",".join(payloads)}]']
             if include_total:
                 fields.append(f'"total":{int(total or 0)}')
-            fields.extend((f'"limit":{limit}', f'"offset":{offset}'))
+            fields.extend((
+                f'"limit":{limit}', f'"offset":{0 if after else offset}',
+                f'"next_cursor":{json.dumps(next_cursor)}',
+            ))
             return "{" + ",".join(fields) + "}"
 
     def list_project_revisions(self, project_id: str) -> list[dict] | None:
@@ -1943,6 +2145,46 @@ class Database:
                 for row in rows if row["status"]
             }
 
+    def latest_case_results(self, project_id: str, case_ids: list[str]) -> dict[str, dict]:
+        """Return each case's newest execution, reading only its result fields.
+
+        Response bodies and request snapshots stay in the database; the CSV
+        export needs only the status, HTTP status, check detail, failure reason
+        and time.
+
+        Args:
+            project_id (str): Owning project.
+            case_ids (list[str]): Cases to read.
+
+        Returns:
+            dict[str, dict]: ``{case_id: {status, response_status,
+            assertion_detail, failure_reason, created_at}}`` for cases that ran.
+        """
+        wanted = list(dict.fromkeys(str(value) for value in case_ids if value))
+        if not wanted:
+            return {}
+        with self.session() as connection:
+            rows = _execute(
+                connection,
+                "SELECT DISTINCT ON (test_case_id) test_case_id, created_at, "
+                "payload_json->>'status' AS status, payload_json->'response_status' AS response_status, "
+                "LEFT(payload_json->>'assertion_detail', 2000) AS assertion_detail, "
+                "LEFT(payload_json->>'failure_reason', 2000) AS failure_reason "
+                "FROM executions WHERE project_id=? AND test_case_id=ANY(?) "
+                "ORDER BY test_case_id, created_at DESC, id DESC",
+                (project_id, wanted),
+            ).fetchall()
+        return {
+            row["test_case_id"]: {
+                "status": row["status"],
+                "response_status": row["response_status"] if isinstance(row["response_status"], int) else None,
+                "assertion_detail": row["assertion_detail"] or "",
+                "failure_reason": row["failure_reason"] or "",
+                "created_at": row["created_at"],
+            }
+            for row in rows if row["status"]
+        }
+
     def get_collection(self, project_id: str, collection_id: str) -> dict | None:
         """Return one collection and its saved requests, scoped to its project."""
         return next(
@@ -1989,6 +2231,28 @@ class Database:
                 connection,
                 "UPDATE collections SET auth_json=?,updated_at=? WHERE id=? AND project_id=?",
                 (self._encode(auth), _now(), collection_id, project_id),
+            ).rowcount
+            if not updated:
+                return None
+            _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (_now(), project_id))
+        return self.get_collection(project_id, collection_id)
+
+    def update_collection_scripts(self, project_id: str, collection_id: str, scripts: dict) -> dict | None:
+        """Replace the scripts that run around every request of a collection.
+
+        Args:
+            project_id (str): Owning project.
+            collection_id (str): Collection to update.
+            scripts (dict): ``pre_request`` and ``post_response`` strings.
+
+        Returns:
+            dict | None: The updated collection, or None when it does not exist.
+        """
+        with self.session() as connection:
+            updated = _execute(
+                connection,
+                "UPDATE collections SET scripts_json=?,updated_at=? WHERE id=? AND project_id=?",
+                (self._encode(scripts), _now(), collection_id, project_id),
             ).rowcount
             if not updated:
                 return None
@@ -2054,29 +2318,77 @@ class Database:
             _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
         return item
 
-    def import_requests(self, project_id: str, collection_id: str, requests_data: list[dict]) -> list[dict] | None:
-        """Persist a reviewed endpoint batch atomically.
+    def import_requests(
+        self, project_id: str, collection_id: str, requests_data: list[dict],
+        variables: list[dict] | None = None, collection_auth: dict | None = None,
+        collection_scripts: dict | None = None,
+    ) -> dict | None:
+        """Persist a reviewed endpoint batch with its folders, variables and auth atomically.
+
+        Requests with a ``folder_path`` go into the destination folder of that
+        name, which is reused when it exists (case-insensitive) or created.
+        Imported variables are added only for keys the collection does not have,
+        and collection auth and scripts are set only while the collection has none.
 
         Args:
             project_id (str): Owning project identifier.
             collection_id (str): Destination collection identifier.
             requests_data (list[dict]): Reviewed normalized endpoint records.
+            variables (list[dict] | None): Collection variable rows from the source.
+            collection_auth (dict | None): Collection auth from the source.
+            collection_scripts (dict | None): Collection scripts from the source.
 
         Returns:
-            list[dict] | None: Imported request records, or None if collection is missing.
+            dict | None: ``imported`` requests plus folder, variable and auth
+            counts, or None if the collection is missing.
 
         Raises:
             ValueError: If a request ID already exists in another import/destination.
         """
         saved = []
+        result = {"imported": saved, "folders_created": 0, "folders_reused": 0,
+                  "variables_added": [], "variables_kept": [], "auth_applied": False,
+                  "scripts_applied": False}
         with self.session() as connection:
             collection = _execute(
                 connection,
-                "SELECT id FROM collections WHERE id=? AND project_id=?",
+                "SELECT id,variables_json,auth_json,scripts_json FROM collections WHERE id=? AND project_id=?",
                 (collection_id, project_id),
             ).fetchone()
             if not collection:
                 return None
+            now = _now()
+            folder_ids: dict[str, str] = {}
+            existing_folders = {
+                str(row["name"]).strip().lower(): str(row["id"]) for row in _execute(
+                    connection, "SELECT id,name FROM collection_folders WHERE collection_id=? AND project_id=?",
+                    (collection_id, project_id),
+                ).fetchall()
+            }
+            for request in requests_data:
+                path = str(request.get("folder_path") or "").strip()
+                if not path or path in folder_ids:
+                    continue
+                found = existing_folders.get(path.lower())
+                if found:
+                    folder_ids[path] = found
+                    result["folders_reused"] += 1
+                    continue
+                folder_id = str(uuid.uuid4())
+                folder_ordinal = _execute(
+                    connection,
+                    "SELECT COALESCE(MAX(ordinal)+1,0) AS ordinal FROM collection_folders WHERE collection_id=?",
+                    (collection_id,),
+                ).fetchone()["ordinal"]
+                _execute(
+                    connection,
+                    "INSERT INTO collection_folders(id,project_id,collection_id,name,ordinal,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (folder_id, project_id, collection_id, path, folder_ordinal, now, now),
+                )
+                folder_ids[path] = folder_id
+                existing_folders[path.lower()] = folder_id
+                result["folders_created"] += 1
             ordinal = _execute(
                 connection,
                 "SELECT COALESCE(MAX(ordinal)+1,0) AS ordinal FROM endpoints WHERE collection_id=?",
@@ -2094,21 +2406,63 @@ class Database:
                     if existing["project_id"] != project_id or existing["collection_id"] != collection_id:
                         raise ValueError("An imported request ID already belongs to another saved collection.")
                     raise ValueError("An imported request ID already exists in the destination collection.")
+                folder_id = folder_ids.get(str(item.pop("folder_path", "") or "").strip())
                 item["collection_id"] = collection_id
+                item["folder_id"] = folder_id
                 item["include_for_generation"] = False
                 item["include"] = False
                 item["order"] = ordinal + offset
                 _execute(
                     connection,
-                    "INSERT INTO endpoints(id,project_id,collection_id,ordinal,payload_json) VALUES(?,?,?,?,?)",
-                    (item["id"], project_id, collection_id, ordinal + offset, self._encode(item)),
+                    "INSERT INTO endpoints(id,project_id,collection_id,folder_id,ordinal,payload_json) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (item["id"], project_id, collection_id, folder_id, ordinal + offset, self._encode(item)),
                 )
                 saved.append(item)
-            if saved:
-                now = _now()
+            current = [row for row in _json_value(collection["variables_json"], []) or [] if isinstance(row, dict)]
+            keys = {str(row.get("key") or "").strip() for row in current}
+            added = []
+            for row in variables or []:
+                key = str(row.get("key") or "").strip() if isinstance(row, dict) else ""
+                if not key:
+                    continue
+                if key in keys:
+                    result["variables_kept"].append(key)
+                    continue
+                keys.add(key)
+                added.append({**row, "key": key})
+                result["variables_added"].append(key)
+            if added:
+                _execute(connection, "UPDATE collections SET variables_json=? WHERE id=?",
+                         (self._encode(current + added), collection_id))
+            current_auth = _json_value(collection["auth_json"], {}) or {}
+            if (collection_auth and collection_auth.get("mode") not in {None, "", "none"}
+                    and str(current_auth.get("mode") or "none") == "none"):
+                _execute(connection, "UPDATE collections SET auth_json=? WHERE id=?",
+                         (self._encode(collection_auth), collection_id))
+                result["auth_applied"] = True
+            current_scripts = _collection_scripts(collection["scripts_json"])
+            incoming_scripts = _collection_scripts(collection_scripts)
+            if (any(incoming_scripts.values())
+                    and not any(value.strip() for value in current_scripts.values())):
+                _execute(connection, "UPDATE collections SET scripts_json=? WHERE id=?",
+                         (self._encode(incoming_scripts), collection_id))
+                result["scripts_applied"] = True
+            if saved or added or result["auth_applied"] or result["scripts_applied"] or result["folders_created"]:
                 _execute(connection, "UPDATE collections SET updated_at=? WHERE id=?", (now, collection_id))
                 _execute(connection, "UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
-        return saved
+        return result
+
+    def endpoint_collection_ids(self, project_id: str, endpoint_ids: list[str]) -> dict[str, str]:
+        """Return the collection of each saved request, reading only those two columns."""
+        wanted = list(dict.fromkeys(str(value) for value in endpoint_ids if value))
+        if not wanted:
+            return {}
+        with self.session() as connection:
+            rows = _execute(connection,
+                "SELECT id,collection_id FROM endpoints WHERE project_id=? AND id=ANY(?)",
+                (project_id, wanted)).fetchall()
+        return {str(row["id"]): str(row["collection_id"]) for row in rows if row["collection_id"]}
 
     def update_request(self, project_id: str, request_id: str, updates: dict) -> dict | None:
         """Merge request fields while keeping the request's collection membership."""
@@ -2381,6 +2735,7 @@ class Database:
                 except (TypeError, json.JSONDecodeError):
                     collection["auth"] = {"mode": "none"}
                     collection.pop("auth_json", None)
+                collection["scripts"] = _collection_scripts(collection.pop("scripts_json", None))
                 collection["folders"] = [
                     dict(folder_row)
                     for folder_row in _execute(
@@ -4940,6 +5295,149 @@ class Database:
                 connection,
                 "DELETE FROM endpoint_responses WHERE id=? AND endpoint_id=? AND project_id=?",
                 (response_id, endpoint_id, project_id),
+            )
+            return cur.rowcount > 0
+
+    # --- Collection runner history ---
+
+    COLLECTION_RUNS_KEPT = 200
+    _COLLECTION_RUN_LIST_COLUMNS = (
+        "id,project_id,ordinal,collection_id,folder_id,name,status,message,started_at,finished_at,"
+        "duration_ms,summary_json,created_by,created_at"
+    )
+
+    def _decode_collection_run(self, row, full: bool) -> dict:
+        """Return a collection_runs row as API data.
+
+        Args:
+            row: The database row.
+            full: Include ``config`` and ``results``.
+
+        Returns:
+            dict: The run; list rows leave out config and results.
+        """
+        run = {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "collection_id": row["collection_id"],
+            "folder_id": row["folder_id"],
+            "name": row["name"],
+            "status": row["status"],
+            "message": row["message"] or "",
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "duration_ms": row["duration_ms"],
+            "summary": _json_value(row["summary_json"], {}),
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+        }
+        if full:
+            run["config"] = _json_value(row["config_json"], {})
+            run["results"] = _json_value(row["results_json"], [])
+        return run
+
+    def save_collection_run(self, project_id: str, run: dict, created_by: str | None = None) -> dict | None:
+        """Store a finished collection run and keep only the newest runs of the project.
+
+        Args:
+            project_id (str): Owning project.
+            run (dict): Validated run: name, status, message, timestamps,
+                duration, summary, config, results, and the collection and folder ids.
+            created_by (str | None): User who ran it.
+
+        Returns:
+            dict | None: The stored run without config and results, or None
+            when the project does not exist.
+        """
+        run_id = str(uuid.uuid4())
+        now = _now()
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            ordinal = _execute(
+                connection,
+                "SELECT COALESCE(MAX(ordinal),0)+1 AS next FROM collection_runs WHERE project_id=?",
+                (project_id,),
+            ).fetchone()["next"]
+            _execute(
+                connection,
+                "INSERT INTO collection_runs(id,project_id,ordinal,collection_id,folder_id,name,status,message,"
+                "started_at,finished_at,duration_ms,summary_json,config_json,results_json,created_by,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id, project_id, int(ordinal), run.get("collection_id"), run.get("folder_id"),
+                    str(run.get("name") or "Collection run"), run["status"], str(run.get("message") or ""),
+                    run["started_at"], run["finished_at"], float(run.get("duration_ms") or 0),
+                    self._encode(run.get("summary") or {}), self._encode(run.get("config") or {}),
+                    self._encode(run.get("results") or []), created_by, now,
+                ),
+            )
+            _execute(
+                connection,
+                "DELETE FROM collection_runs WHERE project_id=? AND id NOT IN ("
+                "SELECT id FROM collection_runs WHERE project_id=? ORDER BY ordinal DESC, id DESC LIMIT ?)",
+                (project_id, project_id, self.COLLECTION_RUNS_KEPT),
+            )
+            row = _execute(
+                connection,
+                f"SELECT {self._COLLECTION_RUN_LIST_COLUMNS} FROM collection_runs WHERE id=?",
+                (run_id,),
+            ).fetchone()
+        return self._decode_collection_run(row, full=False)
+
+    def list_collection_runs(self, project_id: str, limit: int = 50, cursor: str | None = None) -> dict | None:
+        """Return one page of a project's collection runs, newest first, without results.
+
+        Args:
+            project_id (str): Owning project.
+            limit (int): Page size, 1 to 200.
+            cursor (str | None): ``next_cursor`` of the previous page.
+
+        Returns:
+            dict | None: ``runs`` and ``next_cursor``, or None for an unknown project.
+
+        Raises:
+            InvalidCursorError: When ``cursor`` is malformed.
+        """
+        limit = max(1, min(int(limit), self.COLLECTION_RUNS_KEPT))
+        after = decode_list_cursor(cursor) if cursor else None
+        with self.session() as connection:
+            if not _execute(connection, "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                return None
+            where = "project_id=?"
+            params: list[object] = [project_id]
+            if after:
+                where += " AND (ordinal,id) < (?,?)"
+                params.extend(after)
+            rows = _execute(
+                connection,
+                f"SELECT {self._COLLECTION_RUN_LIST_COLUMNS} FROM collection_runs WHERE {where} "
+                "ORDER BY ordinal DESC, id DESC LIMIT ?",
+                [*params, limit + 1],
+            ).fetchall()
+        next_cursor = None
+        if len(rows) > limit:
+            rows = rows[:limit]
+            next_cursor = encode_list_cursor(rows[-1]["ordinal"], rows[-1]["id"])
+        return {"runs": [self._decode_collection_run(row, full=False) for row in rows], "next_cursor": next_cursor}
+
+    def get_collection_run(self, project_id: str, run_id: str) -> dict | None:
+        """Return one collection run with its config and results, or None."""
+        with self.session() as connection:
+            row = _execute(
+                connection,
+                "SELECT * FROM collection_runs WHERE id=? AND project_id=?",
+                (run_id, project_id),
+            ).fetchone()
+        return self._decode_collection_run(row, full=True) if row else None
+
+    def delete_collection_run(self, project_id: str, run_id: str) -> bool:
+        """Delete one collection run; return whether it existed."""
+        with self.session() as connection:
+            cur = _execute(
+                connection,
+                "DELETE FROM collection_runs WHERE id=? AND project_id=?",
+                (run_id, project_id),
             )
             return cur.rowcount > 0
 

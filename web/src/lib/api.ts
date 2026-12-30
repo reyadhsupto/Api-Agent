@@ -190,21 +190,78 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
  *
  * @param endpoint - Path that streams a file, such as the CSV export.
  * @param fallbackName - Filename used when Content-Disposition is missing.
+ * @param body - Optional JSON body; when given the file is requested with POST.
  * @returns The blob and the filename to give the download anchor.
  */
 export async function apiDownload(
   endpoint: string,
   fallbackName: string,
+  body?: unknown,
 ): Promise<{ blob: Blob; filename: string }> {
-  const response = await fetch(endpoint, { cache: 'no-store' });
+  const response = await fetch(endpoint, body === undefined ? { cache: 'no-store' } : {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
   if (!response.ok) {
     const text = await response.text();
     if (response.status === 401) redirectToLogin('downloading the requested file');
-    throw new ApiError(response.status, text || 'Download failed (' + response.status + ')', text);
+    let detail: unknown = text;
+    try {
+      detail = readField(JSON.parse(text), 'detail') ?? text;
+    } catch {
+      // Plain-text error body.
+    }
+    throw new ApiError(
+      response.status,
+      messageFromDetail(detail) || text || 'Download failed (' + response.status + ')',
+      detail,
+    );
   }
   const disposition = response.headers.get('content-disposition') || '';
   const match = /filename="?([^";]+)"?/i.exec(disposition);
   return { blob: await response.blob(), filename: match ? match[1] : fallbackName };
+}
+
+/** Most pages fetchAllPages follows before it gives up. */
+export const MAX_LIST_PAGES = 1000;
+
+/**
+ * Load every row of a paged list by following its `next_cursor`.
+ *
+ * The server answers each page with `{ [key]: T[], next_cursor }`, where
+ * `next_cursor` is null on the last page. A repeated cursor, or more than
+ * MAX_LIST_PAGES pages, stops with an error so a server bug cannot loop.
+ *
+ * @param path - List path, with or without its own query string.
+ * @param key - Response field that holds the rows, such as `test_cases`.
+ * @param pageSize - Rows asked for per page; the server allows up to 5000.
+ * @param options - Request options passed to each page request.
+ * @returns All rows, in server order.
+ */
+export async function fetchAllPages<T>(
+  path: string,
+  key: string,
+  pageSize = 1000,
+  options: Omit<RequestOptions, 'method' | 'body'> = {},
+): Promise<T[]> {
+  const base = path + (path.includes('?') ? (/[?&]$/.test(path) ? '' : '&') : '?') + 'limit=' + pageSize;
+  const rows: T[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+    const endpoint: string = cursor ? base + '&cursor=' + encodeURIComponent(cursor) : base;
+    const response: Record<string, unknown> = await apiRequest<Record<string, unknown>>(endpoint, { ...options, method: 'GET' });
+    const pageRows = response?.[key];
+    if (Array.isArray(pageRows)) rows.push(...(pageRows as T[]));
+    const next = typeof response?.next_cursor === 'string' && response.next_cursor ? response.next_cursor : null;
+    if (!next) return rows;
+    if (seen.has(next)) throw new ApiError(0, 'The server repeated a page cursor while loading ' + key + '.');
+    seen.add(next);
+    cursor = next;
+  }
+  throw new ApiError(0, 'Stopped loading ' + key + ' after ' + MAX_LIST_PAGES + ' pages.');
 }
 
 /** Convenience wrappers around apiRequest. */

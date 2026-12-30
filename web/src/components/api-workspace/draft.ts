@@ -1,8 +1,8 @@
-import { emptyAssertions } from '@/components/ui/AssertionsEditor';
+import { normalizeAssertionGroups } from '@/components/ui/AssertionsEditor';
 import { interpolateValue, resolveProjectVariables } from '@/lib/http-client';
 import type {
   ApiRequest, Assertions, CollectionAuth, HttpMethod, HttpResult, Project, RequestAuth, RequestBodyField,
-  RequestBodyType, SavedRequest, ValueRow, VariableType,
+  RequestBodyType, SavedRequest, ScriptRun, ValueRow, VariableType,
 } from '@/types/api';
 
 export const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
@@ -67,7 +67,13 @@ export interface Draft {
   apiKeyHeader: string;
   apiKey: string;
   assertions: Assertions;
+  /** Script run before the request is sent. */
+  preRequestScript: string;
+  /** Script run after the response arrives. */
+  postResponseScript: string;
   response?: HttpResult;
+  /** Tests, console output and errors from the last send's scripts. */
+  scriptRun?: ScriptRun;
   /** Message of the last failed send, shown in the response pane. */
   error?: string;
   baseline: string;
@@ -80,7 +86,16 @@ export interface ContractDependency {
   from: string;
   to: string;
   cyclic?: boolean;
-  evidence: Array<{ response_field?: string; request_field?: string; field_name?: string }>;
+  evidence: Array<{
+    response_field?: string;
+    request_field?: string;
+    field_name?: string;
+    /** "script" when a saved post-response script stores the value as a variable. */
+    via?: 'script';
+    scope?: string;
+    locations?: string[];
+    transform?: string;
+  }>;
 }
 
 /** One executable multi-request path from a contract dependency graph. */
@@ -164,18 +179,7 @@ export function bodyText(body: unknown): string {
 
 /** Normalise assertions read from storage into the repeatable editor shape. */
 export function normalizeAssertions(source: Assertions | undefined): Assertions {
-  const base = emptyAssertions();
-  if (!source) return base;
-  (Object.keys(base) as Array<keyof Assertions>).forEach((type) => {
-    const group = source[type];
-    if (!Array.isArray(group)) return;
-    base[type] = group.map((item) => ({
-      ...item,
-      id: item.id || newId(),
-      enabled: item.enabled !== false,
-    }));
-  });
-  return base;
+  return normalizeAssertionGroups(source);
 }
 
 /**
@@ -200,6 +204,8 @@ export function signatureOf(draft: Draft): string {
     apiKeyHeader: draft.apiKeyHeader,
     apiKey: draft.apiKey,
     assertions: draft.assertions,
+    preRequestScript: draft.preRequestScript.trim(),
+    postResponseScript: draft.postResponseScript.trim(),
   });
 }
 
@@ -330,6 +336,8 @@ export function newDraft(saved?: SavedRequest, collectionId?: string, folderId?:
     apiKeyHeader: String(saved?.auth?.apiKeyHeader || 'X-API-Key'),
     apiKey: String(saved?.auth?.apiKey || ''),
     assertions: normalizeAssertions(saved?.assertions),
+    preRequestScript: String(saved?.scripts?.pre_request || ''),
+    postResponseScript: String(saved?.scripts?.post_response || ''),
     response: undefined,
     baseline: '',
     dirty: false,
@@ -378,6 +386,8 @@ export interface StoredTab {
   authType: RequestAuth['mode'];
   apiKeyHeader: string;
   assertions: Assertions;
+  preRequestScript?: string;
+  postResponseScript?: string;
   /** The tab held credentials that were not saved to its request. */
   authEdited: boolean;
 }
@@ -415,6 +425,8 @@ export function toStoredTab(draft: Draft, saved?: SavedRequest): StoredTab {
     authType: draft.authType,
     apiKeyHeader: draft.apiKeyHeader,
     assertions: draft.assertions,
+    preRequestScript: draft.preRequestScript,
+    postResponseScript: draft.postResponseScript,
     authEdited: hasUnsavedCredentials(draft, saved),
   };
 }
@@ -448,6 +460,8 @@ export function fromStoredTab(stored: StoredTab, saved?: SavedRequest): { draft:
     authType: stored.authType || 'inherit',
     apiKeyHeader: stored.apiKeyHeader || 'X-API-Key',
     assertions: normalizeAssertions(stored.assertions),
+    preRequestScript: typeof stored.preRequestScript === 'string' ? stored.preRequestScript : base.preRequestScript,
+    postResponseScript: typeof stored.postResponseScript === 'string' ? stored.postResponseScript : base.postResponseScript,
     token: keepSavedAuth ? base.token : '',
     username: keepSavedAuth ? base.username : '',
     password: keepSavedAuth ? base.password : '',

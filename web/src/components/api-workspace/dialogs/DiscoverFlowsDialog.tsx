@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 
+import TestCollectionPicker, { type TestCollection, useTestCollections } from '@/components/test-cases/TestCollectionPicker';
 import { Badge, Button, Checkbox, Field, Modal, Notice, Select, Textarea } from '@/components/ui/primitives';
 import { LLM_TIMEOUT_MS, api } from '@/lib/api';
 import type { SavedRequest } from '@/types/api';
@@ -38,16 +39,18 @@ export default function DiscoverFlowsDialog({
   sources: ContractSource[];
   requests: SavedRequest[];
   runTask: <T>(label: string, task: () => Promise<T>) => Promise<T>;
-  /** Called with the number of generated flows once they are saved. */
-  onGenerated: (count: number) => Promise<void>;
+  /** Called with the number of generated flows, and the collection they went to, once they are saved. */
+  onGenerated: (count: number, collection: TestCollection | null) => Promise<void>;
   onError: (reason: unknown) => void;
 }) {
   const [sourceId, setSourceId] = useState('');
   const [result, setResult] = useState<ContractDiscovery | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [requirements, setRequirements] = useState('');
+  const [testCollection, setTestCollection] = useState<TestCollection | null>(null);
   const [busy, setBusy] = useState(false);
   const [wasOpen, setWasOpen] = useState(false);
+  const testCollections = useTestCollections(projectId, open);
 
   // Start fresh each time the dialog opens, not when the project refreshes.
   if (open !== wasOpen) {
@@ -57,6 +60,7 @@ export default function DiscoverFlowsDialog({
       setResult(null);
       setSelected(new Set());
       setRequirements('');
+      setTestCollection(null);
     }
   }
 
@@ -97,10 +101,11 @@ export default function DiscoverFlowsDialog({
           source_id: sourceId,
           candidate_ids: Array.from(selected),
           business_requirements: requirements.trim() || null,
+          test_collection_id: testCollection?.id || null,
         },
         { timeoutMs: LLM_TIMEOUT_MS },
       ));
-      await onGenerated(created.test_cases?.length || 0);
+      await onGenerated(created.test_cases?.length || 0, testCollection);
     } catch (reason) {
       onError(reason);
     } finally {
@@ -152,7 +157,7 @@ export default function DiscoverFlowsDialog({
       </div>
 
       {busy && !result ? (
-        <p className="mt-3 text-caption text-text-dim" role="status">Comparing response fields with later request parameters…</p>
+        <p className="mt-3 text-caption text-text-dim" role="status">Comparing response fields and saved scripts with later requests…</p>
       ) : null}
 
       {result ? (
@@ -171,7 +176,9 @@ export default function DiscoverFlowsDialog({
                     {' → '}
                     <span className="font-semibold">{describe(edge.to)}</span>
                     <span className="ml-1 text-text-mute">
-                      {edge.evidence.map((item) => `${item.response_field || item.field_name || 'response'} → ${item.request_field || 'request'}`).join(', ')}
+                      {edge.evidence.map((item) => (item.via === 'script'
+                        ? `${item.response_field || 'response'} → {{${item.field_name || 'variable'}}} (saved by script)`
+                        : `${item.response_field || item.field_name || 'response'} → ${item.request_field || 'request'}`)).join(', ')}
                       {edge.cyclic ? ' · cycle edge' : ''}
                     </span>
                   </li>
@@ -179,7 +186,7 @@ export default function DiscoverFlowsDialog({
               </ul>
             </details>
           ) : (
-            <Notice tone="info">No response-to-request field dependencies were found for this contract.</Notice>
+            <Notice tone="info">No dependencies were found: no response field matches a later request field, and no saved post-response script stores a value that a later request uses as a {'{{variable}}'}.</Notice>
           )}
 
           {result.candidate_flows.length ? (
@@ -216,6 +223,22 @@ export default function DiscoverFlowsDialog({
               onChange={(event) => setRequirements(event.target.value)}
             />
           </Field>
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="discover-test-collection" className="text-micro font-semibold uppercase tracking-eyebrow text-text-mute">
+              Save flows to collection
+            </label>
+            <TestCollectionPicker
+              id="discover-test-collection"
+              projectId={projectId}
+              value={testCollection?.id || ''}
+              collections={testCollections.collections}
+              loadError={testCollections.error}
+              disabled={busy}
+              onChange={(_, collection) => setTestCollection(collection)}
+              hint={testCollection ? 'Flows are saved in ' + testCollection.name + '.' : 'Flows are saved without a collection.'}
+            />
+          </div>
         </div>
       ) : null}
     </Modal>

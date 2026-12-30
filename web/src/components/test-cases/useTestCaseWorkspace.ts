@@ -1,5 +1,6 @@
 'use client';
 
+import { isHistoricalCase as isOlderCopy, latestRevisionByScope, revisionScope } from '@/lib/caseGroups';
 import type { CascadeTarget } from '@/lib/cascadeDelete';
 import type { Project, TestCase, TestCaseRevision } from '@/types/api';
 
@@ -28,10 +29,10 @@ export interface WorkspaceInputs {
   onlyIds: Set<string> | null;
 }
 
-const CASE_CODE = /^([A-Z0-9]{1,6}_TC_\d+)\b[\s:·\-–—]*(.*)$/;
+const CASE_CODE = /^([A-Z0-9]{1,6}(?:_TC)?_\d+)\b[\s:·\-–—]*(.*)$/;
 
 /**
- * Split a generated case name into its `ABC_TC_001` code and the readable title.
+ * Split a case name into its visible project code and readable title.
  *
  * @param name - Stored case name.
  * @returns Code (empty when the name has none) and title.
@@ -145,20 +146,8 @@ export function useTestCaseWorkspace({ project, generated, statuses, filters, te
 
   const orderedRevisions = [...revisions].sort((left, right) => Number(left.ordinal || 0) - Number(right.ordinal || 0));
 
-  /** Revisions are tracked per project, general collection, or test collection. */
-  const revisionGroupKey = (item: TestCase): string => {
-    if (item.case_kind === 'general') return 'general:' + (item.case_collection_id || '__general_scenarios__');
-    if (item.test_collection_id) return 'test:' + item.test_collection_id;
-    return 'project';
-  };
-
-  const latestRevisionByGroup = new Map<string, string>();
-  orderedRevisions.forEach((revision) => {
-    const memberIds = new Set((revision.case_ids || []).map(String));
-    cases.filter((item) => memberIds.has(item.id)).forEach((item) => {
-      latestRevisionByGroup.set(revisionGroupKey(item), revision.id);
-    });
-  });
+  // Revisions are tracked per project, general collection, or test collection.
+  const latestRevisionByGroup = latestRevisionByScope(cases, revisions);
 
   const collectionCases = cases.filter(matchesCollection);
   const latestRevision = [...orderedRevisions].reverse().find((revision) => (
@@ -168,7 +157,7 @@ export function useTestCaseWorkspace({ project, generated, statuses, filters, te
   /** Whether a case passes the revision filter. */
   const matchesRevision = (item: TestCase): boolean => {
     if (rev === 'latest') {
-      const isLatestSnapshot = item.revision_id && latestRevisionByGroup.get(revisionGroupKey(item)) === item.revision_id;
+      const isLatestSnapshot = item.revision_id && latestRevisionByGroup.get(revisionScope(item)) === item.revision_id;
       return Boolean(isLatestSnapshot || !item.revision_id);
     }
     if (rev === 'unversioned') return !item.revision_id;
@@ -210,9 +199,7 @@ export function useTestCaseWorkspace({ project, generated, statuses, filters, te
   })();
 
   /** A case held in an older revision of its group, which is read-only. */
-  const isHistoricalCase = (item: TestCase): boolean => Boolean(
-    item.revision_id && latestRevisionByGroup.get(revisionGroupKey(item)) !== item.revision_id,
-  );
+  const isHistoricalCase = (item: TestCase): boolean => isOlderCopy(item, latestRevisionByGroup);
 
   // The revision or collection picked in the filters can be deleted with its cases.
   const filteredRevision = revisions.find((revision) => revision.id === rev);

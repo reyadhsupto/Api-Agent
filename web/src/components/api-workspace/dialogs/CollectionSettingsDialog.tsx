@@ -4,16 +4,18 @@ import React, { useState } from 'react';
 
 import { Button, Input, Modal, Notice, Select, Tabs } from '@/components/ui/primitives';
 import VariableInput from '@/components/ui/VariableInput';
-import type { Collection, CollectionAuth, Project } from '@/types/api';
+import type { Collection, CollectionAuth, Project, RequestScripts } from '@/types/api';
 
 import { AUTH_LABELS, variableRows, type Row } from '../draft';
 import RowEditor, { type VariableSaver } from '../RowEditor';
+import ScriptEditor from '../ScriptEditor';
 import { reasonText } from './NameDialog';
 
 /** Settings of one collection as edited in the dialog. */
 interface SettingsForm {
   rows: Row[];
   auth: CollectionAuth;
+  scripts: { pre_request: string; post_response: string };
 }
 
 /** Load a collection's variables and auth into the form. */
@@ -21,6 +23,10 @@ function formFor(collection: Collection): SettingsForm {
   return {
     rows: variableRows(collection.variables),
     auth: { mode: collection.auth?.mode || 'none', ...collection.auth },
+    scripts: {
+      pre_request: String(collection.scripts?.pre_request || ''),
+      post_response: String(collection.scripts?.post_response || ''),
+    },
   };
 }
 
@@ -37,8 +43,9 @@ function cleanAuth(auth: CollectionAuth): CollectionAuth {
 }
 
 /**
- * Edit one collection's {{variable}} defaults and the auth its requests
- * inherit, in two tabs saved together.
+ * Edit one collection's {{variable}} defaults, the auth its requests
+ * inherit, and the scripts that run around each of its requests, in tabs
+ * saved together.
  *
  * @param props - The collection being edited (or null when closed), project, and save handlers that throw on failure.
  * @returns Dialog element, or nothing while closed.
@@ -50,19 +57,21 @@ export default function CollectionSettingsDialog({
   onSaved,
   onSaveVariables,
   onSaveAuth,
+  onSaveScripts,
   onClose,
 }: {
   collection: Collection | null;
-  initialTab?: 'variables' | 'auth';
+  initialTab?: 'variables' | 'auth' | 'scripts';
   project: Project;
   onSaved: VariableSaver;
   onSaveVariables: (collectionId: string, rows: Row[]) => Promise<void>;
   onSaveAuth: (collectionId: string, auth: CollectionAuth) => Promise<void>;
+  onSaveScripts: (collectionId: string, scripts: RequestScripts) => Promise<void>;
   onClose: () => void;
 }) {
   const [shownFor, setShownFor] = useState<string | null>(null);
   const [tab, setTab] = useState<string>(initialTab);
-  const [form, setForm] = useState<SettingsForm>({ rows: [], auth: { mode: 'none' } });
+  const [form, setForm] = useState<SettingsForm>({ rows: [], auth: { mode: 'none' }, scripts: { pre_request: '', post_response: '' } });
   const [initial, setInitial] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -74,7 +83,7 @@ export default function CollectionSettingsDialog({
     if (collection) {
       const loaded = formFor(collection);
       setForm(loaded);
-      setInitial(JSON.stringify({ rows: loaded.rows.filter((row) => row.key.trim()), auth: cleanAuth(loaded.auth) }));
+      setInitial(JSON.stringify({ rows: loaded.rows.filter((row) => row.key.trim()), auth: cleanAuth(loaded.auth), scripts: loaded.scripts }));
       setTab(initialTab);
       setError(null);
     }
@@ -82,9 +91,11 @@ export default function CollectionSettingsDialog({
 
   const rows = form.rows.filter((row) => row.key.trim());
   const auth = cleanAuth(form.auth);
-  const before = initial ? JSON.parse(initial) as { rows: Row[]; auth: CollectionAuth } : null;
+  const before = initial ? JSON.parse(initial) as { rows: Row[]; auth: CollectionAuth; scripts: SettingsForm['scripts'] } : null;
   const varsChanged = Boolean(before) && JSON.stringify(rows) !== JSON.stringify(before?.rows);
   const authChanged = Boolean(before) && JSON.stringify(auth) !== JSON.stringify(before?.auth);
+  const scriptsChanged = Boolean(before) && JSON.stringify(form.scripts) !== JSON.stringify(before?.scripts);
+  const scriptCount = [form.scripts.pre_request, form.scripts.post_response].filter((code) => code.trim()).length;
 
   /** Save whichever parts changed. */
   const save = async () => {
@@ -94,6 +105,7 @@ export default function CollectionSettingsDialog({
     try {
       if (varsChanged) await onSaveVariables(collection.id, rows);
       if (authChanged) await onSaveAuth(collection.id, auth);
+      if (scriptsChanged) await onSaveScripts(collection.id, form.scripts);
       onClose();
     } catch (reason) {
       setError(reasonText(reason));
@@ -115,7 +127,7 @@ export default function CollectionSettingsDialog({
       footer={(
         <>
           <Button disabled={busy} onClick={onClose}>Cancel</Button>
-          <Button tone="primary" icon="save" loading={busy} disabled={busy || (!varsChanged && !authChanged)} onClick={() => void save()}>
+          <Button tone="primary" icon="save" loading={busy} disabled={busy || (!varsChanged && !authChanged && !scriptsChanged)} onClick={() => void save()}>
             Save changes
           </Button>
         </>
@@ -128,6 +140,7 @@ export default function CollectionSettingsDialog({
         tabs={[
           { id: 'variables', label: 'Variables', badge: rows.length || undefined },
           { id: 'auth', label: 'Auth', badge: form.auth.mode === 'none' ? undefined : AUTH_LABELS[form.auth.mode] },
+          { id: 'scripts', label: 'Scripts', badge: scriptCount || undefined },
         ]}
       />
       {tab === 'variables' ? (
@@ -140,6 +153,17 @@ export default function CollectionSettingsDialog({
             valuePlaceholder="Value"
           />
         </div>
+      ) : tab === 'scripts' ? (
+        <ScriptEditor
+          preRequest={form.scripts.pre_request}
+          postResponse={form.scripts.post_response}
+          rows={14}
+          onChange={(phase, value) => setForm((current) => ({
+            ...current,
+            scripts: { ...current.scripts, [phase === 'pre' ? 'pre_request' : 'post_response']: value },
+          }))}
+          note="Runs before or after every request in this collection, ahead of the request's own script."
+        />
       ) : (
         <div className="flex max-w-2xl flex-col gap-2">
           <p className="text-caption text-text-mute">Requests whose auth is set to Inherit use this at send time.</p>

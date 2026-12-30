@@ -17,11 +17,33 @@ import json
 import requests
 
 from app.quota import consume_llm_call
+from app.script_facts import prompt_script_summary, saved_variable_names
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 
 logger = logging.getLogger(__name__)
 LLM_HTTP_TIMEOUT_SECONDS = 20 * 60
+
+
+MANUAL_TEXT_FIELDS = ("expected_result", "test_data")
+
+
+def _normalize_manual_fields(case: dict) -> None:
+    """Keep a general case's expected_result and test_data as trimmed strings.
+
+    Missing values become empty strings; lists become one line per item and
+    other values are JSON-encoded, so a model's structured answer still reads.
+    """
+    for key in MANUAL_TEXT_FIELDS:
+        value = case.get(key)
+        if value is None:
+            case[key] = ""
+        elif isinstance(value, list):
+            case[key] = "\n".join(str(item).strip() for item in value if str(item).strip())
+        elif not isinstance(value, str):
+            case[key] = json.dumps(value, ensure_ascii=False)
+        else:
+            case[key] = value.strip()
 
 
 _STRICT_JSON_INSTRUCTION = (
@@ -82,8 +104,10 @@ def generate_general_test_cases(
         "Create general software test scenarios from the business requirements only. "
         "These are manual scenarios and must not contain HTTP requests, endpoints, assertions, "
         "response mappings, or executable API data. Each case needs name, type, description, "
-        "ordered manual_steps as an array of concise human-readable strings, technique_tags, "
-        "and requirement_refs. Keep each independent scenario separate: distinct input values, "
+        "ordered manual_steps as an array of concise human-readable strings, expected_result (the "
+        "observable outcome that makes the scenario pass, as a short string), test_data (the input "
+        "values the tester uses, as a short string, or an empty string when none are needed), "
+        "technique_tags, and requirement_refs. Keep each independent scenario separate: distinct input values, "
         "boundaries, outcomes, and requirement behaviors must not be combined into one case. "
         "Return a JSON object with test_cases and clarification_questions. Ask concise questions "
         "when requirements are ambiguous; otherwise use an empty clarification_questions array. "
@@ -103,6 +127,7 @@ def generate_general_test_cases(
         if not isinstance(steps, list) or not steps or any(not isinstance(step, str) or not step.strip() for step in steps):
             raise ValueError("Each general scenario needs one or more human-readable manual_steps.")
         case["manual_steps"] = [step.strip() for step in steps]
+        _normalize_manual_fields(case)
         case.pop("steps", None)
         case.pop("request", None)
         case.pop("assertions", None)
@@ -126,7 +151,7 @@ def refine_generated_cases(
         "Return a complete refined case set in the same order. For each revised case, copy its input id into source_case_id; set source_case_id null for newly added cases. Preserve each original case kind and structure. "
         "Keep independent scenarios separate; never combine distinct input values, branches, or expected outcomes into one test case. Preserve technique_tags and requirement_refs unless the clarification changes their meaning. "
         "Ask additional clarification_questions only if important ambiguity remains; otherwise return an empty array. "
-        "For general cases, retain manual_steps and omit request/assertion/mapping data. For API cases, "
+        "For general cases, retain manual_steps, expected_result and test_data and omit request/assertion/mapping data. For API cases, "
         "retain executable request or flow structure. Return JSON with test_cases, clarification_questions, "
         "and coverage_summary (requirements and unsupported_coverage); report remaining gaps honestly. "
         f"{_STRICT_JSON_INSTRUCTION}\nOriginal cases:\n{json.dumps(cases, ensure_ascii=False)}\n"
@@ -143,6 +168,10 @@ def refine_generated_cases(
             if original.get("case_kind") == "general" or case.get("case_kind") == "general" or "manual_steps" in case:
                 case["case_kind"] = "general"
                 case["manual_steps"] = case.get("manual_steps") or case.get("steps") or original.get("manual_steps", [])
+                for key in MANUAL_TEXT_FIELDS:
+                    if key not in case and isinstance(original, dict) and key in original:
+                        case[key] = original[key]
+                _normalize_manual_fields(case)
                 case.pop("steps", None)
                 for key in ("request", "assertions", "variable_mappings", "expected_status", "expected_body_contains", "is_flow"):
                     case.pop(key, None)
@@ -421,6 +450,75 @@ def _example_case_summaries(test_cases: list[dict] | None) -> list[dict]:
     return summaries
 
 
+EXAMPLES_CHAR_BUDGET_DEFAULT = 24000
+EXAMPLES_CHAR_BUDGET_RANGE = (2000, 200000)
+_WARNED_EXAMPLE_BUDGETS: set[str] = set()
+
+
+def examples_char_budget() -> int:
+    """Return how many characters of example cases a generation prompt may hold.
+
+    Read from ``GENERATION_EXAMPLES_CHAR_BUDGET``. Unset, blank, or non-numeric
+    values use the default; other values are clamped to the allowed range,
+    with one warning in the log.
+
+    Returns:
+        int: The character budget for the examples block.
+    """
+    raw = str(os.getenv("GENERATION_EXAMPLES_CHAR_BUDGET") or "").strip().replace("_", "").replace(",", "")
+    if not raw:
+        return EXAMPLES_CHAR_BUDGET_DEFAULT
+    low, high = EXAMPLES_CHAR_BUDGET_RANGE
+    try:
+        value = int(raw)
+    except ValueError:
+        if raw not in _WARNED_EXAMPLE_BUDGETS:
+            _WARNED_EXAMPLE_BUDGETS.add(raw)
+            logger.warning("GENERATION_EXAMPLES_CHAR_BUDGET=%r is not a whole number; using %d.",
+                           raw, EXAMPLES_CHAR_BUDGET_DEFAULT)
+        return EXAMPLES_CHAR_BUDGET_DEFAULT
+    clamped = max(low, min(value, high))
+    if clamped != value and raw not in _WARNED_EXAMPLE_BUDGETS:
+        _WARNED_EXAMPLE_BUDGETS.add(raw)
+        logger.warning("GENERATION_EXAMPLES_CHAR_BUDGET=%d is outside %d to %d; using %d.", value, low, high, clamped)
+    return clamped
+
+
+def _examples_prompt_text(example_test_cases: list[dict] | None, intro: str) -> str:
+    """Write the examples block of a prompt, keeping it within the character budget.
+
+    Examples are kept in the order chosen. When the next one would pass the
+    budget, it and the rest are left out, and the block says how many were used,
+    so choosing a whole collection cannot overflow the model's context.
+
+    Args:
+        example_test_cases: Saved cases chosen as examples.
+        intro: Sentence that introduces the examples.
+
+    Returns:
+        str: The block, or an empty string when there are no examples.
+    """
+    summaries = _example_case_summaries(example_test_cases)
+    if not summaries:
+        return ""
+    budget = examples_char_budget()
+    kept: list[str] = []
+    used = 2  # The enclosing brackets.
+    for summary in summaries:
+        text = json.dumps(summary, ensure_ascii=False, separators=(',', ':'))
+        size = used + len(text) + (1 if kept else 0)  # A comma before every example but the first.
+        if size > budget:
+            break
+        kept.append(text)
+        used = size
+    note = ""
+    if len(kept) < len(summaries):
+        note = (f"(The first {len(kept)} of {len(summaries)} chosen examples are shown; "
+                "the rest were left out to fit the prompt size limit.)\n")
+        logger.info("Generation examples trimmed to %d of %d to fit %d characters.", len(kept), len(summaries), budget)
+    return f"\n{intro}\n{note}[{','.join(kept)}]\n"
+
+
 def _build_prompt(
     parsed_curl: dict | list[dict],
     business_requirements: str | None,
@@ -450,14 +548,19 @@ def _build_prompt(
             summary["source_endpoint_id"] = str(endpoint["id"])
         if endpoint.get("name"):
             summary["name"] = endpoint["name"]
+        script = prompt_script_summary(endpoint)
+        checks = {
+            key: script[key] for key in ("expected_statuses", "checked_fields", "test_names")
+            if script and script.get(key)
+        }
+        if checks:
+            summary["script_checks"] = checks
         endpoint_context.append(summary)
 
-    examples = _example_case_summaries(example_test_cases)
-    examples_text = (
-        "\nExisting test cases to use as examples of scenario style and coverage. "
-        "Generate additional cases for the target request; do not copy or return these examples:\n"
-        f"{json.dumps(examples, ensure_ascii=False, separators=(',', ':'))}\n"
-        if examples else ""
+    examples_text = _examples_prompt_text(
+        example_test_cases,
+        "Existing test cases to use as examples of scenario style and coverage. "
+        "Generate additional cases for the target request; do not copy or return these examples:",
     )
 
     return (
@@ -471,7 +574,10 @@ def _build_prompt(
         f"{_STRICT_JSON_INSTRUCTION}\n"
         "Generate concise cases per endpoint based on distinct requirement behaviors; do not pad the suite with redundant cases or omit any endpoint. When an "
         "endpoint has source_endpoint_id, copy that exact ID into every case for it. Keep the "
-        "request method and URL aligned with the endpoint; vary request data only as needed by the scenario.\n"
+        "request method and URL aligned with the endpoint; vary request data only as needed by the scenario. "
+        "An endpoint's optional script_checks come from its saved post-response script (expected status codes, "
+        "response fields it checks, and its test names); treat them as evidence of the expected successful "
+        "behaviour, not as the only cases to write.\n"
         "For every independent required field, rule, branch, or boundary, create separate cases for distinct conditions and expected outcomes. "
         "A single case must not list multiple alternative values as separate steps. Include additional edge or negative cases only when relevant.\n"
         f"\nEndpoints:\n{json.dumps(endpoint_context, ensure_ascii=False, separators=(',', ':'))}\n"
@@ -551,6 +657,49 @@ def _provider_model(provider: str) -> str:
     return ((os.getenv(variable) or defaults[provider]).strip() if variable else "")
 
 
+def _raise_for_provider_status(response: requests.Response, provider: str, api_key: str) -> None:
+    """Raise for a non-2xx provider response, keeping the provider's own reason.
+
+    ``response.raise_for_status()`` reports only the status and URL. The
+    provider's JSON error message (``error.message``, ``error`` or ``message``)
+    says what was wrong, so it is added, shortened to 300 characters, with the
+    API key removed in case the provider echoed it.
+
+    Args:
+        response: The provider's HTTP response.
+        provider: Provider name, for the message.
+        api_key: The key sent, removed from the message if present.
+
+    Raises:
+        requests.HTTPError: When the status is 4xx or 5xx; ``response`` is kept.
+    """
+    if response.status_code < 400:
+        return
+    reason = ""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            reason = str(error.get("message") or error.get("type") or "")
+        elif error:
+            reason = str(error)
+        reason = reason or str(body.get("message") or body.get("detail") or "")
+    if not reason:
+        reason = (response.text or "").strip()
+    reason = " ".join(reason.split())
+    if api_key:
+        reason = reason.replace(api_key, "[redacted]")
+    if len(reason) > 300:
+        reason = reason[:297] + "..."
+    message = f"{provider} HTTP {response.status_code}"
+    if reason:
+        message += f": {reason}"
+    raise requests.HTTPError(message, response=response)
+
+
 def _openai_compatible_call(
     provider: str, messages: list[dict], api_key: str, max_tokens: int,
 ) -> dict:
@@ -576,12 +725,17 @@ def _openai_compatible_call(
         },
         timeout=LLM_HTTP_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    _raise_for_provider_status(response, provider, api_key)
     payload = response.json()
     choice = payload["choices"][0]
-    content = choice.get("message", {}).get("content")
+    message = choice.get("message") or {}
+    content = message.get("content")
     if not isinstance(content, str) or not content.strip():
-        raise ValueError(f"{provider} returned an empty assistant message.")
+        finish_reason = choice.get("finish_reason")
+        detail = f"finish_reason={finish_reason or 'none'}, max_tokens={max_tokens}"
+        if message.get("reasoning") and finish_reason == "length":
+            detail += "; the model spent the output limit on reasoning"
+        raise ValueError(f"{provider} returned an empty assistant message ({detail}).")
     reported_model = payload.get("model")
     return {
         "content": content.strip(),
@@ -673,7 +827,7 @@ def _anthropic_call(messages: list[dict], api_key: str, max_tokens: int) -> dict
     response = requests.post(
         ANTHROPIC_MESSAGES_URL, headers=headers, json=payload, timeout=LLM_HTTP_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    _raise_for_provider_status(response, "anthropic", api_key)
     body = response.json()
     stop_reason = body.get("stop_reason")
     if stop_reason == "refusal":
@@ -686,7 +840,7 @@ def _anthropic_call(messages: list[dict], api_key: str, max_tokens: int) -> dict
         if isinstance(block, dict) and block.get("type") == "text"
     )
     if not content.strip():
-        raise ValueError("anthropic returned no text content.")
+        raise ValueError(f"anthropic returned no text content (stop_reason={stop_reason or 'none'}, max_tokens={max_tokens}).")
     return {
         "content": content.strip(),
         "provider_metadata": {
@@ -718,7 +872,7 @@ def _call_provider(provider: str, messages: list[dict], api_key: str, max_tokens
             json={"model": model, "prompt": prompt, "temperature": 0.3, "max_tokens": max_tokens},
             timeout=LLM_HTTP_TIMEOUT_SECONDS,
         )
-        response.raise_for_status()
+        _raise_for_provider_status(response, provider, api_key)
         payload = response.json()
         content = payload["generations"][0]["text"] if payload.get("generations") else payload["text"]
     else:
@@ -729,7 +883,7 @@ def _call_provider(provider: str, messages: list[dict], api_key: str, max_tokens
             json={"inputs": prompt, "parameters": {"max_new_tokens": max_tokens, "temperature": 0.3}},
             timeout=LLM_HTTP_TIMEOUT_SECONDS,
         )
-        response.raise_for_status()
+        _raise_for_provider_status(response, provider, api_key)
         payload = response.json()
         content = payload[0]["generated_text"] if isinstance(payload, list) and payload else ""
 
@@ -778,18 +932,18 @@ def _chat_completion(
             raw_response = getattr(response, "text", "") if response is not None else ""
             status = f", HTTP {status_code}" if status_code else ""
             logger.warning(
-                "LLM provider %s failed%s (%s); checking configured fallbacks",
-                provider, status, type(exc).__name__,
+                "LLM provider %s failed%s (%s: %s); checking configured fallbacks",
+                provider, status, type(exc).__name__, str(exc).replace(api_key, "[redacted]")[:400],
             )
             attempts.append({
                 "provider": provider,
                 "model": _provider_model(provider) or None,
                 "status": "failed",
                 "http_status": status_code,
-                "error": str(exc),
+                "error": str(exc).replace(api_key, "[redacted]"),
                 "raw_response": raw_response,
             })
-            errors.append(f"{provider}: {exc}")
+            errors.append(f"{provider}: " + str(exc).replace(api_key, "[redacted]"))
     if errors:
         raise RuntimeError("All configured LLM providers failed. " + " | ".join(errors))
     raise RuntimeError("No LLM providers are configured. Set at least one provider API key in .env.")
@@ -1072,15 +1226,19 @@ def _validate_flow_response(text: str, endpoints: list[dict]) -> list[dict]:
     return _validate_generated_cases(cases)
 
 
-def _flow_endpoint_summary(endpoint: dict, fallback_id: int) -> dict:
+def _flow_endpoint_summary(endpoint: dict, fallback_id: int, shared_names: set[str] | None = None) -> dict:
     """Create compact, non-secret request context for a flow-generation prompt.
 
     Args:
         endpoint (dict): Canonical request definition.
         fallback_id (int): Stable positional reference for unsaved requests.
+        shared_names (set[str] | None): Variables some request in the prompt
+            saves from its response; the summary lists where this request uses them.
 
     Returns:
-        dict: Method, URL, parameter names, and a bounded body preview.
+        dict: Method, URL, parameter names, a bounded body preview, and
+        ``script`` facts when the request has saved scripts (see
+        ``app.script_facts.prompt_script_summary``). Script values are not included.
     """
     query_params = endpoint.get("query_params", {}) or {}
     if isinstance(query_params, dict):
@@ -1123,15 +1281,20 @@ def _flow_endpoint_summary(endpoint: dict, fallback_id: int) -> dict:
         row.get("key") for row in headers if isinstance(row, dict) and row.get("key")
     ] if isinstance(headers, list) else []
     safe_url = urlunsplit((url_parts.scheme, url_parts.netloc, url_parts.path, "", ""))
-    return {
+    summary = {
         "endpoint_id": endpoint.get("id", fallback_id),
         "method": endpoint.get("method", "GET"),
         "url": safe_url,
-        "path_parameters": re.findall(r"\{([^{}]+)\}", safe_url),
+        # OpenAPI {param} only; {{variable}} placeholders are not path parameters.
+        "path_parameters": re.findall(r"(?<!\{)\{([^{}]+)\}(?!\})", safe_url),
         "query_parameter_names": query_names,
         "header_names": header_names,
         "body_shape": body_preview,
     }
+    script = prompt_script_summary(endpoint, shared_names)
+    if script:
+        summary["script"] = script
+    return summary
 
 
 def extract_endpoints_from_document(document_text: str) -> list[dict]:
@@ -1160,10 +1323,20 @@ def extract_endpoints_from_document(document_text: str) -> list[dict]:
             "Do not invent paths or methods. Return only a JSON array; return [] if this section "
             "contains no endpoint. "
             f"{_STRICT_JSON_INSTRUCTION} "
-            "Each item must contain method, path, name, description, "
-            "source_excerpt, confidence (0 to 1), headers, query_params, and body. Use null for a "
-            "body when none is explicitly documented. For query_params return an object of parameter "
-            "names to documented example/default values. Preserve path placeholders as {name}. "
+            "Each item must contain method, base_url, path, name, description, "
+            "source_excerpt, confidence (0 to 1), headers, query_params, body_type, body, and "
+            "body_fields. base_url is the documented base or server URL the path is called on, or "
+            "null when none is documented; path is relative to it (a full URL only when the "
+            "documentation shows nothing but full URLs). For query_params return an object of "
+            "parameter names to documented example/default values. Preserve path placeholders as "
+            "{name}. body_type is how the request body is sent: urlencoded when the documentation "
+            "says application/x-www-form-urlencoded or form fields/form-encoded; multipart when it "
+            "says multipart/form-data, form-data or a file upload; xml or text for XML or plain-text "
+            "bodies; json for JSON bodies or when the format is not stated; null when there is no "
+            "body. For urlencoded and multipart, body is null and body_fields lists each field as "
+            "{key, value, kind} with kind file for uploaded files and text otherwise; for other "
+            "types body_fields is []. For json, body is the documented example as JSON; for xml or "
+            "text, body is the example as a string. Use null for body when none is documented. "
             "source_excerpt must be a short verbatim excerpt supporting the endpoint.\n\nDOCUMENTATION SECTION:\n"
             f"{chunk}"
         )
@@ -1216,13 +1389,14 @@ def generate_discovered_flow_test_cases(
         RuntimeError: If all configured LLM providers fail.
     """
     endpoint_by_id = {item["id"]: item for item in endpoints}
+    shared_names = saved_variable_names(endpoints)
     candidate_data = []
     for candidate in candidates:
         candidate_endpoints = [endpoint_by_id[item_id] for item_id in candidate["endpoint_ids"]]
         candidate_data.append({
             "candidate_id": candidate["id"],
             "steps": [
-                _flow_endpoint_summary(endpoint, index)
+                _flow_endpoint_summary(endpoint, index, shared_names)
                 for index, endpoint in enumerate(candidate_endpoints, start=1)
             ],
             "dependencies": candidate.get("dependencies", []),
@@ -1238,10 +1412,13 @@ def generate_discovered_flow_test_cases(
         "endpoint_id copied exactly, description, assertions, and variable_mappings. Include one or "
         "more concise useful scenarios for every candidate. Do not repeat endpoint request data. "
         "A mapping must use `from` as a JSONPath in the "
-        "producer response and `to` as `request.path.PARAM` or `request.body.FIELD`; only create "
+        "producer response and `to` as `request.path.PARAM`, `request.body.FIELD`, or `variables.NAME`; only create "
         "mappings supported by the dependency evidence. Use the exact matched response JSONPath and "
-        "request target. Use status assertions and JSONPath assertions only when grounded in the "
-        "supplied schema evidence. Add body_contains only for documented literals. Do not invent "
+        "request target. Evidence with via \"script\" comes from a saved post-response script that stores the "
+        "value as a variable; `variables.NAME` fills every {{NAME}} placeholder in that request, so do not also map "
+        "the same value into a header or body field. A step's `script` lists its saved scripts' expected_statuses, "
+        "checked_fields, and test_names; treat them as grounded evidence for status, JSONPath, and body field assertions, written only in matching assertion lists (never as assertion keys of their own). Use status assertions and JSONPath assertions only when grounded in the "
+        "supplied schema evidence. Add body_contains_fields only for documented response fields, using a fields array of required dot-separated JSON paths. Add body_contains only for documented literals. Do not invent "
         "response schemas or expected values. Each step must contain only step_order, endpoint_id, "
         "description, assertions, and variable_mappings; do not include an endpoint object, headers, "
         "cookies, URL, or request body. The application attaches canonical endpoint data. Keep names "
@@ -1279,17 +1456,16 @@ def _build_flow_prompt(
     Returns:
         str: The prompt string.
     """
+    shared_names = saved_variable_names(endpoints)
     endpoint_summaries = [
-        _flow_endpoint_summary(endpoint, index)
+        _flow_endpoint_summary(endpoint, index, shared_names)
         for index, endpoint in enumerate(endpoints, start=1)
     ]
     requirements_text = f"\nBusiness Requirements:\n{business_requirements}\n" if business_requirements else ""
-    examples = _example_case_summaries(example_test_cases)
-    examples_text = (
-        "\nExisting test cases to use as examples of scenario style, assertions, and mappings. "
-        "Generate additional flows for the selected ordered endpoints; do not copy or return these examples:\n"
-        f"{json.dumps(examples, ensure_ascii=False, separators=(',', ':'))}\n"
-        if examples else ""
+    examples_text = _examples_prompt_text(
+        example_test_cases,
+        "Existing test cases to use as examples of scenario style, assertions, and mappings. "
+        "Generate additional flows for the selected ordered endpoints; do not copy or return these examples:",
     )
     return (
         "You are a Senior SQA Engineer specializing in Backend, Web, Mobile & large scale Enterprise application testing. Propose distinct, independently executable flow "
@@ -1303,8 +1479,16 @@ def _build_flow_prompt(
         "name, description, is_flow:true, and steps. Each step contains step_order, endpoint_id copied "
         "exactly from a summary, concise description, assertions, and variable_mappings. Use only "
         "provided endpoint IDs and preserve the supplied order. A mapping uses from as a response "
-        "JSONPath and to as request.query.PARAM, request.path.PARAM, request.body.FIELD, or headers.NAME. "
-        "Only add mappings and assertions grounded in the supplied request context. Keep descriptions "
+        "JSONPath and to as request.query.PARAM, request.path.PARAM, request.body.FIELD, headers.NAME, "
+        "or variables.NAME. Only add mappings and assertions grounded in the supplied request context. "
+        "An endpoint's optional script summarizes its saved scripts: sets_variables are values its "
+        "post-response script saves (from is the response JSONPath), uses_variables are {{NAME}} "
+        "placeholders in its request filled by those values. When an earlier step sets NAME and a later "
+        "step uses it, give the later step the mapping {\"from\":\"<earlier step_order>:<from>\","
+        "\"to\":\"variables.NAME\"}, adding transform when one is listed; variables.NAME fills every "
+        "{{NAME}} in that request, so do not also map the value into the header or body field. Use "
+        "expected_statuses, checked_fields, and test_names as grounded evidence for status and jsonpath "
+        "assertions; assertions only have the keys status, body_contains, body_contains_fields, jsonpath, and response_schema. body_contains_fields uses {enabled, fields:[required dot-separated JSON paths]} and passes only when every listed field exists. Keep descriptions "
         "short. Do not include endpoint objects, URLs, headers, cookies, or request bodies in output; "
         "the application restores canonical request data. Omit unnecessary optional fields.\n"
         "Example step: {\"step_order\":1,\"endpoint_id\":\"saved-id\",\"description\":\"List doctors\","

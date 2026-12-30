@@ -74,15 +74,41 @@ export interface BugUpdateRequest {
   duplicate_of?: string | null;
 }
 
+/** Cases, columns and results source for a CSV export. Attributes: case_ids: Cases to export in this order; None exports every case. columns: Column keys from ``app.case_export.COLUMNS``. results: ``none`` leaves results out; ``latest`` uses each case's newest result; ``run`` uses the results of ``run_id``. run_id: Test run whose results are exported when ``results`` is ``run``. */
+export interface CaseExportRequest {
+  case_ids?: string[] | null;
+  columns?: string[];
+  results?: "none" | "latest" | "run";
+  run_id?: string | null;
+}
+
 /** Set generation eligibility for every saved request in one collection. */
 export interface CollectionGenerationEligibilityRequest {
   enabled: boolean;
 }
 
-/** Reviewed requests and destination collection for an atomic import. Attributes: collection_id: Project collection receiving the requests. endpoints: Reviewed endpoint records selected for persistence. */
+/** A finished collection run from the API Workspace runner, to keep in history. */
+export interface CollectionRunCreate {
+  collection_id?: string | null;
+  folder_id?: string | null;
+  name: string;
+  status: "completed" | "stopped" | "failed";
+  message?: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms?: number;
+  summary?: Record<string, unknown>;
+  config?: Record<string, unknown>;
+  results?: Record<string, unknown>[];
+}
+
+/** Reviewed requests and destination collection for an atomic import. Attributes: collection_id: Project collection receiving the requests. endpoints: Reviewed endpoint records selected for persistence. variables: Source collection variables; only keys the destination collection lacks are added. collection_auth: Source collection auth, applied only while the destination collection has none. collection_scripts: Source collection scripts (``pre_request`` and ``post_response``), applied only while the destination has none. */
 export interface ContractImportRequest {
   collection_id: string;
   endpoints?: Record<string, unknown>[];
+  variables?: Record<string, unknown>[];
+  collection_auth?: Record<string, unknown> | null;
+  collection_scripts?: Record<string, unknown> | null;
 }
 
 /** Source text or anonymous URL used to preview imported API requests. Attributes: source_type: Whether content is pasted/uploaded text or a public URL. content: Source document, prose, or URL. source_name: Friendly source label shown in review. format_hint: Optional parser selection; auto-detect by default. base_url: Optional override for relative operation URLs. source_id: Existing source ID used to retain identity on re-preview. */
@@ -99,11 +125,12 @@ export interface CurlParseRequest {
   curl: string;
 }
 
-/** Selected dependency paths and optional business context for LLM generation. Attributes: source_id: Stable identifier shared by imported contract requests. candidate_ids: Ranked dependency paths selected by the user. business_requirements: Optional domain context for scenario generation. */
+/** Selected dependency paths and optional business context for LLM generation. Attributes: source_id: Stable identifier shared by imported contract requests. candidate_ids: Ranked dependency paths selected by the user. business_requirements: Optional domain context for scenario generation. test_collection_id: Optional test case collection that receives the flows. */
 export interface DiscoveredFlowGenerateRequest {
   source_id: string;
   candidate_ids?: string[];
   business_requirements?: string | null;
+  test_collection_id?: string | null;
   project_brief_scope_ids?: string[];
   project_chat_thread_id?: string | null;
   knowledge_coverage?: "changed" | "full";
@@ -121,6 +148,7 @@ export interface FlowGenerateRequest {
   project_id?: string | null;
   example_test_case_ids?: string[];
   scenario_count?: number | null;
+  test_collection_id?: string | null;
   project_chat_thread_id?: string | null;
   project_chat_brief?: string | null;
   project_brief_scope_ids?: string[];
@@ -287,6 +315,7 @@ export interface TestCaseGenerateRequest {
   mode?: "Single" | "General";
   case_collection_id?: string | null;
   case_collection_name?: string | null;
+  test_collection_id?: string | null;
   project_chat_thread_id?: string | null;
   project_chat_brief?: string | null;
   project_brief_scope_ids?: string[];

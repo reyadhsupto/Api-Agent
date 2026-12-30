@@ -46,6 +46,9 @@ class TestCaseGenerateRequest(BaseModel):
     mode: Literal["Single", "General"] = "Single"
     case_collection_id: Optional[str] = None
     case_collection_name: Optional[str] = None
+    # Test case collection (a ``test-case-collections`` record) that receives
+    # generated Single cases. General cases use ``case_collection_*`` instead.
+    test_collection_id: Optional[str] = Field(default=None, max_length=200)
     project_chat_thread_id: Optional[str] = None
     project_chat_brief: Optional[str] = None
     project_brief_scope_ids: list[str] = Field(default_factory=list)
@@ -271,6 +274,8 @@ class FlowGenerateRequest(BaseModel):
     example_test_case_ids: list[str] = Field(default_factory=list)
     # Accepted for older clients; flow generation now lets the model determine output size.
     scenario_count: Optional[int] = None
+    # Test case collection (a ``test-case-collections`` record) that receives the flows.
+    test_collection_id: Optional[str] = Field(default=None, max_length=200)
     project_chat_thread_id: Optional[str] = None
     project_chat_brief: Optional[str] = None
     project_brief_scope_ids: list[str] = Field(default_factory=list)
@@ -326,16 +331,58 @@ class ContractPreviewRequest(BaseModel):
     source_id: Optional[str] = None
 
 
+class CaseExportRequest(BaseModel):
+    """Cases, columns and results source for a CSV export.
+
+    Attributes:
+        case_ids: Cases to export in this order; None exports every case.
+        columns: Column keys from ``app.case_export.COLUMNS``.
+        results: ``none`` leaves results out; ``latest`` uses each case's
+            newest result; ``run`` uses the results of ``run_id``.
+        run_id: Test run whose results are exported when ``results`` is ``run``.
+    """
+
+    case_ids: list[str] | None = Field(default=None, max_length=20000)
+    columns: list[str] = Field(default_factory=list, max_length=200)
+    results: Literal["none", "latest", "run"] = "none"
+    run_id: str | None = Field(default=None, max_length=120)
+
+
+class CollectionRunCreate(BaseModel):
+    """A finished collection run from the API Workspace runner, to keep in history."""
+
+    collection_id: Optional[str] = Field(default=None, max_length=200)
+    folder_id: Optional[str] = Field(default=None, max_length=200)
+    name: str = Field(min_length=1, max_length=300)
+    status: Literal["completed", "stopped", "failed"]
+    message: str = Field(default="", max_length=2000)
+    started_at: str = Field(min_length=1, max_length=64)
+    finished_at: str = Field(min_length=1, max_length=64)
+    duration_ms: float = Field(default=0, ge=0)
+    summary: dict[str, Any] = Field(default_factory=dict)
+    config: dict[str, Any] = Field(default_factory=dict)
+    results: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
+
+
 class ContractImportRequest(BaseModel):
     """Reviewed requests and destination collection for an atomic import.
 
     Attributes:
         collection_id: Project collection receiving the requests.
         endpoints: Reviewed endpoint records selected for persistence.
+        variables: Source collection variables; only keys the destination
+            collection lacks are added.
+        collection_auth: Source collection auth, applied only while the
+            destination collection has none.
+        collection_scripts: Source collection scripts (``pre_request`` and
+            ``post_response``), applied only while the destination has none.
     """
 
     collection_id: str
     endpoints: list[dict] = Field(default_factory=list)
+    variables: list[dict] = Field(default_factory=list)
+    collection_auth: dict | None = None
+    collection_scripts: dict | None = None
 
 
 class FlowDiscoveryRequest(BaseModel):
@@ -355,11 +402,13 @@ class DiscoveredFlowGenerateRequest(BaseModel):
         source_id: Stable identifier shared by imported contract requests.
         candidate_ids: Ranked dependency paths selected by the user.
         business_requirements: Optional domain context for scenario generation.
+        test_collection_id: Optional test case collection that receives the flows.
     """
 
     source_id: str
     candidate_ids: list[str] = Field(default_factory=list)
     business_requirements: Optional[str] = None
+    test_collection_id: Optional[str] = Field(default=None, max_length=200)
     project_brief_scope_ids: list[str] = Field(default_factory=list)
     project_chat_thread_id: Optional[str] = None
     knowledge_coverage: Literal["changed", "full"] = "changed"

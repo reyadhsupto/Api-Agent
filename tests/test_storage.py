@@ -581,3 +581,188 @@ def test_cascade_delete_cases_cleans_every_reference_in_one_transaction(database
     assert "deleted_cases" not in records["bug-reports"]["bug-2"]
     assert database.list_general_case_collections(project_id) == []
     assert database.count_case_executions(project_id, [g1]) == 0
+
+
+def test_import_requests_files_folders_and_adds_only_new_variables_and_auth(database):
+    """Import reuses or creates folders, keeps existing variables, and sets auth only once."""
+    project = database.create_project(f"Import {uuid.uuid4()}")
+    project_id = project["id"]
+    collection = database.create_collection(project_id, "Shop")
+    collection_id = collection["id"]
+    existing_folder = database.create_folder(project_id, collection_id, "payments")
+    database.update_collection_variables(project_id, collection_id, [
+        {"key": "baseUrl", "value": "https://kept.test", "enabled": True},
+    ])
+
+    def request(name, folder_path):
+        """Return one imported request preview."""
+        return {"id": str(uuid.uuid4()), "name": name, "method": "GET", "url": "{{baseUrl}}/x",
+                "folder_path": folder_path, "headers": [], "query_params": []}
+
+    result = database.import_requests(project_id, collection_id, [
+        request("List", "Payments"), request("Refund", "Payments / Refunds"),
+        request("Root", ""), request("Again", "Payments / Refunds"),
+    ], variables=[
+        {"key": "baseUrl", "value": "https://imported.test", "enabled": True},
+        {"key": "token", "value": "t", "enabled": True},
+    ], collection_auth={"mode": "bearer", "token": "{{token}}"})
+
+    assert result["folders_reused"] == 1 and result["folders_created"] == 1
+    assert result["variables_added"] == ["token"] and result["variables_kept"] == ["baseUrl"]
+    assert result["auth_applied"] is True
+    assert all("folder_path" not in item for item in result["imported"])
+    saved = next(item for item in database.get_project(project_id)["collections"] if item["id"] == collection_id)
+    by_name = {folder["name"]: folder["id"] for folder in saved["folders"]}
+    assert by_name["payments"] == existing_folder["id"]
+    endpoints = {item["name"]: item for item in database.get_project(project_id)["endpoints"]}
+    assert endpoints["List"]["folder_id"] == existing_folder["id"]
+    assert endpoints["Refund"]["folder_id"] == endpoints["Again"]["folder_id"] == by_name["Payments / Refunds"]
+    assert endpoints["Root"]["folder_id"] is None
+    assert [(row["key"], row["value"]) for row in saved["variables"]] == [
+        ("baseUrl", "https://kept.test"), ("token", "t"),
+    ]
+    assert saved["auth"] == {"mode": "bearer", "token": "{{token}}"}
+    assert database.endpoint_collection_ids(project_id, [endpoints["List"]["id"]]) == {
+        endpoints["List"]["id"]: collection_id,
+    }
+
+    second = database.import_requests(project_id, collection_id, [request("Later", "")],
+                                      collection_auth={"mode": "basic", "username": "u", "password": "p"})
+    assert second["auth_applied"] is False
+
+
+def test_keyset_pages_return_every_row_once_even_with_equal_ordinals(database):
+    """Cursor pages cover each case and endpoint exactly once, in order."""
+    import json as _json
+
+    project_id = database.create_project(f"Paging {uuid.uuid4()}")["id"]
+    database.save_test_cases(project_id, [{"id": f"case-{index:02d}", "name": str(index)} for index in range(7)])
+    for index in range(7):
+        database.add_endpoint(project_id, {"id": f"ep-{index:02d}", "method": "GET", "url": f"https://x.test/{index}"})
+    with database.session() as connection:
+        # Equal ordinals: the id breaks the tie, so no row is skipped.
+        _execute(connection, "UPDATE test_cases SET ordinal=1 WHERE project_id=? AND id IN ('case-02','case-03','case-04')", (project_id,))
+        _execute(connection, "UPDATE endpoints SET ordinal=1 WHERE project_id=? AND id IN ('ep-02','ep-03','ep-04')", (project_id,))
+
+    case_ids, cursor, pages = [], None, 0
+    while True:
+        page = _json.loads(database.list_project_test_cases_json(project_id, limit=3, include_total=False, cursor=cursor))
+        case_ids += [case["id"] for case in page["test_cases"]]
+        pages += 1
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == 3
+    assert sorted(case_ids) == [f"case-{index:02d}" for index in range(7)]
+    assert len(case_ids) == len(set(case_ids))
+
+    endpoint_ids, cursor = [], None
+    while True:
+        page = database.list_project_endpoints(project_id, limit=3, cursor=cursor)
+        endpoint_ids += [endpoint["id"] for endpoint in page["endpoints"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert sorted(endpoint_ids) == [f"ep-{index:02d}" for index in range(7)]
+    assert len(endpoint_ids) == len(set(endpoint_ids))
+    # Offset paging keeps working without a cursor.
+    assert [item["id"] for item in database.list_project_endpoints(project_id, limit=2, offset=2)["endpoints"]] == endpoint_ids[2:4]
+
+
+def test_case_list_view_trims_provenance_and_save_keeps_it(database, monkeypatch):
+    """view=list drops unread fields in SQL; saving the trimmed row keeps them."""
+    import json as _json
+
+    monkeypatch.setattr(main, "database", database)
+    project_id = database.create_project(f"List view {uuid.uuid4()}")["id"]
+    contract = {"source_id": "s", "request_fields": [{"name": "id"}]}
+    stored = {
+        "id": "flow-list", "name": "Flow", "is_flow": True,
+        "knowledge_fact_snapshot": [{"id": "f1"}], "knowledge_hub_versions": [{"id": "v1"}],
+        "project_brief_versions": [{"id": "v1"}],
+        "request": {"method": "GET", "url": "https://x.test/a", "contract": contract, "source_excerpt": "GET /a"},
+        "steps": [
+            {"step_id": "s1", "endpoint": {"url": "https://x.test/a", "contract": contract, "source_excerpt": "GET /a"}},
+            {"step_id": "s2", "endpoint": {"url": "https://x.test/b", "contract": contract}},
+            {"step_id": "s3", "endpoint": None},
+        ],
+    }
+    database.save_test_cases(project_id, [stored, {"id": "plain", "name": "No request"}])
+
+    rows = _json.loads(database.list_project_test_cases_json(project_id, view="list"))["test_cases"]
+    row = next(item for item in rows if item["id"] == "flow-list")
+    for key in ("knowledge_fact_snapshot", "knowledge_hub_versions", "project_brief_versions"):
+        assert key not in row
+    assert "contract" not in row["request"] and "source_excerpt" not in row["request"]
+    assert [step["step_id"] for step in row["steps"]] == ["s1", "s2", "s3"]
+    assert all("contract" not in step["endpoint"] for step in row["steps"][:2])
+    assert row["steps"][2]["endpoint"] is None
+    assert row["steps"][0]["endpoint"]["url"] == "https://x.test/a"
+    assert next(item for item in rows if item["id"] == "plain") == {"id": "plain", "name": "No request"}
+
+    row["name"] = "Edited"
+    main.save_test_cases(project_id, {"test_cases": [row]})
+    full = next(item for item in database.get_project(project_id)["test_cases"] if item["id"] == "flow-list")
+    assert full["name"] == "Edited"
+    assert full["knowledge_fact_snapshot"] == [{"id": "f1"}]
+    assert full["request"]["contract"] == contract
+    assert full["steps"][0]["endpoint"]["source_excerpt"] == "GET /a"
+    assert full["steps"][1]["endpoint"]["contract"] == contract
+
+
+def test_collection_scripts_persist_and_import_sets_them_only_once(database):
+    """scripts_json round-trips; an import sets collection scripts only while there are none."""
+    project_id = database.create_project(f"Scripts {uuid.uuid4()}")["id"]
+    collection = database.create_collection(project_id, "Shop")
+    assert database.get_collection(project_id, collection["id"])["scripts"] == {"pre_request": "", "post_response": ""}
+
+    first = database.import_requests(
+        project_id, collection["id"],
+        [{"id": f"r-{uuid.uuid4()}", "name": "Login", "method": "POST", "url": "https://x.test/login",
+          "scripts": {"pre_request": "", "post_response": "pm.test('ok', () => {})"}}],
+        collection_scripts={"pre_request": "console.log('first')", "post_response": ""},
+    )
+    assert first["scripts_applied"] is True
+    second = database.import_requests(
+        project_id, collection["id"],
+        [{"id": f"r-{uuid.uuid4()}", "name": "Health", "method": "GET", "url": "https://x.test/health"}],
+        collection_scripts={"pre_request": "console.log('second')", "post_response": ""},
+    )
+    assert second["scripts_applied"] is False
+    stored = database.get_collection(project_id, collection["id"])
+    assert stored["scripts"]["pre_request"] == "console.log('first')"
+    login = next(item for item in stored["requests"] if item["name"] == "Login")
+    assert login["scripts"]["post_response"] == "pm.test('ok', () => {})"
+
+    updated = database.update_collection_scripts(project_id, collection["id"], {"pre_request": "", "post_response": "x()"})
+    assert updated["scripts"] == {"pre_request": "", "post_response": "x()"}
+    parts = database.get_project_parts(project_id, {"collections"})
+    assert parts["collections"][0]["scripts"]["post_response"] == "x()"
+    assert "scripts_json" not in parts["collections"][0]
+
+
+def test_collection_runs_round_trip_page_and_prune(database, monkeypatch):
+    """Runs save with results, list newest first in keyset pages without results, prune, and delete."""
+    project_id = database.create_project(f"Runs {uuid.uuid4()}")["id"]
+    monkeypatch.setattr(Database, "COLLECTION_RUNS_KEPT", 3)
+    ids = []
+    for index in range(4):
+        saved = database.save_collection_run(project_id, {
+            "collection_id": "c1", "folder_id": None, "name": f"Run {index}", "status": "completed", "message": "",
+            "started_at": "2026-12-28T10:00:00Z", "finished_at": "2026-12-28T10:00:01Z", "duration_ms": 1000,
+            "summary": {"requests": index}, "config": {"iterations": 1}, "results": [{"name": "Login", "index": index}],
+        }, "qa.lead")
+        assert "results" not in saved and saved["summary"] == {"requests": index}
+        ids.append(saved["id"])
+    first = database.list_collection_runs(project_id, limit=2)
+    assert [run["name"] for run in first["runs"]] == ["Run 3", "Run 2"]
+    assert "results" not in first["runs"][0]
+    second = database.list_collection_runs(project_id, limit=2, cursor=first["next_cursor"])
+    assert [run["name"] for run in second["runs"]] == ["Run 1"]
+    assert second["next_cursor"] is None
+    assert database.get_collection_run(project_id, ids[0]) is None
+    full = database.get_collection_run(project_id, ids[3])
+    assert full["results"] == [{"name": "Login", "index": 3}] and full["created_by"] == "qa.lead"
+    assert database.delete_collection_run(project_id, ids[3]) is True
+    assert database.delete_collection_run(project_id, ids[3]) is False
+    assert database.save_collection_run("missing-project", {"status": "completed", "started_at": "x", "finished_at": "x"}) is None

@@ -21,6 +21,24 @@ const appCsp = [
   "object-src 'none'",
 ].join("; ");
 
+/**
+ * Content-Security-Policy for the script sandbox page (public/script-sandbox).
+ * API Workspace scripts run there in a Worker. The sandbox directive gives the
+ * page an opaque origin even if it is opened directly, so it has no cookies or
+ * storage; connect-src 'none' leaves scripts no network of their own.
+ * 'unsafe-eval' is needed to compile user scripts, and only here.
+ */
+const scriptSandboxCsp = [
+  "sandbox allow-scripts",
+  "default-src 'none'",
+  "script-src 'self' 'unsafe-eval' blob:",
+  "worker-src blob:",
+  "connect-src 'none'",
+  "frame-ancestors 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join("; ");
+
 const commonHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
@@ -34,12 +52,16 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       {
-        source: "/((?!api/).*)",
+        source: "/((?!api/|script-sandbox/).*)",
         headers: [
           ...commonHeaders,
           { key: "Content-Security-Policy", value: appCsp },
           { key: "X-Frame-Options", value: "DENY" },
         ],
+      },
+      {
+        source: "/script-sandbox/:path*",
+        headers: [...commonHeaders, { key: "Content-Security-Policy", value: scriptSandboxCsp }],
       },
       {
         source: "/api/:path*",

@@ -48,11 +48,14 @@ def interpolate_request(request: dict, variables: dict[str, Any]) -> dict:
     if not variables or not isinstance(request, dict):
         return request
 
-    def as_text(value: Any) -> Any:
+    def as_text(value: Any, key: Any = None) -> Any:
+        """Stringify resolved values, keeping row ``enabled`` flags boolean."""
         if isinstance(value, list):
             return [as_text(item) for item in value]
         if isinstance(value, dict):
-            return {key: as_text(item) for key, item in value.items()}
+            return {name: as_text(item, name) for name, item in value.items()}
+        if key == "enabled" and isinstance(value, bool):
+            return value
         return "" if value is None else str(value)
 
     return {
@@ -149,6 +152,7 @@ def execute_test_case(
     body_contains_cfg_list = _assertion_list(assertions.get("body_contains"))
     jsonpath_cfg_list = _assertion_list(assertions.get("jsonpath"))
     response_schema_cfg_list = _assertion_list(assertions.get("response_schema"))
+    body_fields_cfg_list = _assertion_list(assertions.get("body_contains_fields"))
 
     start_time = time.perf_counter()
     try:
@@ -171,6 +175,7 @@ def execute_test_case(
             jsonpath_cfg_list,
             test_case,
             response_schema_cfg_list,
+            body_fields_cfg_list,
         )
 
         passed = all_passed and len(assertion_results) > 0
@@ -249,7 +254,11 @@ def _check_jsonpath(response_text: str, jsonpath: str, expected_value: str) -> t
                 return False, f"key '{part}' not found"
             current = current[part]
 
-    actual_value = str(current)
+    actual_value = (
+        json.dumps(current, ensure_ascii=False, separators=(",", ":"))
+        if isinstance(current, (dict, list))
+        else str(current)
+    )
     ok = actual_value == str(expected_value)
     return ok, actual_value
 
@@ -288,6 +297,31 @@ def _evaluate_response_schema(response_text: str, schema_value) -> tuple[bool, s
     return True, "Response matches the JSON Schema."
 
 
+def _json_field_exists(response_text: str, path: str) -> tuple[bool, str]:
+    """Check a dot-separated JSON object/array path; present null values count."""
+    try:
+        current = json.loads(response_text)
+    except (json.JSONDecodeError, TypeError):
+        return False, "Response body is not valid JSON."
+    normalized = path.strip()
+    if normalized.startswith("$."):
+        normalized = normalized[2:]
+    elif normalized.startswith("$"):
+        normalized = normalized[1:].lstrip(".")
+    if not normalized:
+        return False, "Field path is empty."
+    for segment in normalized.split("."):
+        if not segment:
+            return False, "Field path contains an empty segment."
+        if isinstance(current, dict) and segment in current:
+            current = current[segment]
+        elif isinstance(current, list) and segment.isdigit() and int(segment) < len(current):
+            current = current[int(segment)]
+        else:
+            return False, "Field is missing."
+    return True, ""
+
+
 def _evaluate_assertions(
     response_status: int,
     response_text: str,
@@ -296,6 +330,7 @@ def _evaluate_assertions(
     jsonpath_configs: list[dict],
     test_case: dict | None = None,
     response_schema_configs: list[dict] | None = None,
+    body_fields_configs: list[dict] | None = None,
 ) -> tuple[list[str], bool]:
     """Evaluate all enabled assertion instances and return details plus overall status."""
     test_case = test_case or {}
@@ -317,6 +352,20 @@ def _evaluate_assertions(
         passed = expected in response_text if expected else True
         details.append(f"Body contains '{expected}': {'PASS' if passed else 'FAIL'}")
         all_passed = all_passed and passed
+
+    for config in body_fields_configs or []:
+        if not config.get("enabled", False):
+            continue
+        raw_fields = config.get("fields", [])
+        fields = [str(item).strip() for item in raw_fields if str(item).strip()] if isinstance(raw_fields, list) else []
+        if not fields:
+            details.append("Body contains fields: no field paths configured -> FAIL")
+            all_passed = False
+            continue
+        for path in fields:
+            exists, reason = _json_field_exists(response_text, path)
+            details.append(f"Body field '{path}' exists -> {'PASS' if exists else 'FAIL'}" + (f": {reason}" if reason else ""))
+            all_passed = all_passed and exists
 
     for config in jsonpath_configs:
         if not config.get("enabled", False):
@@ -363,6 +412,15 @@ def evaluate_request_assertions(response_status: int, response_text: str, assert
             expected = assertion.get("value", "")
             passed = bool(expected) and expected in response_text
             detail = f"Response body {'contains' if passed else 'does not contain'} {expected!r}."
+        elif assertion_type == "body_contains_fields":
+            raw_fields = assertion.get("fields", [])
+            fields = [str(item).strip() for item in raw_fields if str(item).strip()] if isinstance(raw_fields, list) else []
+            checks = [(path, *_json_field_exists(response_text, path)) for path in fields]
+            passed = bool(checks) and all(exists for _, exists, _ in checks)
+            detail = "; ".join(
+                f"Body field '{path}' {'exists' if exists else 'is missing'}" + (f" ({reason})" if reason else "")
+                for path, exists, reason in checks
+            ) if checks else "No JSON body field paths were configured."
         elif assertion_type == "jsonpath":
             path = assertion.get("path", "")
             expected = assertion.get("expected_value", "")
@@ -387,7 +445,13 @@ def evaluate_request_assertions(response_status: int, response_text: str, assert
     return {"results": results, "passed": all_passed}
 
 
-def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict | None = None, files: dict | None = None) -> dict:
+def execute_flow_test_case(
+    test_case: dict,
+    base_url: str = "",
+    assertions: dict | None = None,
+    files: dict | None = None,
+    step_variables: list[dict] | None = None,
+) -> dict:
     """
     Execute a flow test case by running all steps sequentially with variable substitution.
 
@@ -395,6 +459,10 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
         test_case (dict): Flow test case with steps, each containing endpoint, assertions, variable_mappings.
         base_url (str): Optional base URL to prepend to relative URLs.
         assertions (dict | None): Not used for flow execution (assertions are per-step).
+        files (dict | None): Transient multipart uploads keyed by body field ID.
+        step_variables (list[dict] | None): Collection/environment variables for
+            each step, by position. They fill ``{{name}}`` placeholders before
+            values captured from earlier responses are mapped in.
 
     Returns:
         dict: Execution result with per-step details and overall pass/fail status.
@@ -414,9 +482,16 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
     response_texts = []
     all_passed = True
 
-    for step in steps:
+    for index, step in enumerate(steps):
         step_order = step.get("step_order", len(step_results) + 1)
         endpoint = step.get("endpoint", {})
+
+        variables = step_variables[index] if step_variables and index < len(step_variables) else {}
+        # Values captured by variables.NAME mappings override saved values,
+        # like a value a post-response script saved earlier in the flow.
+        variables = {**(variables or {}), **_captured_variables(response_texts, step)}
+        if variables and isinstance(endpoint, dict):
+            step = {**step, "endpoint": interpolate_request(endpoint, variables)}
 
         # Apply variable mappings from previous responses
         step = _apply_variable_mappings(response_texts, step)
@@ -450,7 +525,7 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
             response_texts.append(response_text)
 
             # Evaluate every enabled assertion instance. Legacy dict configs remain valid.
-            step_assertions = step.get("assertions", {}) or {}
+            step_assertions = interpolate_value(step.get("assertions", {}) or {}, variables)
             status_configs = _assertion_list(
                 step_assertions.get("status", {"enabled": True, "expected_status": 200})
             )
@@ -461,6 +536,7 @@ def execute_flow_test_case(test_case: dict, base_url: str = "", assertions: dict
                 _assertion_list(step_assertions.get("body_contains")),
                 _assertion_list(step_assertions.get("jsonpath")),
                 response_schema_configs=_assertion_list(step_assertions.get("response_schema")),
+                body_fields_configs=_assertion_list(step_assertions.get("body_contains_fields")),
             )
 
             step_results.append({
@@ -579,6 +655,71 @@ def _extract_jsonpath(response_text: str, jsonpath: str) -> Any:
     return current if wildcard_used and isinstance(current, list) else str(current)
 
 
+def _mapped_value(response_texts: list, mapping: dict) -> Any:
+    """Read one mapping's value from earlier responses and apply its transform.
+
+    Args:
+        response_texts (list): Response bodies of earlier steps, in order.
+        mapping (dict): ``from`` is a JSONPath, optionally prefixed with a
+            1-based step number (``"1:$.token"``); without one the most recent
+            response is read. ``transform`` is an optional ``{value}`` template.
+
+    Returns:
+        Any: The value, or None when it is missing or empty.
+    """
+    from_path = mapping.get("from", "")
+    transform = mapping.get("transform", "")
+    if not isinstance(from_path, str):
+        return None
+    extracted_value = ""
+    if ":" in from_path and from_path.split(":", 1)[0].isdigit():
+        step_idx_str, jsonpath = from_path.split(":", 1)
+        step_idx = int(step_idx_str) - 1
+        if 0 <= step_idx < len(response_texts):
+            extracted_value = _extract_jsonpath(response_texts[step_idx], jsonpath)
+    elif response_texts:
+        extracted_value = _extract_jsonpath(response_texts[-1], from_path)
+    if not extracted_value:
+        return None
+    if transform and isinstance(transform, str):
+        value_text = (
+            extracted_value if isinstance(extracted_value, str)
+            else json.dumps(extracted_value, ensure_ascii=False, separators=(",", ":"))
+        )
+        return transform.replace("{value}", value_text)
+    return extracted_value
+
+
+def _captured_variables(response_texts: list, step: dict) -> dict:
+    """Return placeholder values set by a step's ``variables.NAME`` mappings.
+
+    Args:
+        response_texts (list): Response bodies of earlier steps, in order.
+        step (dict): The flow step about to run.
+
+    Returns:
+        dict: Variable name to value; names whose value is missing are left out,
+        so the saved value, if any, is used.
+    """
+    captured = {}
+    mappings = step.get("variable_mappings", []) if isinstance(step, dict) else []
+    if not response_texts or not isinstance(mappings, list):
+        return captured
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            continue
+        target = mapping.get("to")
+        if not isinstance(target, str) or not target.startswith("variables.") or len(target) <= len("variables."):
+            continue
+        value = _mapped_value(response_texts, mapping)
+        if value is not None:
+            captured[target[len("variables."):]] = (
+                value if isinstance(value, str)
+                else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            )
+    return captured
+
+
 def _apply_variable_mappings(response_texts: list, step: dict) -> dict:
     """
     Apply variable mappings from previous step responses to the current step's request.
@@ -611,40 +752,15 @@ def _apply_variable_mappings(response_texts: list, step: dict) -> dict:
     for mapping in mappings:
         if not isinstance(mapping, dict):
             continue
-        from_path = mapping.get("from", "")
         to_path = mapping.get("to", "")
-        transform = mapping.get("transform", "")
-        if not isinstance(from_path, str) or not isinstance(to_path, str):
+        if not isinstance(mapping.get("from", ""), str) or not isinstance(to_path, str):
             continue
-
-        # Extract value from previous response
-        # from_path references the step index and JSONPath, e.g., "1:$.token"
-        # or just "$.token" for the most recent response
-        extracted_value = ""
-        if ":" in from_path:
-            step_idx_str, jsonpath = from_path.split(":", 1)
-            try:
-                step_idx = int(step_idx_str) - 1  # 1-based to 0-based
-                if 0 <= step_idx < len(response_texts):
-                    extracted_value = _extract_jsonpath(response_texts[step_idx], jsonpath)
-            except (ValueError, IndexError):
-                extracted_value = ""
-        else:
-            # Use most recent response
-            if response_texts:
-                extracted_value = _extract_jsonpath(response_texts[-1], from_path)
-
-        if not extracted_value:
+        if to_path.startswith("variables."):
+            # Applied as placeholder values before this function runs.
             continue
-
-        # Apply transform if specified
-        mapped_value = extracted_value
-        if transform:
-            value_text = (
-                extracted_value if isinstance(extracted_value, str)
-                else json.dumps(extracted_value, ensure_ascii=False, separators=(",", ":"))
-            )
-            mapped_value = transform.replace("{value}", value_text) if isinstance(transform, str) else value_text
+        mapped_value = _mapped_value(response_texts, mapping)
+        if mapped_value is None:
+            continue
 
         # Inject into request
         if to_path.startswith("headers."):

@@ -15,6 +15,7 @@ import type { Collection, HttpMethod, Project, RequestBodyField } from '@/types/
 import { AUTH_LABELS, BODY_TYPES, METHODS, emptyBodyField, type Draft } from './draft';
 import Popover, { POPOVER_ITEM } from './Popover';
 import RowEditor, { type VariableSaver } from './RowEditor';
+import ScriptEditor from './ScriptEditor';
 import { collectRequestVariables, resolvedUrlParts } from './variables';
 import VariablesPanel from './VariablesPanel';
 
@@ -320,6 +321,11 @@ export default function RequestEditor({
             { id: 'auth', label: 'Auth', badge: draft.authType === 'none' ? undefined : AUTH_LABELS[draft.authType] },
             { id: 'checks', label: 'Checks', badge: countEnabled(draft.assertions) || undefined },
             {
+              id: 'scripts',
+              label: 'Scripts',
+              badge: [draft.preRequestScript, draft.postResponseScript].filter((code) => code.trim()).length || undefined,
+            },
+            {
               id: 'variables',
               label: 'Variables',
               badge: usedVariables.length
@@ -525,7 +531,7 @@ export default function RequestEditor({
                 {activeCollection?.auth && activeCollection.auth.mode !== 'none'
                   ? `Using ${AUTH_LABELS[activeCollection.auth.mode] || activeCollection.auth.mode} auth from ${activeCollection.name}.`
                   : 'The collection has no auth configured.'}
-                {' '}Set it under the collection menu, Variables and auth.
+                {' '}Set it under the collection menu, Variables, auth and scripts.
               </p>
             ) : null}
 
@@ -612,6 +618,17 @@ export default function RequestEditor({
             collection={activeCollection}
             onSaved={onSaved}
             onOpenTab={onTabChange}
+          />
+        ) : null}
+
+        {tab === 'scripts' ? (
+          <ScriptEditor
+            preRequest={draft.preRequestScript}
+            postResponse={draft.postResponseScript}
+            onChange={(phase, value) => update(phase === 'pre' ? { preRequestScript: value } : { postResponseScript: value })}
+            note={(activeCollection?.scripts?.pre_request?.trim() || activeCollection?.scripts?.post_response?.trim())
+              ? 'Collection scripts run first. Scripts run in this browser when you click Send.'
+              : 'Scripts run in this browser when you click Send.'}
           />
         ) : null}
 

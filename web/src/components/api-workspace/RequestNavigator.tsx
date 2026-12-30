@@ -28,6 +28,8 @@ export interface NavigatorActions {
   onDeleteRequest: (request: SavedRequest) => void;
   onToggleEligible: (requestIds: string[], next: boolean) => void;
   onGenerate: () => void;
+  /** Open the collection runner on a collection, or on one folder of it. */
+  onRun: (collection: Collection, folder: CollectionFolder | null) => void;
 }
 
 /** Focus the navigator search box, if it is on screen. */
@@ -84,7 +86,8 @@ export default function RequestNavigator({
 }) {
   const [search, setSearch] = useState('');
   const [method, setMethod] = useState('All');
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  // Collections and folders start collapsed; this holds the ones opened.
+  const [opened, setOpened] = useState<Record<string, boolean>>({});
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [dragging, setDragging] = useState<{ id: string; collectionId: string; folderId: string | null } | null>(null);
   const [dropId, setDropId] = useState<string | null>(null);
@@ -102,7 +105,7 @@ export default function RequestNavigator({
       const all = collection.requests || [];
       const visible = all.filter((request) => matches(request, query, method));
       if (filtering && visible.length === 0) return;
-      const expanded = filtering || !collapsed[collection.id];
+      const expanded = filtering || Boolean(opened[collection.id]);
       members.set(collection.id, visible);
       list.push({ kind: 'collection', id: collection.id, collection, count: visible.length, expanded });
       if (!expanded) return;
@@ -112,7 +115,7 @@ export default function RequestNavigator({
         const inFolder = visible.filter((request) => request.folder_id === folder.id);
         if (filtering && inFolder.length === 0) return;
         const key = 'folder:' + folder.id;
-        const open = filtering || !collapsed[key];
+        const open = filtering || Boolean(opened[key]);
         members.set(key, inFolder);
         parentOf.set(key, collection.id);
         list.push({ kind: 'folder', id: key, collection, folder, count: inFolder.length, expanded: open });
@@ -130,7 +133,7 @@ export default function RequestNavigator({
         });
     });
     return { nodes: list, groupRequests: members, parents: parentOf };
-  }, [collections, query, method, filtering, collapsed]);
+  }, [collections, query, method, filtering, opened]);
 
   const focusId = focusedId && nodes.some((node) => node.id === focusedId) ? focusedId : nodes[0]?.id ?? null;
 
@@ -146,7 +149,7 @@ export default function RequestNavigator({
   /** Expand or collapse one collection or folder row. */
   const setExpanded = (node: TreeNode, open: boolean) => {
     if (node.kind === 'request' || filtering) return;
-    setCollapsed((current) => ({ ...current, [node.id]: !open }));
+    setOpened((current) => ({ ...current, [node.id]: open }));
   };
 
   /** Requests a row stands for in selection mode. */
@@ -214,7 +217,8 @@ export default function RequestNavigator({
       return [
         { label: 'New request', icon: 'plus', onSelect: () => actions.onNewRequest(collection.id, null) },
         { label: 'New folder', icon: 'layers', onSelect: () => actions.onNewFolder(collection) },
-        { label: 'Variables and auth', icon: 'lock', onSelect: () => actions.onCollectionSettings(collection) },
+        { label: 'Run collection', icon: 'play', onSelect: () => actions.onRun(collection, null) },
+        { label: 'Variables, auth and scripts', icon: 'lock', onSelect: () => actions.onCollectionSettings(collection) },
         { label: 'Rename', icon: 'edit', onSelect: () => actions.onRenameCollection(collection) },
         { label: 'Export Postman', icon: 'download', onSelect: () => actions.onExportCollection(collection) },
         { label: 'Delete collection', icon: 'trash', danger: true, onSelect: () => actions.onDeleteCollection(collection) },
@@ -224,6 +228,7 @@ export default function RequestNavigator({
       const { collection, folder } = node;
       return [
         { label: 'New request here', icon: 'plus', onSelect: () => actions.onNewRequest(collection.id, folder.id) },
+        { label: 'Run folder', icon: 'play', onSelect: () => actions.onRun(collection, folder) },
         { label: 'Rename', icon: 'edit', onSelect: () => actions.onRenameFolder(collection, folder) },
         { label: 'Delete folder', icon: 'trash', danger: true, onSelect: () => actions.onDeleteFolder(collection, folder) },
       ];

@@ -54,9 +54,19 @@ export function isJsonPayload(value: unknown): boolean {
  */
 export function formatBytes(value: unknown): string {
   const text = typeof value === 'string' ? value : prettyPayload(value);
-  const size = new TextEncoder().encode(text).length;
-  if (size < 1024) return size + ' B';
-  return (size / 1024).toFixed(1) + ' KB';
+  return formatByteCount(new TextEncoder().encode(text).length);
+}
+
+/**
+ * Format a number of bytes.
+ *
+ * @param size - Size in bytes.
+ * @returns Compact size label, in bytes below 1 KB and kilobytes above it.
+ */
+export function formatByteCount(size: number): string {
+  const bytes = Math.max(0, Math.round(Number(size) || 0));
+  if (bytes < 1024) return bytes + ' B';
+  return (bytes / 1024).toFixed(1) + ' KB';
 }
 
 /**

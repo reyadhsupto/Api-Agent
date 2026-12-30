@@ -7,21 +7,97 @@ import { Badge, Button, IconButton, Segmented, StatusPill, Tabs, cx } from '@/co
 import ResponseTree, { beautifyXml } from '@/components/ui/ResponseTree';
 import { showToast } from '@/components/ui/toast';
 import { formatBytes, formatLatency, formatTimestamp, isJsonPayload, prettyPayload } from '@/lib/format';
-import type { EndpointResponse, HttpResult } from '@/types/api';
+import type { EndpointResponse, HttpResult, ScriptRun, ScriptTestResult } from '@/types/api';
 
 import Popover, { POPOVER_ITEM } from './Popover';
+
+/** Whether a response body is an HTML page that Preview can render. */
+function isHtmlResponse(result: HttpResult | undefined, text: string): boolean {
+  if (!result) return false;
+  const type = Object.entries(result.headers || {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1] || '';
+  if (/html/i.test(type)) return true;
+  return /^\s*(<!doctype html|<html[\s>])/i.test(text);
+}
+
+const PHASE_LABEL: Record<string, string> = { pre: 'Pre-request', post: 'Post-response' };
+
+/** Return the "Pre-request · Collection" label of a script line. */
+function scriptLabel(phase?: string, script?: string): string {
+  return [phase ? PHASE_LABEL[phase] || phase : '', script || ''].filter(Boolean).join(' · ');
+}
+
+/**
+ * List console lines and errors from a send's scripts.
+ *
+ * @param props - The script run.
+ * @returns Console list element.
+ */
+export function ScriptConsole({ run }: { run: ScriptRun }) {
+  if (!run.console.length) {
+    return <p className="px-1 py-2 text-caption text-text-mute">The scripts wrote nothing to the console.</p>;
+  }
+  return (
+    <ol className="flex flex-col font-mono text-caption" aria-label="Script console">
+      {run.console.map((line, index) => (
+        <li
+          key={index}
+          className={cx(
+            'flex items-start gap-2 border-b border-line-soft px-2 py-1 last:border-0',
+            line.level === 'error' ? 'bg-bad-soft text-bad' : line.level === 'warn' ? 'bg-warn-soft text-text' : 'text-text',
+          )}
+        >
+          <span className="w-32 shrink-0 truncate text-micro uppercase tracking-label text-text-mute" title={scriptLabel(line.phase, line.script)}>
+            {line.phase === 'pre' ? 'Pre' : 'Post'}{line.script ? ' · ' + line.script : ''}
+          </span>
+          <span className="aa-wrap-anywhere min-w-0 flex-1 whitespace-pre-wrap">{line.text}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/**
+ * List script test results with a pass/fail summary line.
+ *
+ * @param props - The tests of one send or runner step.
+ * @returns Tests list element.
+ */
+export function ScriptTests({ tests }: { tests: ScriptTestResult[] }) {
+  if (!tests.length) return <p className="px-1 py-2 text-caption text-text-mute">No tests ran.</p>;
+  const passed = tests.filter((item) => item.passed).length;
+  return (
+    <>
+      <p className={cx('pb-1 text-body-sm font-semibold', passed === tests.length ? 'text-ok' : 'text-bad')}>
+        {passed === tests.length ? 'All tests passed' : `${tests.length - passed} of ${tests.length} tests failed`}
+      </p>
+      {tests.map((item, index) => (
+        <div key={index} className="flex items-start gap-2 rounded-md border border-line-soft px-2.5 py-1.5 text-body-sm">
+          <Badge tone={item.skipped ? 'neutral' : item.passed ? 'ok' : 'bad'}>{item.skipped ? 'Skip' : item.passed ? 'Pass' : 'Fail'}</Badge>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <span className="aa-wrap-anywhere font-semibold text-text">{item.name}</span>
+            {item.error ? <span className="aa-wrap-anywhere font-mono text-caption text-bad">{item.error}</span> : null}
+          </div>
+          <span className="shrink-0 text-caption text-text-mute">{scriptLabel(item.phase, item.script)}</span>
+        </div>
+      ))}
+    </>
+  );
+}
 
 /**
  * Render the response pane under the request editor.
  *
- * A status line (status, time, size, examples) sits above Body, Headers, and
- * Checks tabs; the active tab fills the pane and scrolls on its own.
+ * A status line (status, time, size, script tests, examples) sits above Body,
+ * Headers, Checks, Tests and Console tabs; the active tab fills the pane and
+ * scrolls on its own. Body shows Pretty, Raw, or a Preview of HTML responses
+ * in a frame that runs no scripts.
  *
  * @param props - Result, send state, saved examples, and handlers.
  * @returns Response pane element.
  */
 export default function ResponsePane({
   result,
+  scriptRun,
   error,
   busy,
   savedResponses,
@@ -35,6 +111,7 @@ export default function ResponsePane({
   sendShortcut,
 }: {
   result?: HttpResult;
+  scriptRun?: ScriptRun;
   error?: string;
   busy: boolean;
   savedResponses: EndpointResponse[];
@@ -48,17 +125,29 @@ export default function ResponsePane({
   sendShortcut: string;
 }) {
   const [chosenTab, setTab] = useState('body');
-  const [view, setView] = useState<'pretty' | 'raw'>('pretty');
+  const [view, setView] = useState<'pretty' | 'raw' | 'preview'>('pretty');
   const [expandSignal, setExpandSignal] = useState(0);
   const [collapseSignal, setCollapseSignal] = useState(0);
   const [seenChecks, setSeenChecks] = useState<HttpResult | undefined>(undefined);
+  const [seenRun, setSeenRun] = useState<ScriptRun | undefined>(undefined);
 
   // Show check results as soon as a check run returns them.
   if (result?.assertion_results && result !== seenChecks) {
     setSeenChecks(result);
     setTab('checks');
   }
-  const tab = chosenTab === 'checks' && !result?.assertion_results ? 'body' : chosenTab;
+  // A script error is easy to miss in the body, so open the console.
+  if (scriptRun && scriptRun !== seenRun) {
+    setSeenRun(scriptRun);
+    if (scriptRun.errors.length) setTab('console');
+  }
+  const tests = scriptRun?.tests || [];
+  const testsPassed = tests.filter((item) => item.passed).length;
+  const hasConsole = Boolean(scriptRun && (scriptRun.console.length || scriptRun.errors.length));
+  const tab = (chosenTab === 'checks' && !result?.assertion_results)
+    || (chosenTab === 'tests' && !tests.length)
+    || (chosenTab === 'console' && !scriptRun)
+    ? 'body' : chosenTab;
 
   const text = result ? (typeof result.body === 'string' ? result.body : prettyPayload(result.body)) : '';
   const json = Boolean(result) && isJsonPayload(text);
@@ -66,6 +155,7 @@ export default function ResponsePane({
   const raw = json ? prettyPayload(text) : (xml ?? text);
   const checks = result?.assertion_results || [];
   const passed = checks.filter((item) => item.passed).length;
+  const html = isHtmlResponse(result, text);
 
   /** Copy the response body as received. */
   const copyBody = async () => {
@@ -89,6 +179,10 @@ export default function ResponsePane({
             {checks.length ? (
               <Badge tone={result.assertions_passed ? 'ok' : 'bad'}>{String(passed)}/{String(checks.length)} checks</Badge>
             ) : null}
+            {tests.length ? (
+              <Badge tone={testsPassed === tests.length ? 'ok' : 'bad'}>{String(testsPassed)}/{String(tests.length)} tests</Badge>
+            ) : null}
+            {scriptRun?.errors.length ? <Badge tone="bad">Script error</Badge> : null}
           </>
         ) : null}
         <span className="ml-auto flex items-center gap-1">
@@ -147,6 +241,11 @@ export default function ResponsePane({
           <Icon name="alert" size={20} className="text-bad" />
           <p className="text-body-sm font-semibold text-text">The request could not be sent</p>
           <p className="aa-wrap-anywhere max-w-xl text-caption text-text-dim">{error}</p>
+          {scriptRun && hasConsole ? (
+            <div className="aa-scroll mt-2 max-h-64 w-full max-w-3xl overflow-auto rounded-lg border border-line text-left">
+              <ScriptConsole run={scriptRun} />
+            </div>
+          ) : null}
         </div>
       ) : !result ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-1 p-4 text-center">
@@ -167,6 +266,18 @@ export default function ResponsePane({
                 { id: 'body', label: 'Body' },
                 { id: 'headers', label: 'Headers', badge: Object.keys(result.headers || {}).length || undefined },
                 ...(checks.length ? [{ id: 'checks', label: 'Checks', badge: `${passed}/${checks.length}` }] : []),
+                ...(tests.length ? [{
+                  id: 'tests',
+                  label: 'Tests',
+                  badge: <span className={testsPassed === tests.length ? 'text-ok' : 'text-bad'}>{testsPassed}/{tests.length}</span>,
+                }] : []),
+                ...(scriptRun ? [{
+                  id: 'console',
+                  label: 'Console',
+                  badge: scriptRun.errors.length
+                    ? <span className="text-bad">{scriptRun.errors.length} error{scriptRun.errors.length === 1 ? '' : 's'}</span>
+                    : scriptRun.console.length || undefined,
+                }] : []),
               ]}
             />
             {tab === 'body' ? (
@@ -180,8 +291,8 @@ export default function ResponsePane({
                 <Segmented
                   label="Body view"
                   value={view}
-                  onChange={(id) => setView(id as 'pretty' | 'raw')}
-                  items={[{ id: 'pretty', label: 'Pretty' }, { id: 'raw', label: 'Raw' }]}
+                  onChange={(id) => setView(id as 'pretty' | 'raw' | 'preview')}
+                  items={[{ id: 'pretty', label: 'Pretty' }, { id: 'raw', label: 'Raw' }, { id: 'preview', label: 'Preview' }]}
                 />
                 <IconButton icon="copy" label="Copy response body" onClick={() => void copyBody()} />
               </span>
@@ -194,7 +305,24 @@ export default function ResponsePane({
           ) : null}
           <div className="min-h-0 flex-1 px-3 pb-3 pt-1">
             {tab === 'body' ? (
-              view === 'pretty' ? (
+              view === 'preview' ? (
+                html ? (
+                  // sandbox="" runs no scripts and gives the page an opaque origin.
+                  <iframe
+                    title="Response preview"
+                    sandbox=""
+                    referrerPolicy="no-referrer"
+                    srcDoc={text}
+                    className="h-full w-full rounded-lg border border-line bg-white"
+                  />
+                ) : (
+                  <div className="flex h-full flex-col items-center justify-center gap-1 rounded-lg border border-line-soft p-4 text-center">
+                    <Icon name="eye" size={18} className="text-text-mute" />
+                    <p className="text-body-sm text-text-dim">Preview is available for HTML responses.</p>
+                    <p className="text-caption text-text-mute">Use Pretty or Raw for this body.</p>
+                  </div>
+                )
+              ) : view === 'pretty' ? (
                 <ResponseTree fill text={text} expandAllSignal={expandSignal} collapseAllSignal={collapseSignal} />
               ) : (
                 <pre className="aa-scroll aa-wrap-anywhere h-full overflow-auto rounded-lg border border-code-border bg-code-bg p-3 font-mono text-body-sm leading-relaxed text-text">
@@ -215,6 +343,18 @@ export default function ResponsePane({
                     ))}
                   </tbody>
                 </table>
+              </div>
+            ) : null}
+
+            {tab === 'tests' ? (
+              <div className="aa-scroll flex h-full flex-col gap-1 overflow-auto">
+                <ScriptTests tests={tests} />
+              </div>
+            ) : null}
+
+            {tab === 'console' && scriptRun ? (
+              <div className="aa-scroll h-full overflow-auto rounded-lg border border-line">
+                <ScriptConsole run={scriptRun} />
               </div>
             ) : null}
 
